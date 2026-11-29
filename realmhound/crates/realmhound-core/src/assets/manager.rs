@@ -19,7 +19,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use super::dungeon_category::{build_categories, DungeonCategory};
 use super::dungeon_data::DungeonData;
@@ -2613,7 +2614,11 @@ pub struct AssetManager {
     initialized: RwLock<bool>,
     /// Error from last load attempt
     last_error: RwLock<Option<String>>,
+    load_lock: Mutex<()>,
+    failed_at: RwLock<Option<Instant>>,
 }
+
+const FAILED_LOAD_RETRY: Duration = Duration::from_secs(30);
 
 /// Equipment XML files that define items. `equip_lo.xml` and
 /// `equip_design.xml` are supplemental catalogs for newer items (for example
@@ -2666,6 +2671,8 @@ impl AssetManager {
             dungeon_categories: RwLock::new(None),
             initialized: RwLock::new(false),
             last_error: RwLock::new(None),
+            load_lock: Mutex::new(()),
+            failed_at: RwLock::new(None),
         }
     }
 
@@ -2702,6 +2709,7 @@ impl AssetManager {
         *self.dungeon_data.write().unwrap() = None;
         *self.dungeon_categories.write().unwrap() = None;
         *self.last_error.write().unwrap() = None;
+        *self.failed_at.write().unwrap() = None;
     }
 
     /// Get the assets directory path.
@@ -2722,7 +2730,25 @@ impl AssetManager {
     /// Try to load all assets from the configured directory.
     ///
     /// Returns true if all assets were loaded successfully.
+    ///
+    /// A failed attempt is not retried until [`FAILED_LOAD_RETRY`] has elapsed.
     pub fn try_load(&self) -> bool {
+        if *self.initialized.read().unwrap() {
+            return true;
+        }
+
+        // Asset lookups run on several threads; serialize attempts so they
+        // cannot each start a full load of the same files.
+        let _attempt = match self.load_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        // Another thread may have loaded while we waited.
+        if *self.initialized.read().unwrap() {
+            return true;
+        }
+
         let assets_dir = match self.assets_dir.read().unwrap().clone() {
             Some(dir) => dir,
             None => {
@@ -2731,9 +2757,10 @@ impl AssetManager {
             }
         };
 
-        // Already loaded
-        if *self.initialized.read().unwrap() {
-            return true;
+        if let Some(failed_at) = *self.failed_at.read().unwrap() {
+            if failed_at.elapsed() < FAILED_LOAD_RETRY {
+                return false;
+            }
         }
 
         let mut success = true;
@@ -2742,6 +2769,14 @@ impl AssetManager {
         // Load object list
         let object_path = assets_dir.join("ObjectID.list");
         match ObjectList::load_from_file(&object_path) {
+            // Only the built-in `Unknown` placeholder parsed.
+            Ok(list) if list.len() <= 1 => {
+                errors.push(format!(
+                    "ObjectID.list has no objects: {}",
+                    object_path.display()
+                ));
+                success = false;
+            }
             Ok(mut list) => {
                 tracing::info!("Loaded {} objects from {:?}", list.len(), object_path);
 
@@ -2889,8 +2924,18 @@ impl AssetManager {
         *self.dungeon_data.write().unwrap() = Some(dungeon_data);
         tracing::info!("[ASSETS] Built dungeon data: item-dungeon mappings loaded");
 
-        if !errors.is_empty() {
-            *self.last_error.write().unwrap() = Some(errors.join("; "));
+        if success {
+            *self.last_error.write().unwrap() = None;
+            *self.failed_at.write().unwrap() = None;
+        } else {
+            let message = errors.join("; ");
+            tracing::warn!(
+                "[ASSETS] Failed to load assets from {:?}: {}",
+                assets_dir,
+                message
+            );
+            *self.last_error.write().unwrap() = Some(message);
+            *self.failed_at.write().unwrap() = Some(Instant::now());
         }
 
         *self.initialized.write().unwrap() = success;
@@ -4550,20 +4595,34 @@ impl AssetManager {
     /// - 13 fields: added defense (enemy DEF for self-computed damage)
     /// - 14 fields: added hitbox scale (enemy CustomHitbox scale for LS procs)
     fn object_list_needs_format_update(path: &Path) -> bool {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Some(line) = content
-                .lines()
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-            {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) => {
+                tracing::info!(
+                    "[ASSETS] ObjectID.list could not be read ({error}) - re-extraction needed"
+                );
+                return true;
+            }
+        };
+
+        match content
+            .lines()
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            Some(line) => {
                 if line.split(';').count() < 14 {
                     tracing::info!(
                         "[ASSETS] ObjectID.list uses old format - re-extraction needed for enemy hitbox data"
                     );
                     return true;
                 }
+                false
+            }
+            None => {
+                tracing::info!("[ASSETS] ObjectID.list has no entries - re-extraction needed");
+                true
             }
         }
-        false
     }
 
     /// Extract assets from the game's resources.assets file.
@@ -4617,6 +4676,7 @@ impl AssetManager {
 
         // Reload assets
         *self.initialized.write().unwrap() = false;
+        *self.failed_at.write().unwrap() = None;
         // Invalidate the derived category cache so it rebuilds from the freshly
         // extracted object list rather than serving stale data.
         *self.dungeon_categories.write().unwrap() = None;
@@ -4657,7 +4717,7 @@ impl AssetManager {
                 if let Some(stamp) = get_resources_assets_stamp() {
                     Self::save_assets_stamp(stamp, live_settings);
                 }
-                return Ok(());
+                return self.require_loaded();
             }
 
             if self.try_load() {
@@ -4682,6 +4742,13 @@ impl AssetManager {
                 }
                 return Ok(());
             }
+
+            tracing::warn!(
+                "[ASSETS] Assets at {:?} could not be loaded ({}); re-extracting",
+                dir,
+                self.last_error()
+                    .unwrap_or_else(|| "unknown error".to_string())
+            );
         }
 
         // Need to extract
@@ -4693,7 +4760,16 @@ impl AssetManager {
             }
         }
 
-        Ok(())
+        self.require_loaded()
+    }
+
+    fn require_loaded(&self) -> Result<(), String> {
+        if self.is_loaded() || self.try_load() {
+            return Ok(());
+        }
+        Err(self
+            .last_error()
+            .unwrap_or_else(|| "assets could not be loaded".to_string()))
     }
 
     /// Check if extracted assets are stale by comparing the current
@@ -4904,47 +4980,13 @@ pub fn default_assets_dir() -> PathBuf {
     PathBuf::from("assets")
 }
 
-/// Default asset directory locations to try.
-pub fn default_asset_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    // Current working directory
-    dirs.push(PathBuf::from("assets"));
-    #[cfg(target_os = "linux")]
-    if let Some(data) = dirs::data_local_dir() {
-        dirs.push(data.join("RealmHound").join("assets"));
-    }
-
-    // Executable directory
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            dirs.push(exe_dir.join("assets"));
-        }
-    }
-
-    // LocalAppData on Windows
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            dirs.push(
-                PathBuf::from(local_app_data)
-                    .join("RealmHound")
-                    .join("assets"),
-            );
-        }
-    }
-
-    // Application Support on macOS. Must mirror `default_assets_dir`, which is
-    // where extraction writes: without this the extracted assets are never
-    // found again and every sprite/name lookup silently fails.
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(support) = dirs::data_local_dir() {
-            dirs.push(support.join("RealmHound").join("assets"));
-        }
-    }
-
-    dirs
+/// Find RealmHound's extracted assets directory.
+///
+/// Only the app-owned directory (where extraction writes) is used; a folder
+/// next to the executable is deliberately ignored.
+pub fn find_assets_dir() -> Option<PathBuf> {
+    let dir = default_assets_dir();
+    dir.join("ObjectID.list").exists().then_some(dir)
 }
 
 /// Get the modified-time stamp of the game's `resources.assets` file.
@@ -4962,17 +5004,6 @@ pub fn get_resources_assets_stamp() -> Option<u64> {
     Some(stamp)
 }
 
-/// Find the first valid assets directory from default locations.
-pub fn find_assets_dir() -> Option<PathBuf> {
-    for dir in default_asset_dirs() {
-        let object_list = dir.join("ObjectID.list");
-        if object_list.exists() {
-            return Some(dir);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4982,7 +5013,66 @@ mod tests {
     fn extracted_assets_use_xdg_data_directory() {
         let expected = dirs::data_local_dir().unwrap().join("RealmHound/assets");
         assert_eq!(default_assets_dir(), expected);
-        assert!(default_asset_dirs().contains(&expected));
+    }
+
+    #[test]
+    fn assets_are_only_looked_up_in_the_app_owned_directory() {
+        match find_assets_dir() {
+            Some(dir) => assert_eq!(dir, default_assets_dir()),
+            None => assert!(!default_assets_dir().join("ObjectID.list").exists()),
+        }
+    }
+
+    #[test]
+    fn unreadable_or_empty_object_list_needs_extraction() {
+        let root = std::env::temp_dir().join(format!("rh_assets_rextract_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let corrupt = root.join("corrupt.list");
+        std::fs::write(&corrupt, [0xFF, 0xFE, 0x00]).unwrap();
+        assert!(AssetManager::object_list_needs_format_update(&corrupt));
+
+        let empty = root.join("empty.list");
+        std::fs::write(&empty, "# only a comment\n\n").unwrap();
+        assert!(AssetManager::object_list_needs_format_update(&empty));
+
+        let current = root.join("current.list");
+        std::fs::write(
+            &current,
+            "1;;Equipment;;10:20:0;texture:1;EQUIPMENT;Test Item;;;;1;0;1\n",
+        )
+        .unwrap();
+        assert!(!AssetManager::object_list_needs_format_update(&current));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_load_is_remembered_once() {
+        let root = std::env::temp_dir().join(format!("rh_assets_failed_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ObjectID.list"), [0xFF, 0xFE, 0x00]).unwrap();
+
+        let manager = AssetManager::new();
+        manager.set_assets_dir(&root);
+
+        assert!(!manager.try_load());
+        assert!(!manager.is_loaded());
+        let error = manager.last_error().unwrap();
+        assert!(error.contains("ObjectID.list"), "unexpected error: {error}");
+
+        // The second lookup is served from the remembered failure.
+        assert!(manager.failed_at.read().unwrap().is_some());
+        assert!(!manager.try_load());
+        assert!(manager.failed_at.read().unwrap().is_some());
+
+        manager.set_assets_dir(&root.join("next"));
+        assert!(
+            manager.failed_at.read().unwrap().is_none(),
+            "changing directory must clear the remembered failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5140,19 +5230,6 @@ mod tests {
         let manager = AssetManager::new();
         assert!(!manager.is_loaded());
         assert!(manager.assets_dir().is_none());
-    }
-
-    #[test]
-    fn extraction_target_is_searched_on_load() {
-        // `extract_assets` writes to `default_assets_dir` and `find_assets_dir`
-        // only looks in `default_asset_dirs`. If the two ever disagree the
-        // assets extract successfully and are then never found again, which
-        // looks like a silent asset failure rather than a path bug.
-        let target = default_assets_dir();
-        assert!(
-            default_asset_dirs().contains(&target),
-            "{target:?} is written by extraction but never searched on load"
-        );
     }
 
     #[test]

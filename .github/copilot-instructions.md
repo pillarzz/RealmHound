@@ -1,6 +1,11 @@
 # Copilot Instructions
 
-This file intentionally contains only repository-wide release guidance.
+## Code comments
+
+Keep comments short and only where the code is not self-explanatory. Do not
+restate what the code already says.
+
+## Releases
 
 When the user asks to prepare, create, publish, or ship a release:
 

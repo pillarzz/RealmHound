@@ -633,6 +633,7 @@ impl PacketType {
             | Self::ChestRewardResult
             | Self::Unknown181
             | Self::CrucibleResponse
+            | Self::UpgradeEnchanter
             | Self::Unknown190
             | Self::PartyAction
             | Self::IncomingPartyInvite
@@ -663,5 +664,15 @@ impl PacketType {
 impl std::fmt::Display for PacketType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_enchanter_is_incoming() {
+        assert!(PacketType::UpgradeEnchanter.is_incoming());
     }
 }

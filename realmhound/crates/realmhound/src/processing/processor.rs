@@ -6613,6 +6613,7 @@ mod isolation_gate_tests {
                     },
                 ],
                 description: "Party".to_string(),
+                unknown_trailing: None,
             },
         ));
         let listed = p.party_view();

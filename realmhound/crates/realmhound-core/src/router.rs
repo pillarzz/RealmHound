@@ -1846,6 +1846,7 @@ mod tests {
                 unknown: 0,
             }],
             description: "Test Party".into(),
+            unknown_trailing: None,
         });
 
         let result = router.route(&packet, &mut session);

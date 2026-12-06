@@ -1,35 +1,35 @@
-//! UpgradeEnchanter packet implementation.
-//!
-//! Sent to upgrade the enchanter.
-//!
+//! UpgradeEnchanter packet implementation; name and semantics unconfirmed.
 
 use super::traits::RotmgPacket;
 use super::PacketReader;
 use std::io;
 
-/// UpgradeEnchanter packet (ID 185) - Outgoing
+/// UpgradeEnchanter packet (ID 185) - Incoming
 #[derive(Debug, Clone)]
 pub struct UpgradeEnchanterPacket {
-    /// The dust type used.
-    pub dust_type: i8,
-    /// The currency type used.
-    pub currency_type: i8,
+    /// Meaning not yet confirmed.
+    pub value: i32,
+    pub item_type: i32,
+    /// Trailing byte; always 0 so far.
+    pub flag: u8,
 }
 
 impl RotmgPacket for UpgradeEnchanterPacket {
     fn deserialize(reader: &mut PacketReader) -> io::Result<Self> {
-        let dust_type = reader.read_byte()? as i8;
-        let currency_type = reader.read_byte()? as i8;
+        let value = reader.read_i32()?;
+        let item_type = reader.read_i32()?;
+        let flag = reader.read_byte()?;
         Ok(Self {
-            dust_type,
-            currency_type,
+            value,
+            item_type,
+            flag,
         })
     }
 
     fn description(&self) -> String {
         format!(
-            "UpgradeEnchanter: dust={}, currency={}",
-            self.dust_type, self.currency_type
+            "UpgradeEnchanter: value={}, item_type={}, flag={}",
+            self.value, self.item_type, self.flag
         )
     }
 }
@@ -40,11 +40,12 @@ mod tests {
 
     #[test]
     fn test_deserialize() {
-        let data = [1u8, 2u8];
+        let data = [0x00, 0x00, 0x00, 0x7B, 0x00, 0x00, 0xCE, 0x44, 0x00];
         let mut reader = PacketReader::new(&data);
         let packet = UpgradeEnchanterPacket::deserialize(&mut reader).unwrap();
-        assert_eq!(packet.dust_type, 1);
-        assert_eq!(packet.currency_type, 2);
+        assert_eq!(packet.value, 123);
+        assert_eq!(packet.item_type, 0xCE44);
+        assert_eq!(packet.flag, 0);
         assert!(reader.is_fully_parsed());
     }
 }

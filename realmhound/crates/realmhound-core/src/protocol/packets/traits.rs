@@ -302,7 +302,7 @@ pub enum ParsedPacket {
     ActivateCrucible(super::ActivateCruciblePacket),
     /// CrucibleRequest packet (ID 182, outgoing) - request crucible rolls
     CrucibleRequest(super::CrucibleRequestPacket),
-    /// UpgradeEnchanter packet (ID 185, outgoing) - upgrade the enchanter
+    /// UpgradeEnchanter packet (ID 185, incoming)
     UpgradeEnchanter(super::UpgradeEnchanterPacket),
     /// UpgradeEnchantment packet (ID 187, outgoing) - upgrade an enchantment
     UpgradeEnchantment(super::UpgradeEnchantmentPacket),

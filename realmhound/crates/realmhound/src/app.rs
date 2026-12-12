@@ -11090,10 +11090,23 @@ impl RealmHoundApp {
                 let vs = &self.view_state;
                 ui.label(format!("Account: {:?}", vs.main_account_status));
                 ui.label(format!("Capture: {:?}", vs.capture_health));
+                if vs.capture_hello_missing {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "Game connection seen but login packet not decoded — \
+                             traffic may be modified by a VPN or anti-DPI tool.",
+                        )
+                        .color(egui::Color32::from_rgb(255, 220, 100)),
+                    );
+                }
                 if vs.capture_gap_skips > 0
                     || vs.capture_resyncs > 0
                     || vs.capture_packets_dropped > 0
                     || vs.capture_queue_drops > 0
+                    || vs.capture_decoys_dropped > 0
+                    || vs.capture_hello_rejected > 0
+                    || vs.capture_overlap_trimmed > 0
                 {
                     ui.separator();
                     ui.label(format!(
@@ -11104,6 +11117,17 @@ impl RealmHoundApp {
                     ui.label(format!("Packets dropped: {}", vs.capture_packets_dropped));
                     ui.label(format!("Queue drops: {}", vs.capture_queue_drops));
                     ui.label(format!("Time unsynced: {}ms", vs.capture_unsync_ms));
+                    if vs.capture_decoys_dropped > 0
+                        || vs.capture_hello_rejected > 0
+                        || vs.capture_overlap_trimmed > 0
+                    {
+                        ui.label(format!(
+                            "DPI filter: {} decoys, {} hello-rejected, {}B overlap trimmed",
+                            vs.capture_decoys_dropped,
+                            vs.capture_hello_rejected,
+                            vs.capture_overlap_trimmed
+                        ));
+                    }
                 }
                 ui.separator();
                 ui.label(format!("Capture source: {}", health.capture.label()));

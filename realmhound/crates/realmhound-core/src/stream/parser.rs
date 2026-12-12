@@ -23,6 +23,13 @@ pub struct TcpSegment {
     pub acknowledgment: u32,
     /// TCP flags
     pub flags: TcpFlags,
+    /// IPv4 Time-To-Live from the IP header
+    pub ttl: u8,
+    /// True if the TCP header carries Option Kind 19 (RFC 2385 MD5 Signature),
+    /// which normal OS game clients never emit (used by BGP and DPI decoys).
+    pub has_md5sig: bool,
+    /// TCP Maximum Segment Size option (Option Kind 2), if present (typically on SYN/SYN-ACK).
+    pub mss: Option<u16>,
     /// TCP payload data
     pub payload: Vec<u8>,
     /// Original packet timestamp
@@ -105,7 +112,7 @@ pub fn parse_tcp_segment(packet: &RawPacket) -> Option<TcpSegment> {
     };
 
     // Extract IPv4 header
-    let (src_ip, dst_ip) = match sliced.net {
+    let (src_ip, dst_ip, ttl) = match sliced.net {
         Some(NetSlice::Ipv4(ipv4)) => {
             let header = ipv4.header();
             // B2 diagnostic (temporary): record whether IP fragmentation is
@@ -117,34 +124,39 @@ pub fn parse_tcp_segment(packet: &RawPacket) -> Option<TcpSegment> {
             (
                 Ipv4Addr::from(header.source()),
                 Ipv4Addr::from(header.destination()),
+                header.ttl(),
             )
         }
         _ => return None, // Not IPv4
     };
 
     // Extract TCP header and payload
-    let (src_port, dst_port, sequence, acknowledgment, flags, payload) = match sliced.transport {
-        Some(TransportSlice::Tcp(tcp)) => {
-            let flags = TcpFlags {
-                syn: tcp.syn(),
-                ack: tcp.ack(),
-                fin: tcp.fin(),
-                rst: tcp.rst(),
-                psh: tcp.psh(),
-            };
-            // Get payload from the TCP slice
-            let payload_slice = tcp.payload();
-            (
-                tcp.source_port(),
-                tcp.destination_port(),
-                tcp.sequence_number(),
-                tcp.acknowledgment_number(),
-                flags,
-                payload_slice.to_vec(),
-            )
-        }
-        _ => return None, // Not TCP
-    };
+    let (src_port, dst_port, sequence, acknowledgment, flags, has_md5sig, mss, payload) =
+        match sliced.transport {
+            Some(TransportSlice::Tcp(tcp)) => {
+                let flags = TcpFlags {
+                    syn: tcp.syn(),
+                    ack: tcp.ack(),
+                    fin: tcp.fin(),
+                    rst: tcp.rst(),
+                    psh: tcp.psh(),
+                };
+                let (has_md5sig, mss) = scan_tcp_options(tcp.options());
+                // Get payload from the TCP slice
+                let payload_slice = tcp.payload();
+                (
+                    tcp.source_port(),
+                    tcp.destination_port(),
+                    tcp.sequence_number(),
+                    tcp.acknowledgment_number(),
+                    flags,
+                    has_md5sig,
+                    mss,
+                    payload_slice.to_vec(),
+                )
+            }
+            _ => return None, // Not TCP
+        };
 
     Some(TcpSegment {
         src_ip,
@@ -154,9 +166,49 @@ pub fn parse_tcp_segment(packet: &RawPacket) -> Option<TcpSegment> {
         sequence,
         acknowledgment,
         flags,
+        ttl,
+        has_md5sig,
+        mss,
         payload,
         timestamp: packet.timestamp,
     })
+}
+
+/// Safely scan raw TCP options TLV bytes for RFC 2385 MD5 Signature (kind 19)
+/// and Maximum Segment Size (kind 2).
+fn scan_tcp_options(options: &[u8]) -> (bool, Option<u16>) {
+    const KIND_EOL: u8 = 0;
+    const KIND_NOP: u8 = 1;
+    const KIND_MSS: u8 = 2;
+    const KIND_MD5SIG: u8 = 19;
+
+    let mut has_md5sig = false;
+    let mut mss = None;
+    let mut i = 0;
+    while i < options.len() {
+        let kind = options[i];
+        if kind == KIND_EOL {
+            break;
+        }
+        if kind == KIND_NOP {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= options.len() {
+            break;
+        }
+        let len = options[i + 1] as usize;
+        if len < 2 || i + len > options.len() {
+            break;
+        }
+        if kind == KIND_MD5SIG {
+            has_md5sig = true;
+        } else if kind == KIND_MSS && len == 4 {
+            mss = Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
+        }
+        i += len;
+    }
+    (has_md5sig, mss)
 }
 
 /// B2 diagnostic (temporary): count and log IP-fragmented datagrams.
@@ -244,6 +296,9 @@ mod tests {
         assert!(segment.flags.psh);
         assert!(!segment.flags.fin);
         assert!(!segment.flags.rst);
+        assert_eq!(segment.ttl, 64);
+        assert!(!segment.has_md5sig);
+        assert_eq!(segment.mss, None);
         assert_eq!(segment.payload, [1, 2, 3, 4]);
         assert_eq!(segment.timestamp, packet.timestamp);
     }
@@ -389,5 +444,35 @@ mod tests {
         let flags = TcpFlags::from_raw(0x04);
         assert!(flags.rst);
         assert!(flags.is_terminating());
+    }
+
+    #[test]
+    fn scan_tcp_options_detects_md5sig_and_mss() {
+        // Normal options: MSS=1380, NOP, WScale=8, SACK Permitted, Timestamps
+        let normal = [
+            2, 4, 0x05, 0x64, // MSS = 1380
+            1,    // NOP
+            3, 3, 8, // Window scale = 8
+            4, 2, // SACK permitted
+            8, 10, 0, 0, 0, 1, 0, 0, 0, 2, // Timestamps
+        ];
+        assert_eq!(scan_tcp_options(&normal), (false, Some(1380)));
+
+        // MD5 Signature option (kind 19, len 18) after NOPs
+        let mut with_md5 = vec![1, 1, 19, 18];
+        with_md5.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(scan_tcp_options(&with_md5), (true, None));
+    }
+
+    #[test]
+    fn scan_tcp_options_handles_malformed_safely() {
+        // Zero length (must not infinite-loop)
+        assert_eq!(scan_tcp_options(&[2, 0, 0, 0]), (false, None));
+        // Length 1 (invalid)
+        assert_eq!(scan_tcp_options(&[19, 1]), (false, None));
+        // Truncated length past end of slice
+        assert_eq!(scan_tcp_options(&[19, 18, 1, 2, 3]), (false, None));
+        // EOL terminates early even if garbage follows
+        assert_eq!(scan_tcp_options(&[0, 19, 18, 0, 0]), (false, None));
     }
 }

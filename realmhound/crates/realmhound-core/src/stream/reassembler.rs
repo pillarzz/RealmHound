@@ -1887,12 +1887,12 @@ mod tests {
         reassembler.process_segment(&fin1);
         assert_eq!(reassembler.connection_count(), 0);
 
-        // Connection 2 opens on interface 3 (e.g. hot-added StealthSurf TUN adapter)
+        // Connection 2 opens on interface 3 (e.g. hot-added VPN TUN adapter)
         // with a new client port -> freely binds to interface 3 and emits HELLO!
         let mut syn2 = make_segment(
-            [198, 19, 208, 1],
-            55216,
-            [18, 184, 218, 174],
+            [10, 0, 0, 2],
+            40000,
+            [198, 51, 100, 2],
             ROTMG_PORT,
             7000,
             TcpFlags {
@@ -1907,9 +1907,9 @@ mod tests {
         let mut out_cipher2 = crate::crypto::RC4Cipher::new(RotmgKeys::OUTGOING);
         let hello2 = encode_rotmg_packet(&mut out_cipher2, PacketType::Hello, b"vpn-hello");
         let mut data2 = make_segment(
-            [198, 19, 208, 1],
-            55216,
-            [18, 184, 218, 174],
+            [10, 0, 0, 2],
+            40000,
+            [198, 51, 100, 2],
             ROTMG_PORT,
             7001,
             TcpFlags {

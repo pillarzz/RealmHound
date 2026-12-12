@@ -11084,12 +11084,16 @@ impl RealmHoundApp {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 4.0, dot_color);
             let dot_label = ui.label(egui::RichText::new(dot_tooltip).color(dot_color));
+            let active_iface = self.capture.detected_interface().map(str::to_string);
             dot_label.hover_tip_ui(|ui| {
                 ui.label(egui::RichText::new("Connection & Capture").strong());
                 ui.separator();
                 let vs = &self.view_state;
                 ui.label(format!("Account: {:?}", vs.main_account_status));
                 ui.label(format!("Capture: {:?}", vs.capture_health));
+                if let Some(ref iface) = active_iface {
+                    ui.label(format!("Interface: {}", iface));
+                }
                 if vs.capture_hello_missing {
                     ui.separator();
                     ui.label(
@@ -11187,6 +11191,17 @@ impl RealmHoundApp {
                     .color(egui::Color32::from_rgb(255, 100, 100)),
                 );
             }
+            if self.view_state.main_account_status != MainAccountStatus::Connected
+                && health.capture != CaptureState::Closed
+                && ui
+                    .small_button("Re-detect")
+                    .on_hover_text("Re-scan network adapters (useful after toggling a VPN)")
+                    .clicked()
+            {
+                self.capture.mark_stopped();
+                self.capture.refresh_interfaces();
+                self.start_capture();
+            }
             if health.capture == CaptureState::Closed {
                 ui.separator();
                 ui.label(
@@ -11195,6 +11210,7 @@ impl RealmHoundApp {
                 );
                 if ui.button("Retry").clicked() {
                     self.capture.mark_stopped();
+                    self.capture.refresh_interfaces();
                     self.start_capture();
                 }
             }
@@ -11397,6 +11413,7 @@ impl eframe::App for RealmHoundApp {
                     ui.horizontal(|ui| {
                         if ui.button("Retry").clicked() {
                             self.capture_start_error = None;
+                            self.capture.refresh_interfaces();
                             self.start_capture();
                         }
                         if ui.button("Dismiss").clicked() {

@@ -6608,6 +6608,7 @@ mod isolation_gate_tests {
         realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: realmhound_core::capture::PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,

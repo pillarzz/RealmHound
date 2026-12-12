@@ -30,6 +30,8 @@ pub struct TcpSegment {
     pub has_md5sig: bool,
     /// TCP Maximum Segment Size option (Option Kind 2), if present (typically on SYN/SYN-ACK).
     pub mss: Option<u16>,
+    /// Capture interface identifier (0 for single-interface / legacy captures).
+    pub interface_id: u16,
     /// TCP payload data
     pub payload: Vec<u8>,
     /// Original packet timestamp
@@ -169,6 +171,7 @@ pub fn parse_tcp_segment(packet: &RawPacket) -> Option<TcpSegment> {
         ttl,
         has_md5sig,
         mss,
+        interface_id: packet.interface_id,
         payload,
         timestamp: packet.timestamp,
     })
@@ -277,6 +280,7 @@ mod tests {
         RawPacket {
             data,
             packet_format,
+            interface_id: 0,
             timestamp: chrono::DateTime::from_timestamp_nanos(1_700_000_000_123_456_789),
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,

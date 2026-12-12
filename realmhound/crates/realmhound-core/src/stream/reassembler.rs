@@ -67,6 +67,9 @@ struct ConnectionData {
     hello_emitted: bool,
     /// True once the "no HELLO within 3s" warning has been logged for this connection.
     hello_missing_logged: bool,
+    /// Capture interface identifier bound when this connection was first seen
+    /// (`0` = unbound / single-interface / legacy capture).
+    bound_interface_id: u16,
 }
 
 impl ConnectionData {
@@ -673,6 +676,18 @@ impl TcpReassembler {
 
         // Handle connection lifecycle based on TCP flags
         if segment.flags.is_syn_only() {
+            // In non-exclusive multi-interface capture, a bridged/virtual adapter
+            // (Hyper-V/WSL) may deliver a duplicate copy of the exact same SYN on
+            // a different interface_id. Drop the duplicate instead of resetting.
+            if let Some(existing) = self.connections.get(&key) {
+                if existing.bound_interface_id != 0
+                    && segment.interface_id != 0
+                    && existing.bound_interface_id != segment.interface_id
+                    && existing.outgoing_buffer.next_seq == segment.sequence.wrapping_add(1)
+                {
+                    return Vec::new();
+                }
+            }
             // Only replace the specific connection, not all connections.
             // Multiple game clients create separate connections that coexist
             // until we identify which is the main account (via HELLO packet).
@@ -687,8 +702,27 @@ impl TcpReassembler {
                 "[CAPTURE] New connection (SYN): {} - cipher will be synced",
                 key
             );
-            self.create_fresh_connection(key, segment.sequence, 0, segment.ttl, segment.mss);
+            self.create_fresh_connection(
+                key,
+                segment.sequence,
+                0,
+                segment.ttl,
+                segment.mss,
+                segment.interface_id,
+            );
             return Vec::new();
+        }
+
+        // Per-connection interface binding (deduplicates flows visible on more
+        // than one adapter, e.g. Hyper-V/WSL vEthernet bridges).
+        if segment.interface_id != 0 {
+            if let Some(existing) = self.connections.get(&key) {
+                if existing.bound_interface_id != 0
+                    && existing.bound_interface_id != segment.interface_id
+                {
+                    return Vec::new();
+                }
+            }
         }
 
         if segment.flags.is_syn_ack() {
@@ -753,7 +787,7 @@ impl TcpReassembler {
                     self.recently_closed.remove(&key);
                 }
                 tracing::debug!("[CAPTURE] Mid-stream join: {}", key);
-                self.create_connection(key, 0, 0);
+                self.create_connection(key, 0, 0, segment.interface_id);
                 match self.connections.get_mut(&key) {
                     Some(c) => c,
                     None => return Vec::new(),
@@ -951,6 +985,7 @@ impl TcpReassembler {
         server_seq: u32,
         syn_ttl: u8,
         syn_mss: Option<u16>,
+        interface_id: u16,
     ) {
         // Remove old connections if at limit
         if self.connections.len() >= self.max_connections {
@@ -987,13 +1022,20 @@ impl TcpReassembler {
             first_outbound_payload_ts: None,
             hello_emitted: false,
             hello_missing_logged: false,
+            bound_interface_id: interface_id,
         };
 
         self.connections.insert(key, conn_data);
     }
 
     /// Create a new connection entry for mid-stream join (cipher not synced).
-    fn create_connection(&mut self, key: ConnectionKey, client_seq: u32, server_seq: u32) {
+    fn create_connection(
+        &mut self,
+        key: ConnectionKey,
+        client_seq: u32,
+        server_seq: u32,
+        interface_id: u16,
+    ) {
         // Remove old connections if at limit
         if self.connections.len() >= self.max_connections {
             if let Some(old_key) = self.connections.keys().next().copied() {
@@ -1021,6 +1063,7 @@ impl TcpReassembler {
             first_outbound_payload_ts: None,
             hello_emitted: false,
             hello_missing_logged: false,
+            bound_interface_id: interface_id,
         };
 
         self.connections.insert(key, conn_data);
@@ -1273,6 +1316,7 @@ mod tests {
             ttl: 128,
             has_md5sig: false,
             mss: None,
+            interface_id: 0,
             payload: payload.to_vec(),
             timestamp: chrono::Utc::now(),
         }
@@ -1792,5 +1836,93 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         assert_eq!(pkts[0].header.packet_type, PacketType::Hello);
         assert_eq!(pkts[0].payload, b"real-hello");
+    }
+
+    #[test]
+    fn test_per_connection_interface_binding_dedup_and_vpn_switch() {
+        let mut reassembler = TcpReassembler::new();
+        let now = chrono::Utc::now();
+
+        // Connection 1 arrives on interface 1 (e.g. Ethernet), and a duplicate copy
+        // of the same SYN + HELLO arrives on interface 2 (e.g. Hyper-V bridge).
+        let mut syn1 = make_syn(6000, 128);
+        syn1.interface_id = 1;
+        let mut syn1_dup = syn1.clone();
+        syn1_dup.interface_id = 2;
+        reassembler.process_segment(&syn1);
+        reassembler.process_segment(&syn1_dup);
+        assert_eq!(reassembler.connection_count(), 1);
+
+        let mut out_cipher = crate::crypto::RC4Cipher::new(RotmgKeys::OUTGOING);
+        let hello_wire = encode_rotmg_packet(&mut out_cipher, PacketType::Hello, b"conn1-hello");
+        let mut data1 = make_out_data(6001, &hello_wire, 128, now);
+        data1.interface_id = 1;
+        let mut data1_dup = data1.clone();
+        data1_dup.interface_id = 2;
+
+        // Interface 1 delivers HELLO; interface 2 duplicate is dropped cleanly.
+        assert_eq!(reassembler.process_segment(&data1).len(), 1);
+        assert!(reassembler.process_segment(&data1_dup).is_empty());
+
+        // FIN on interface 2 (unbound) does NOT close the connection; FIN on interface 1 does.
+        let mut fin2 = make_segment(
+            [192, 168, 1, 100],
+            54321,
+            [52, 1, 2, 3],
+            ROTMG_PORT,
+            6001 + hello_wire.len() as u32,
+            TcpFlags {
+                fin: true,
+                ack: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        fin2.interface_id = 2;
+        reassembler.process_segment(&fin2);
+        assert_eq!(reassembler.connection_count(), 1);
+
+        let mut fin1 = fin2.clone();
+        fin1.interface_id = 1;
+        reassembler.process_segment(&fin1);
+        assert_eq!(reassembler.connection_count(), 0);
+
+        // Connection 2 opens on interface 3 (e.g. hot-added StealthSurf TUN adapter)
+        // with a new client port -> freely binds to interface 3 and emits HELLO!
+        let mut syn2 = make_segment(
+            [198, 19, 208, 1],
+            55216,
+            [18, 184, 218, 174],
+            ROTMG_PORT,
+            7000,
+            TcpFlags {
+                syn: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        syn2.interface_id = 3;
+        reassembler.process_segment(&syn2);
+
+        let mut out_cipher2 = crate::crypto::RC4Cipher::new(RotmgKeys::OUTGOING);
+        let hello2 = encode_rotmg_packet(&mut out_cipher2, PacketType::Hello, b"vpn-hello");
+        let mut data2 = make_segment(
+            [198, 19, 208, 1],
+            55216,
+            [18, 184, 218, 174],
+            ROTMG_PORT,
+            7001,
+            TcpFlags {
+                ack: true,
+                psh: true,
+                ..Default::default()
+            },
+            &hello2,
+        );
+        data2.interface_id = 3;
+        let pkts2 = reassembler.process_segment(&data2);
+        assert_eq!(pkts2.len(), 1);
+        assert_eq!(pkts2[0].header.packet_type, PacketType::Hello);
+        assert_eq!(pkts2[0].payload, b"vpn-hello");
     }
 }

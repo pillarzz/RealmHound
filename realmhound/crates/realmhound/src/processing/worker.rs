@@ -2017,6 +2017,7 @@ mod tests {
         let packet = realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now() - chrono::Duration::milliseconds(700),
             packet_format: realmhound_core::capture::PacketFormat::Ethernet,
+            interface_id: 0,
             enqueued_at: Some(drained_at - Duration::from_millis(200)),
             data: Vec::new(),
         };
@@ -2033,6 +2034,7 @@ mod tests {
         let packet = realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now() + chrono::Duration::seconds(1),
             packet_format: realmhound_core::capture::PacketFormat::Ethernet,
+            interface_id: 0,
             enqueued_at: Some(drained_at),
             data: Vec::new(),
         };
@@ -2048,6 +2050,7 @@ mod tests {
         let packet = realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now() - chrono::Duration::seconds(90),
             packet_format: realmhound_core::capture::PacketFormat::Ethernet,
+            interface_id: 0,
             enqueued_at: Some(drained_at - Duration::from_millis(200)),
             data: Vec::new(),
         };

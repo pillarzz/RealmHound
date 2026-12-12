@@ -445,6 +445,7 @@ fn read_packet(input: &mut impl Read) -> std::io::Result<RawPacket> {
     Ok(RawPacket {
         timestamp,
         packet_format: format,
+        interface_id: 0,
         #[cfg(feature = "latency-diagnostics")]
         enqueued_at: None,
         data,
@@ -676,6 +677,7 @@ mod tests {
         let packet = RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: PacketFormat::LinuxSll2,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data: vec![1, 2, 3],

@@ -1381,8 +1381,16 @@ impl FlatLayoutMigration {
 
             if item.class == SourceClass::Obsolete {
                 // Backup-only sources were copied+validated into the backup
-                // during CopiesValidated. Revalidate that copy, then delete the
-                // original only after the backup is proven intact.
+                // during CopiesValidated. A pre-#99 journal could still carry a
+                // retired Attributable item (event_notification_log.csv) whose
+                // copy went into the profile instead, so make sure the backup
+                // copy exists before deleting the original.
+                let backup = self.backup_destination(&backup_dir, &item.source)?;
+                if !self.path_exists(&backup)? && self.path_exists(&self.absolute_source(item)?)? {
+                    self.copy_backup_only_source(journal, item)?;
+                }
+                // Revalidate that copy, then delete the original only after the
+                // backup is proven intact.
                 self.delete_backup_only_original(journal, item, &backup_dir)?;
                 mark_backed_up(journal, item.id);
                 save_journal(&self.local, journal)?;

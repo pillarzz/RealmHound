@@ -1069,6 +1069,63 @@ fn tampered_complete_journal_with_missing_item_fails_closed() {
     assert!(matches!(error, MigrationError::JournalMismatch { .. }));
 }
 
+#[test]
+fn complete_journal_with_retired_event_log_item_still_loads() {
+    let (_temp, root) = root();
+    seed_known_flat_layout(&root, "ACCT-1");
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    migration(&root, creds.clone()).run_at(Utc::now()).unwrap();
+
+    // Pre-#99 builds journaled event_notification_log.csv as an inventory item;
+    // existing completed journals still carry that record. Re-create that shape
+    // on disk so a future inventory change cannot silently break older journals.
+    assert!(
+        super::inventory::item("event_notification_log.csv", false).is_some(),
+        "the retired id must stay in the inventory for older journals"
+    );
+    let mut journal = read_journal(&root);
+    journal
+        .items
+        .retain(|item| item.id != "event_notification_log.csv");
+    journal.items.push(super::journal::ItemRecord {
+        id: "event_notification_log.csv".to_string(),
+        progress: super::journal::ItemProgress {
+            copied: true,
+            validated: true,
+            backed_up: true,
+            digest: None,
+        },
+    });
+    super::journal::save_journal(&root, &journal).unwrap();
+
+    let outcome = migration(&root, creds).run_at(Utc::now()).unwrap();
+    assert!(matches!(outcome, MigrationOutcome::AlreadyComplete { .. }));
+}
+
+#[test]
+fn post_commit_resume_backs_up_retired_event_log_without_backup_copy() {
+    let (_temp, root) = root();
+    seed_known_flat_layout(&root, "ACCT-1");
+    write(&root, "event_notification_log.csv", b"ts,event\n1,spawn\n");
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    run_until(&root, creds.clone(), "registry-committed");
+
+    // Pre-#99 builds copied this Attributable item into the profile and only
+    // backed up the original after the registry commit. Simulate a resume where
+    // the backup copy was never produced yet.
+    let journal = read_journal(&root);
+    let backup_copy = root
+        .path()
+        .join(&journal.backup_directory)
+        .join("event_notification_log.csv");
+    std::fs::remove_file(&backup_copy).unwrap();
+
+    let outcome = migration(&root, creds).run_at(Utc::now()).unwrap();
+    assert!(matches!(outcome, MigrationOutcome::ReadyKnown { .. }));
+    assert!(backup_copy.exists());
+    assert!(!root.path().join("event_notification_log.csv").exists());
+}
+
 // ---------------------------------------------------------------------------
 // Requirement 9: identity binding detects a settings identity change.
 // ---------------------------------------------------------------------------

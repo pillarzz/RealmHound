@@ -174,6 +174,15 @@ pub fn flat_layout_inventory(has_roaming_root: bool) -> Vec<InventoryItem> {
             SourceClass::Attributable,
             Validator::OpaqueTree,
         ),
+        // Retired diagnostic CSV (removed in #99). Kept in the inventory so
+        // migration journals created before the removal still validate on
+        // startup; treated as backup-only, never migrated into a profile.
+        InventoryItem::local(
+            "event_notification_log.csv",
+            "event_notification_log.csv",
+            SourceClass::Obsolete,
+            Validator::OpaqueFile,
+        ),
         InventoryItem::local(
             "watchlist_detections.log",
             "watchlist_detections.log",
@@ -392,6 +401,7 @@ mod tests {
             "char_list.xml",
             "imports/dungeon.stats",
             "logs/chat",
+            "event_notification_log.csv",
             "watchlist_detections.log",
             "access_token.txt",
             "party_sightings.json",

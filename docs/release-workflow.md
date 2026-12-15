@@ -1,4 +1,4 @@
-# Copilot Release Workflow
+# Release Workflow
 
 Use this workflow when the user asks to prepare, create, publish, or ship a
 release. `RELEASING.md` is the source of truth for release commands and

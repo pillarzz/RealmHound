@@ -4,7 +4,7 @@ This document is for RealmHound maintainers. Releases are built by GitHub
 Actions from version tags.
 
 For an assistant-guided release, see
-`.github/copilot/release-workflow.md`.
+`docs/release-workflow.md`.
 
 ## Prepare the release
 

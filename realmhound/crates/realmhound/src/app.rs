@@ -163,6 +163,114 @@ fn open_in_file_explorer(path: &std::path::Path) {
     }
 }
 
+#[cfg(windows)]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    if path.exists() {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let pidl = ILCreateFromPathW(wide_path.as_ptr());
+            if !pidl.is_null() {
+                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+                if hr >= 0 {
+                    return;
+                }
+                tracing::warn!(
+                    "[UI] SHOpenFolderAndSelectItems failed for {} (HRESULT 0x{:08x})",
+                    path.display(),
+                    hr as u32
+                );
+            } else {
+                tracing::warn!(
+                    "[UI] ILCreateFromPathW returned null for {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    open_in_file_explorer(path.parent().unwrap_or(path));
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    if path.exists() {
+        if let Err(error) = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+        {
+            tracing::warn!(
+                "[UI] Could not reveal {} in Finder: {error}",
+                path.display()
+            );
+            open_in_file_explorer(path.parent().unwrap_or(path));
+        }
+    } else {
+        open_in_file_explorer(path.parent().unwrap_or(path));
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    open_in_file_explorer(path.parent().unwrap_or(path));
+}
+
+fn latest_log_file(log_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(log_dir).ok()?;
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((e.path(), modified))
+        })
+        .max_by_key(|(_, modified)| *modified)
+        .map(|(path, _)| path)
+}
+
+fn open_logs_location() {
+    let log_dir = crate::get_log_directory();
+    if let Err(error) = std::fs::create_dir_all(&log_dir) {
+        tracing::warn!(
+            "[UI] Could not create logs directory {}: {error}",
+            log_dir.display()
+        );
+    }
+    if let Some(active_log) = crate::current_log_file() {
+        tracing::info!("[UI] Revealing active log file: {}", active_log.display());
+        if active_log.exists() {
+            reveal_in_file_explorer(&active_log);
+            return;
+        }
+    }
+    if let Some(latest) = latest_log_file(&log_dir) {
+        tracing::info!("[UI] Revealing latest log file: {}", latest.display());
+        reveal_in_file_explorer(&latest);
+        return;
+    }
+    tracing::info!("[UI] Opening logs folder: {}", log_dir.display());
+    open_in_file_explorer(&log_dir);
+}
+
 /// Roman-numeral label (I-IV) for an enchantment tier number 1-4.
 fn roman_tier(tier: u8) -> &'static str {
     match tier {
@@ -556,6 +664,7 @@ pub struct RealmHoundApp {
     debug_window_height: String,
     /// Validation message for the Debug "App resolution" apply action.
     debug_window_error: Option<String>,
+    debug_log_path_copied_at: Option<Instant>,
     /// Active tab
     active_tab: ActiveTab,
     /// Active tab on the previous frame, used to detect tab activation so a
@@ -1108,6 +1217,7 @@ impl RealmHoundApp {
             debug_window_width: String::new(),
             debug_window_height: String::new(),
             debug_window_error: None,
+            debug_log_path_copied_at: None,
             active_tab: ActiveTab::LiveFeed, // Default to Live Feed tab
             last_active_tab: ActiveTab::LiveFeed,
             chat_panel,
@@ -1880,7 +1990,7 @@ impl RealmHoundApp {
         egui::Area::new(egui::Id::new("about_dialog_host"))
             .fixed_pos(egui::pos2(0.0, 0.0))
             .show(ctx, |ui| {
-                shadcn.dialog(ui, "about_modal", &mut open, PKG_NAME, 360.0, 520.0, |ui| {
+                shadcn.dialog(ui, "about_modal", &mut open, PKG_NAME, 360.0, 560.0, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(format!("Version {}", VERSION)).size(16.0));
                         ui.add_space(6.0);
@@ -1976,6 +2086,18 @@ impl RealmHoundApp {
                         if join.clicked() {
                             ui.ctx()
                                 .open_url(egui::OpenUrl::new_tab("https://discord.gg/4zdy5Z4Sfd"));
+                        }
+
+                        ui.add_space(6.0);
+                        if shadcn
+                            .btn(ui, "📂 Open Logs")
+                            .hover_tip(
+                                "Open the logs folder and highlight this session's log file. \
+                                 Safe to share while RealmHound is running.",
+                            )
+                            .clicked()
+                        {
+                            open_logs_location();
                         }
 
                         ui.add_space(10.0);
@@ -5095,6 +5217,73 @@ impl RealmHoundApp {
         ui.heading("Debug");
         ui.add_space(8.0);
 
+        shadcn.card(ui, "dbg_logs", "Logs", |ui| {
+            let log_dir = crate::get_log_directory();
+            let active_log = crate::current_log_file();
+
+            ui.label(
+                RichText::new(
+                    "Session logs are saved automatically and updated continuously while \
+                     RealmHound is running. You can share the active log file without \
+                     closing the app (the last 10 sessions are kept in the same folder).",
+                )
+                .weak(),
+            );
+            ui.add_space(6.0);
+
+            let display_path = active_log.as_ref().unwrap_or(&log_dir);
+            let path_label = if active_log.is_some() {
+                format!("Active log: {}", display_path.display())
+            } else {
+                format!("Logs folder: {}", display_path.display())
+            };
+            ui.label(RichText::new(path_label).weak());
+            ui.add_space(6.0);
+
+            let recently_copied = self
+                .debug_log_path_copied_at
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                .unwrap_or(false);
+            if recently_copied {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+
+            ui.horizontal(|ui| {
+                let open_label = if active_log.is_some() {
+                    "📂 Reveal Active Log"
+                } else {
+                    "📂 Open Logs Folder"
+                };
+                if shadcn
+                    .btn(ui, open_label)
+                    .hover_tip(
+                        "Open the logs folder in your file manager and highlight the current \
+                         session log file when available.",
+                    )
+                    .clicked()
+                {
+                    open_logs_location();
+                }
+
+                let copy_label = if recently_copied {
+                    "✓ Copied"
+                } else {
+                    "📋 Copy Path"
+                };
+                if shadcn
+                    .btn(ui, copy_label)
+                    .hover_tip("Copy this path to the clipboard.")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(display_path.display().to_string());
+                    self.debug_log_path_copied_at = Some(Instant::now());
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
         shadcn.card(ui, "dbg_packet_capture", "Packet capture", |ui| {
             ui.label(
                 RichText::new(
@@ -5126,6 +5315,15 @@ impl RealmHoundApp {
             ui.label(RichText::new(format!("Output folder: {}", dir.display())).weak());
             if !self.record_raw_packets {
                 ui.label(RichText::new("Not recording.").weak());
+            }
+            ui.add_space(4.0);
+            if shadcn
+                .btn(ui, "📂 Open Captures Folder")
+                .hover_tip("Open the packet captures folder in your file manager.")
+                .clicked()
+            {
+                let _ = std::fs::create_dir_all(&dir);
+                open_in_file_explorer(&dir);
             }
         });
 

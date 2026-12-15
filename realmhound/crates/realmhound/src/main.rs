@@ -1587,13 +1587,13 @@ fn theme_log_filter(level: Level) -> Targets {
         .with_target("symphonia_bundle_mp3", Level::WARN)
 }
 
-/// Initialize logging based on build type.
-///
-/// - Debug builds: Log to console (stdout)
-/// - Release builds: Log to session files in logs/ directory
-///
-/// Returns a guard that must be kept alive for the duration of the program
-/// to ensure logs are flushed properly.
+static CURRENT_LOG_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn current_log_file() -> Option<std::path::PathBuf> {
+    CURRENT_LOG_FILE.get().cloned()
+}
+
+/// Returns a guard that must stay alive for the program duration to flush buffered logs.
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let level = if cfg!(debug_assertions) {
         Level::DEBUG
@@ -1601,55 +1601,53 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         Level::INFO
     };
 
-    if cfg!(debug_assertions) {
-        // Debug build: log to console
-        tracing_subscriber::registry()
-            .with(
-                fmt::layer()
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .compact(),
-            )
-            .with(theme_log_filter(level))
-            .init();
-        None
-    } else {
-        // Release build: log to file
-        let log_dir = get_log_directory();
+    let log_dir = get_log_directory();
+    let (file_layer, guard) = match fs::create_dir_all(&log_dir) {
+        Ok(()) => {
+            // Keep 9 previous sessions so the new file brings the total to 10.
+            cleanup_old_logs(&log_dir, 9);
 
-        // Create logs directory if it doesn't exist
-        if let Err(e) = fs::create_dir_all(&log_dir) {
-            eprintln!("Failed to create log directory: {}", e);
-            return None;
+            let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+            let log_filename = format!("RealmHound_{}.log", timestamp);
+            let log_path = log_dir.join(&log_filename);
+
+            let file_appender = tracing_appender::rolling::never(&log_dir, &log_filename);
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+            let _ = CURRENT_LOG_FILE.set(log_path);
+
+            let layer = fmt::layer()
+                .with_writer(non_blocking)
+                .with_target(false)
+                .with_thread_ids(false)
+                .with_ansi(false);
+
+            (Some(layer), Some(guard))
         }
+        Err(e) => {
+            eprintln!("Failed to create log directory: {}", e);
+            (None, None)
+        }
+    };
 
-        // Clean up old log files (keep last 10 sessions)
-        cleanup_old_logs(&log_dir, 10);
+    let console_layer = cfg!(debug_assertions).then(|| {
+        fmt::layer()
+            .with_target(false)
+            .with_thread_ids(false)
+            .compact()
+    });
 
-        // Create session log file with timestamp
-        let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let log_filename = format!("RealmHound_{}.log", timestamp);
+    tracing_subscriber::registry()
+        .with(theme_log_filter(level))
+        .with(file_layer)
+        .with(console_layer)
+        .init();
 
-        let file_appender = tracing_appender::rolling::never(&log_dir, &log_filename);
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-
-        tracing_subscriber::registry()
-            .with(
-                fmt::layer()
-                    .with_writer(non_blocking)
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .with_ansi(false), // No ANSI colors in file
-            )
-            .with(theme_log_filter(level))
-            .init();
-
-        Some(guard)
-    }
+    guard
 }
 
 /// Get the directory for log files.
-fn get_log_directory() -> std::path::PathBuf {
+pub(crate) fn get_log_directory() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     {
         let base = std::env::var_os("XDG_STATE_HOME")

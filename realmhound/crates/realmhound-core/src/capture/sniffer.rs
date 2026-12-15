@@ -165,8 +165,8 @@ impl Sniffer {
             .unwrap_or_else(|| format!("tcp port {ROTMG_PORT}"));
         sniffer.set_filter(&filter)?;
 
-        tracing::info!(
-            "Capture format on {}: {:?} (link type {})",
+        tracing::debug!(
+            "[CAPTURE] Capture format on {}: {:?} (link type {})",
             interface.display_name(),
             packet_format,
             linktype.0
@@ -232,7 +232,7 @@ fn log_capture_stats(
     if let Some(stats) = sniffer.stats() {
         if stats.dropped > *last_dropped || stats.if_dropped > *last_if_dropped {
             tracing::warn!(
-                "Capture drops detected: {} kernel-dropped, {} iface-dropped, {} received \
+                "[CAPTURE] Capture drops detected: {} kernel-dropped, {} iface-dropped, {} received \
                  (the kernel capture buffer may be too small or the consumer too slow)",
                 stats.dropped,
                 stats.if_dropped,
@@ -244,7 +244,7 @@ fn log_capture_stats(
     }
     if queue_dropped > *last_queue_dropped {
         tracing::warn!(
-            "Capture queue overflow: {} packets dropped (oldest-first) because the GUI \
+            "[CAPTURE] Capture queue overflow: {} packets dropped (oldest-first) because the GUI \
              consumer fell behind (queue capacity {})",
             queue_dropped,
             DEFAULT_QUEUE_CAPACITY
@@ -512,6 +512,11 @@ pub fn start_capture(
     config: SnifferConfig,
 ) -> Result<(CaptureHandle, PacketReceiver), CaptureError> {
     let mut sniffer = Sniffer::new(interface, config)?;
+    tracing::info!(
+        "[CAPTURE] Active interface: {} ({:?})",
+        interface.display_name(),
+        sniffer.packet_format
+    );
     let handle = CaptureHandle::new();
     let stop_flag = handle.stop_flag.clone();
 
@@ -522,7 +527,7 @@ pub fn start_capture(
 
     // Spawn capture thread
     std::thread::spawn(move || {
-        tracing::info!("Capture thread started");
+        tracing::debug!("[CAPTURE] Capture thread started");
 
         let mut last_dropped = 0u32;
         let mut last_if_dropped = 0u32;
@@ -533,7 +538,7 @@ pub fn start_capture(
                 Ok(Some(packet)) => {
                     if tx.send(packet).is_err() {
                         // Receiver dropped, stop capturing
-                        tracing::warn!("Packet receiver dropped, stopping capture");
+                        tracing::warn!("[CAPTURE] Packet receiver dropped, stopping capture");
                         break;
                     }
                     packet_count += 1;
@@ -551,13 +556,13 @@ pub fn start_capture(
                     // Timeout, continue loop
                 }
                 Err(e) => {
-                    tracing::error!("Capture error: {}", e);
+                    tracing::error!("[CAPTURE] Capture error: {}", e);
                     break;
                 }
             }
         }
 
-        tracing::info!("Capture thread stopped");
+        tracing::debug!("[CAPTURE] Capture thread stopped");
     });
 
     Ok((handle, rx))
@@ -620,7 +625,7 @@ pub fn start_capture_auto_detect(
             // Windows VPN and loopback capture devices need not advertise an active IPv4 address.
             if !cfg!(windows) && !interface.is_likely_active() {
                 tracing::debug!(
-                    "Skipping interface {} (no active IPv4)",
+                    "[CAPTURE] Skipping interface {} (no active IPv4)",
                     interface.display_name()
                 );
                 continue;
@@ -632,7 +637,7 @@ pub fn start_capture_auto_detect(
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "Failed to open {} for capture: {}",
+                        "[CAPTURE] Failed to open {} for capture: {}",
                         interface.display_name(),
                         e
                     );
@@ -653,7 +658,7 @@ pub fn start_capture_auto_detect(
             let found = found_interface.clone();
             let tx = tx.clone();
             let detected_tx = detected_tx.clone();
-            tracing::info!("Started sniffer on {}", iface_name);
+            tracing::debug!("[CAPTURE] Started sniffer on {}", iface_name);
             std::thread::spawn(move || {
                 capture_on_interface(sniffer, iface_name, stop_flag, found, tx, detected_tx);
             });
@@ -662,7 +667,7 @@ pub fn start_capture_auto_detect(
         // Drop the template sender so only the per-thread clones keep the queue open.
         drop(tx);
 
-        tracing::info!("Auto-detect started on {} interfaces", count);
+        tracing::debug!("[CAPTURE] Auto-detect started on {} interfaces", count);
 
         Ok((handle, rx, detected_rx))
     }
@@ -682,7 +687,7 @@ fn capture_on_interface(
         // If another interface was found, exit this thread
         if found_interface.load(Ordering::SeqCst) {
             tracing::debug!(
-                "Interface {} stopping (another interface found)",
+                "[CAPTURE] Interface {} stopping (another interface found)",
                 interface_name
             );
             return;
@@ -697,7 +702,7 @@ fn capture_on_interface(
                     return;
                 }
                 tracing::info!(
-                    "Auto-detected RotMG traffic on {} ({:?})",
+                    "[CAPTURE] Active interface: {} ({:?})",
                     interface_name,
                     packet.packet_format
                 );
@@ -710,7 +715,7 @@ fn capture_on_interface(
 
                 // Send the packet
                 if tx.send(packet).is_err() {
-                    tracing::warn!("Packet receiver dropped");
+                    tracing::warn!("[CAPTURE] Packet receiver dropped");
                     return;
                 }
 
@@ -722,7 +727,11 @@ fn capture_on_interface(
                 // Timeout, continue
             }
             Err(e) => {
-                tracing::warn!("Interface {} capture error: {}", interface_name, e);
+                tracing::warn!(
+                    "[CAPTURE] Interface {} capture error: {}",
+                    interface_name,
+                    e
+                );
                 return;
             }
         }
@@ -755,12 +764,12 @@ fn capture_remaining(mut sniffer: Sniffer, stop_flag: Arc<AtomicBool>, tx: Packe
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::error!("Capture error: {}", e);
+                tracing::error!("[CAPTURE] Capture error: {}", e);
                 return;
             }
         }
     }
-    tracing::info!("Capture stopped");
+    tracing::debug!("[CAPTURE] Capture stopped");
 }
 
 #[cfg(test)]

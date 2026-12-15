@@ -46,7 +46,7 @@ impl RotmgPacket for DamageWithEffectPacket {
         let value = reader.read_f32()?;
 
         tracing::debug!(
-            "[DAMAGE_WITH_EFFECT] target_id={}, effects={:?}, damage_amount={}, info={}, bullet_id={}, object_id={}, effect_id={}, value={}",
+            "[COMBAT] DamageWithEffect target_id={}, effects={:?}, damage_amount={}, info={}, bullet_id={}, object_id={}, effect_id={}, value={}",
             target_id,
             effects,
             damage_amount,

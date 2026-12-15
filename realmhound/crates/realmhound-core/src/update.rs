@@ -265,7 +265,7 @@ impl UpdateChecker {
             return;
         }
 
-        info!("Checking for updates...");
+        debug!("[UPDATE] Checking for updates...");
         self.state = UpdateState::Checking;
         self.check_in_progress = true;
         self.last_check = Some(Instant::now());
@@ -299,7 +299,7 @@ impl UpdateChecker {
                         self.process_manifest(manifest);
                     }
                     Err(e) => {
-                        warn!("Update check failed: {}", e);
+                        warn!("[UPDATE] Update check failed: {}", e);
                         self.state = UpdateState::Error(UpdateError::new(e));
                     }
                 }
@@ -329,7 +329,7 @@ impl UpdateChecker {
                 // Current version is older, update available
                 let new_releases = get_releases_since(&manifest, &self.current_version);
                 info!(
-                    "Update available: {} -> {} ({} new releases)",
+                    "[UPDATE] Update available: {} -> {} ({} new releases)",
                     self.current_version,
                     manifest.latest_version,
                     new_releases.len()
@@ -340,7 +340,7 @@ impl UpdateChecker {
                 };
             }
             Ordering::Equal | Ordering::Greater => {
-                debug!("App is up to date (v{})", self.current_version);
+                debug!("[UPDATE] App is up to date (v{})", self.current_version);
                 self.state = UpdateState::UpToDate;
             }
         }
@@ -383,7 +383,7 @@ fn fetch_manifest_blocking() -> Result<VersionManifest, String> {
         .map_err(|e| format!("Failed to parse version manifest: {}", e))?;
 
     debug!(
-        "Fetched version manifest: latest = {}",
+        "[UPDATE] Fetched version manifest: latest = {}",
         manifest.latest_version
     );
     Ok(manifest)
@@ -401,7 +401,7 @@ pub fn compare_versions(current: &str, latest: &str) -> Ordering {
         _ => {
             // Fallback to string comparison if not valid semver
             warn!(
-                "Could not parse versions as semver: current='{}', latest='{}'",
+                "[UPDATE] Could not parse versions as semver: current='{}', latest='{}'",
                 current, latest
             );
             current.cmp(latest)
@@ -580,7 +580,7 @@ impl SelfUpdater {
                     *state.lock().unwrap() = SelfUpdateState::ReadyToApply;
                 }
                 Err(e) => {
-                    warn!("Self-update download failed: {}", e);
+                    warn!("[UPDATE] Self-update download failed: {}", e);
                     *state.lock().unwrap() = SelfUpdateState::Failed(e);
                 }
             }
@@ -789,7 +789,11 @@ fn download_update(
 
     let new_path = download_path()?;
 
-    info!("Downloading update from {} to {:?}", url, new_path);
+    info!(
+        "[UPDATE] Downloading update from {} to {}",
+        url,
+        crate::logging::redact_path(&new_path)
+    );
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
@@ -865,7 +869,7 @@ fn download_update(
             expected_sha256, actual
         ));
     }
-    info!("SHA-256 verified: {}", actual);
+    debug!("[UPDATE] SHA-256 verified: {}", actual);
 
     // A downloaded file is not executable on Unix until it is marked so.
     #[cfg(unix)]
@@ -875,7 +879,7 @@ fn download_update(
             .map_err(|e| format!("Failed to mark update executable: {}", e))?;
     }
 
-    info!("Download complete: {} bytes", downloaded);
+    info!("[UPDATE] Download complete ({downloaded} bytes, sha256 verified)");
 
     // A hash match proves the bytes are the published ones, not that this host
     // can run them. Refuse a wrong-architecture or missing-library binary
@@ -1031,7 +1035,10 @@ fn stage_executable_swap_at(
         }
     }
 
-    info!("Applying update: swapping {:?}", current_exe);
+    info!(
+        "[UPDATE] Applying update: swapping {}",
+        crate::logging::redact_path(current_exe)
+    );
 
     // Remove previous .old file if it exists
     if old_path.exists() {
@@ -1136,7 +1143,10 @@ fn stage_bundle_swap_at(
         std::fs::remove_dir_all(&old_path).map_err(|e| swap_error(&old_path, &e))?;
     }
 
-    info!("Applying update: swapping {:?}", bundle);
+    info!(
+        "[UPDATE] Applying update: swapping {}",
+        crate::logging::redact_path(bundle)
+    );
 
     std::fs::rename(bundle, &old_path).map_err(|e| swap_error(bundle, &e))?;
 
@@ -1204,8 +1214,12 @@ pub fn cleanup_old_exe() {
             };
             if path.exists() {
                 match std::fs::remove_dir_all(&path) {
-                    Ok(()) => info!("Cleaned up {:?}", path),
-                    Err(e) => debug!("Could not clean up {:?}: {}", path, e),
+                    Ok(()) => debug!("[UPDATE] Cleaned up {}", crate::logging::redact_path(&path)),
+                    Err(e) => debug!(
+                        "[UPDATE] Could not clean up {}: {}",
+                        crate::logging::redact_path(&path),
+                        e
+                    ),
                 }
             }
         }
@@ -1226,8 +1240,15 @@ pub fn cleanup_old_exe() {
             };
             if old_path.exists() {
                 match std::fs::remove_file(&old_path) {
-                    Ok(()) => info!("Cleaned up old exe: {:?}", old_path),
-                    Err(e) => debug!("Could not clean up old exe: {}", e),
+                    Ok(()) => debug!(
+                        "[UPDATE] Cleaned up old exe: {}",
+                        crate::logging::redact_path(&old_path)
+                    ),
+                    Err(e) => debug!(
+                        "[UPDATE] Could not clean up old exe {}: {}",
+                        crate::logging::redact_path(&old_path),
+                        e
+                    ),
                 }
             }
         }
@@ -1245,8 +1266,15 @@ fn cleanup_linux_exe(current_exe: &std::path::Path) {
     if let Some(new_path) = sibling_with_suffix(current_exe, ".new") {
         if new_path.exists() {
             match std::fs::remove_file(&new_path) {
-                Ok(()) => info!("Removed incomplete update download: {:?}", new_path),
-                Err(e) => debug!("Could not remove {:?}: {}", new_path, e),
+                Ok(()) => debug!(
+                    "[UPDATE] Removed incomplete update download: {}",
+                    crate::logging::redact_path(&new_path)
+                ),
+                Err(e) => debug!(
+                    "[UPDATE] Could not remove {}: {}",
+                    crate::logging::redact_path(&new_path),
+                    e
+                ),
             }
         }
     }
@@ -1261,15 +1289,22 @@ fn cleanup_linux_exe(current_exe: &std::path::Path) {
         .map(|version| version.trim() == env!("CARGO_PKG_VERSION"))
         .unwrap_or(false);
     if !confirmed {
-        info!(
-            "Keeping the previous RealmHound at {:?} until this version starts successfully",
-            old_path
+        debug!(
+            "[UPDATE] Keeping the previous RealmHound at {} until this version starts successfully",
+            crate::logging::redact_path(&old_path)
         );
         return;
     }
     match std::fs::remove_file(&old_path) {
-        Ok(()) => info!("Cleaned up old exe: {:?}", old_path),
-        Err(e) => debug!("Could not clean up old exe: {}", e),
+        Ok(()) => debug!(
+            "[UPDATE] Cleaned up old exe: {}",
+            crate::logging::redact_path(&old_path)
+        ),
+        Err(e) => debug!(
+            "[UPDATE] Could not clean up old exe {}: {}",
+            crate::logging::redact_path(&old_path),
+            e
+        ),
     }
 }
 

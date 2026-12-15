@@ -76,14 +76,11 @@ impl CaptureManager {
                 self.detected_interface_rx = Some(detected_rx);
                 self.capturing = true;
                 self.detected_interface = None;
-
-                let count = interfaces.len();
-                tracing::info!("Auto-detect capture started on {} interfaces", count);
                 Ok(())
             }
             Err(e) => {
                 let msg = format!("Failed to start capture: {}", e);
-                tracing::error!("{}", msg);
+                tracing::error!("[CAPTURE] {}", msg);
                 Err(msg)
             }
         }
@@ -97,7 +94,7 @@ impl CaptureManager {
         if let Some(rx) = &mut self.detected_interface_rx {
             match rx.try_recv() {
                 Ok(name) => {
-                    tracing::info!("Auto-detected active interface: {}", name);
+                    tracing::debug!("[CAPTURE] Auto-detected active interface: {}", name);
                     self.detected_interface = Some(name);
                     self.detected_interface_rx = None;
                 }

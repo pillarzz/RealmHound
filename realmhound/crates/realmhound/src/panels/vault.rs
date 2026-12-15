@@ -233,12 +233,6 @@ impl VaultPanel {
         if let Some(rx) = &self.api_result_rx {
             match rx.try_recv() {
                 Ok(Ok((account_data, xml))) => {
-                    tracing::info!(
-                        "Loaded account data: {} chars, {} vault chests, {} gifts",
-                        account_data.characters.len(),
-                        account_data.vault.chest_count(),
-                        account_data.gifts.count()
-                    );
                     // Save to cache
                     if let Some(xml) = xml {
                         self.save_cache(&xml);
@@ -250,7 +244,7 @@ impl VaultPanel {
                     self.api_result_rx = None;
                 }
                 Ok(Err(e)) => {
-                    tracing::error!("API error: {}", e);
+                    tracing::error!("[VAULT] API error: {}", e);
                     self.fetch_state = VaultFetchState::Error(e);
                     self.api_result_rx = None;
                 }
@@ -284,26 +278,28 @@ impl VaultPanel {
                 Ok(xml) => {
                     if xml.contains("<Error>Account in use</Error>") {
                         let _ = tx.send(Err(
-                            "Account in use - close the game to fetch vault data.".to_string(),
+                            "char/list: Account in use - close the game to fetch vault data."
+                                .to_string(),
                         ));
                         return;
                     }
                     if xml.contains("<Error>") {
-                        let _ = tx.send(Err("Server returned an error".to_string()));
+                        let _ = tx.send(Err("char/list: Server returned an error".to_string()));
                         return;
                     }
                     let xml_clone = xml.clone();
                     let result = parse_account_data(&xml)
                         .map(|data| (data, Some(xml_clone)))
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| format!("char/list parse failed: {e}"));
                     let _ = tx.send(result);
                 }
                 Err(e) => {
                     let msg = match &e {
-                        realmhound_core::api::ApiError::Auth(_) => {
+                        realmhound_core::api::ApiError::Auth(_) => format!(
+                            "char/list auth failed: {}",
                             realmhound_core::api::token_expiry_message(captured_at)
-                        }
-                        other => other.to_string(),
+                        ),
+                        other => format!("char/list request failed: {other}"),
                     };
                     let _ = tx.send(Err(msg));
                 }

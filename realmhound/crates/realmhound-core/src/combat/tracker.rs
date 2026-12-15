@@ -2656,7 +2656,7 @@ impl CombatTracker {
         if let Some(name) = speaker {
             if let Some(boss_type) = crate::assets::shatters_hm_named_boss(name) {
                 if self.shatters_hm_named.insert(boss_type) {
-                    tracing::info!("[SHATTERS_HM] {name} speaks: that boss is hard mode");
+                    tracing::debug!("[COMBAT] Shatters HM: {name} speaks (boss is hard mode)");
                 }
             }
         }
@@ -2666,7 +2666,7 @@ impl CombatTracker {
         // inferred from these latches when his fight ends.
         if let Some(boss) = crate::assets::spectral_hm_taunt_boss(text) {
             if self.spectral_hm_bosses.insert(boss) {
-                tracing::info!("[SPECTRAL_HM] hard mode: {boss} cleared its objectives");
+                tracing::debug!("[COMBAT] Spectral HM: {boss} cleared its objectives");
             }
             return Vec::new();
         }
@@ -2717,7 +2717,9 @@ impl CombatTracker {
             .get(&target_id)
             .is_some_and(|o| o.object_type == crate::assets::MV_CHALLENGE_GATE_TYPE);
         if is_gate {
-            tracing::info!("[MV] Challenge Gate attacked by the local player: run is petless");
+            tracing::debug!(
+                "[COMBAT] MV Challenge Gate attacked by the local player: run is petless"
+            );
             self.mv_petless = true;
         }
     }
@@ -2806,8 +2808,8 @@ impl CombatTracker {
         // it, and the Sentinel stays regular. This is the accepted gap -- an Idol
         // killed out of view reads the same way.
         if self.shatters_bridge_engaged {
-            tracing::info!(
-                "[SHATTERS_HM] Stone Idol at {hp}/{max_hp} HP read after the bridge \
+            tracing::debug!(
+                "[COMBAT] Shatters HM: Stone Idol at {hp}/{max_hp} HP read after the bridge \
                  fight started: not proof of hard mode for the bridge"
             );
             return;
@@ -2828,7 +2830,7 @@ impl CombatTracker {
     /// diagnosed from the log.
     fn confirm_shatters_hm_bridge(&mut self, evidence: &str) {
         if !self.shatters_hm_bridge {
-            tracing::info!("[SHATTERS_HM] hard mode at the bridge stage: {evidence}");
+            tracing::debug!("[COMBAT] Shatters HM bridge stage: {evidence}");
             self.shatters_hm_bridge = true;
         }
     }
@@ -2837,7 +2839,7 @@ impl CombatTracker {
     /// the same logging as [`Self::confirm_shatters_hm_bridge`].
     fn confirm_shatters_hm_late(&mut self, evidence: &str) {
         if !self.shatters_hm_late {
-            tracing::info!("[SHATTERS_HM] hard mode at the late stage: {evidence}");
+            tracing::debug!("[COMBAT] Shatters HM late stage: {evidence}");
             self.shatters_hm_late = true;
         }
     }
@@ -3003,7 +3005,6 @@ impl CombatTracker {
         }
         let mut fight = self.fights.remove(&object_id)?;
         // Fold the final observed HP into the minimum before deciding.
-        let last_hp = last.as_ref().map(|obj| obj.hp as i64);
         if let Some(obj) = &last {
             fight.min_hp_seen = fight.min_hp_seen.min(obj.hp as i64);
         }
@@ -3038,43 +3039,6 @@ impl CombatTracker {
             if start_hp > 0 && total_damage * 10 >= start_hp * 9 {
                 fight.killed = true;
             }
-        }
-        // TEMP DIAGNOSTIC: self-destruct bosses (e.g. Kogbold
-        // Expedition Engine) can be misrecorded as Escaped in large groups where
-        // local-only tracked damage never reaches the 90% threshold. Log the raw
-        // signals from every self-destruct removal so a reliable death signal can
-        // be identified. Remove once a fix is in place.
-        if get_asset_manager().is_self_destruct_boss(fight.boss_object_type) {
-            let start_hp = fight.boss_start_hp as i64;
-            let total_damage: i64 = fight.attackers.values().map(|a| a.damage).sum();
-            let dmg_frac = if start_hp > 0 {
-                total_damage as f64 / start_hp as f64
-            } else {
-                0.0
-            };
-            let min_hp_frac = if max_hp > 0 {
-                fight.min_hp_seen as f64 / max_hp as f64
-            } else {
-                0.0
-            };
-            tracing::warn!(
-                "[KOGBOLD-DIAG] type={} id={} killed={} start_hp={} max_hp={} \
-                 min_hp_seen={} min_hp_frac={:.3} last_hp={:?} tracked_dmg={} \
-                 dmg_frac={:.3} attackers={} reached_zero={} dipped_lethal={}",
-                fight.boss_object_type,
-                fight.boss_object_id,
-                fight.killed,
-                start_hp,
-                max_hp,
-                fight.min_hp_seen,
-                min_hp_frac,
-                last_hp,
-                total_damage,
-                dmg_frac,
-                fight.attackers.len(),
-                reached_zero,
-                dipped_lethal,
-            );
         }
         self.suspend_or_finalize(fight, time_ms)
     }

@@ -196,7 +196,7 @@ impl DungeonDropData {
 
     fn from_json(json: &str) -> Self {
         let raw: RawRoot = serde_json::from_str(json).unwrap_or_else(|e| {
-            eprintln!("Failed to parse dungeon_drops.json: {e}");
+            tracing::error!("[ASSETS] Failed to parse dungeon_drops.json: {e}");
             RawRoot { biomes: Vec::new() }
         });
 

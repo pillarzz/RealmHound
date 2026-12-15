@@ -158,7 +158,7 @@ fn open_in_file_explorer(path: &std::path::Path) {
     if let Err(error) = std::process::Command::new(opener).arg(path).spawn() {
         tracing::warn!(
             "[UI] Could not open {} with {opener}: {error}",
-            path.display()
+            realmhound_core::logging::redact_path(path)
         );
     }
 }
@@ -196,13 +196,13 @@ fn reveal_in_file_explorer(path: &std::path::Path) {
                 }
                 tracing::warn!(
                     "[UI] SHOpenFolderAndSelectItems failed for {} (HRESULT 0x{:08x})",
-                    path.display(),
+                    realmhound_core::logging::redact_path(path),
                     hr as u32
                 );
             } else {
                 tracing::warn!(
                     "[UI] ILCreateFromPathW returned null for {}",
-                    path.display()
+                    realmhound_core::logging::redact_path(path)
                 );
             }
         }
@@ -220,7 +220,7 @@ fn reveal_in_file_explorer(path: &std::path::Path) {
         {
             tracing::warn!(
                 "[UI] Could not reveal {} in Finder: {error}",
-                path.display()
+                realmhound_core::logging::redact_path(path)
             );
             open_in_file_explorer(path.parent().unwrap_or(path));
         }
@@ -310,7 +310,7 @@ fn reveal_in_file_explorer(path: &std::path::Path) {
     }
 
     let uri = path_to_file_uri(path);
-    let path_display = path.display().to_string();
+    let path_display = realmhound_core::logging::redact_path(path);
     std::thread::spawn(move || {
         if !reveal_via_file_manager_dbus(&uri) {
             tracing::warn!(
@@ -339,22 +339,31 @@ fn open_logs_location() {
     if let Err(error) = std::fs::create_dir_all(&log_dir) {
         tracing::warn!(
             "[UI] Could not create logs directory {}: {error}",
-            log_dir.display()
+            realmhound_core::logging::redact_path(&log_dir)
         );
     }
     if let Some(active_log) = crate::current_log_file() {
-        tracing::info!("[UI] Revealing active log file: {}", active_log.display());
+        tracing::debug!(
+            "[UI] Revealing active log file: {}",
+            realmhound_core::logging::redact_path(&active_log)
+        );
         if active_log.exists() {
             reveal_in_file_explorer(&active_log);
             return;
         }
     }
     if let Some(latest) = latest_log_file(&log_dir) {
-        tracing::info!("[UI] Revealing latest log file: {}", latest.display());
+        tracing::debug!(
+            "[UI] Revealing latest log file: {}",
+            realmhound_core::logging::redact_path(&latest)
+        );
         reveal_in_file_explorer(&latest);
         return;
     }
-    tracing::info!("[UI] Opening logs folder: {}", log_dir.display());
+    tracing::debug!(
+        "[UI] Opening logs folder: {}",
+        realmhound_core::logging::redact_path(&log_dir)
+    );
     open_in_file_explorer(&log_dir);
 }
 
@@ -1168,10 +1177,18 @@ impl RealmHoundApp {
         let account_data = account
             .load_account_data_strict()
             .map_err(|e| AppStartError::AccountData(e.to_string()))?;
+        let overlays_enabled = settings
+            .read()
+            .map(|s| s.overlays.any_visible())
+            .unwrap_or(false);
         tracing::info!(
-            "[ACCOUNT] Loaded account data: {} chars, gen={}",
+            "[STARTUP] Profile ready: name='{}' chars={} regular_vault={} seasonal_vault={} exalt_classes={} overlays={}",
+            account.display_name().unwrap_or("-"),
             account_data.characters.characters.len(),
-            account_data.generation()
+            account_data.regular_vault.vault_item_count(),
+            account_data.seasonal_vault.vault_item_count(),
+            account_data.characters.exaltation_stats.len(),
+            overlays_enabled
         );
 
         let mut live_feed_panel = LiveFeedPanel::new();
@@ -1541,7 +1558,7 @@ impl RealmHoundApp {
         // silent loss of capture.
         #[cfg(target_os = "linux")]
         if let Err(message) = realmhound_core::capture::linux_helper::startup_compatibility() {
-            tracing::error!("{}", message);
+            tracing::error!("[CAPTURE] {}", message);
             self.capture_start_error = Some(message);
             return;
         }
@@ -1557,7 +1574,7 @@ impl RealmHoundApp {
                 self.live_feed_panel.clear_realm_state(); // Clear realm status bar
             }
             Err(e) => {
-                tracing::error!("{}", e);
+                tracing::error!("[CAPTURE] {}", e);
                 // Keep the new visible-error UI Linux-only so Windows/macOS
                 // startup behavior is unchanged.
                 #[cfg(target_os = "linux")]
@@ -1862,7 +1879,7 @@ impl RealmHoundApp {
                     s.characters.last_live_char_id = Some(id);
                     s.save();
                 }
-                tracing::info!(char_id = id, "[WIDGET] Persisted last-seen live character");
+                tracing::debug!(char_id = id, "[WIDGET] Persisted last-seen live character");
             }
         }
         // Track the main game-client socket so we can map it to its owning OS
@@ -7680,7 +7697,7 @@ impl RealmHoundApp {
                     Err(e) => {
                         tracing::warn!(
                             "[SOUND] Failed to inspect custom sound {}: {}",
-                            picked.display(),
+                            realmhound_core::logging::redact_path(&picked),
                             e
                         );
                         rfd::MessageDialog::new()
@@ -7694,7 +7711,7 @@ impl RealmHoundApp {
                 if metadata.len() > crate::sound::MAX_CUSTOM_SOUND_BYTES {
                     tracing::warn!(
                         "[SOUND] Rejected custom sound (too large): {}",
-                        picked.display()
+                        realmhound_core::logging::redact_path(&picked)
                     );
                     rfd::MessageDialog::new()
                         .set_title("Custom sound is too large")
@@ -7706,7 +7723,11 @@ impl RealmHoundApp {
                         .show();
                 } else if let Some(dir) = custom_sounds_dir() {
                     if let Err(e) = fs::create_dir_all(&dir) {
-                        tracing::warn!("[SOUND] Failed to create custom sounds dir: {}", e);
+                        tracing::warn!(
+                            "[SOUND] Failed to create custom sounds dir {}: {}",
+                            realmhound_core::logging::redact_path(&dir),
+                            e
+                        );
                     } else {
                         // Use sound key + original extension as filename. Sanitize
                         // the key so it is always a safe single-path-segment name.
@@ -7730,13 +7751,13 @@ impl RealmHoundApp {
                                 tracing::info!(
                                     "[SOUND] Custom sound set for {}: {}",
                                     key,
-                                    dest_path.display()
+                                    realmhound_core::logging::redact_path(&dest_path)
                                 );
                             }
                             Err(e) => {
                                 tracing::warn!(
                                     "[SOUND] Failed to copy custom sound to {}: {}",
-                                    dest_path.display(),
+                                    realmhound_core::logging::redact_path(&dest_path),
                                     e
                                 );
                             }
@@ -7856,7 +7877,7 @@ impl RealmHoundApp {
                                 self.pending_relaunch = Some(RelaunchReason::AccountSwitch(key));
                             }
                             Err(e) => {
-                                tracing::error!("[SWITCH] validation failed: {e}");
+                                tracing::error!("[ACCOUNT] Switch validation failed: {e}");
                                 self.switch_error = Some(format!("Cannot switch: {e}"));
                             }
                         }
@@ -7912,7 +7933,7 @@ impl RealmHoundApp {
                                 ProfileLock::acquire(self.account.storage_root(), target_key);
                             match lock {
                                 Err(e) => {
-                                    tracing::error!("[DELETE] lock failed: {e}");
+                                    tracing::error!("[ACCOUNT] Delete lock failed: {e}");
                                     self.delete_error = Some(format!(
                                         "Cannot delete: profile is in use by another process"
                                     ));
@@ -7927,7 +7948,7 @@ impl RealmHoundApp {
                                                 .retain(|e| e.key() != target_key);
                                         }
                                         Err(e) => {
-                                            tracing::error!("[DELETE] failed: {e}");
+                                            tracing::error!("[ACCOUNT] Delete failed: {e}");
                                             self.delete_error =
                                                 Some(format!("Cannot delete account: {e}"));
                                         }
@@ -10875,13 +10896,12 @@ impl eframe::App for RealmHoundApp {
         #[cfg(windows)]
         crate::apply_window_chrome(&*_frame);
 
-        #[cfg(all(feature = "latency-diagnostics", windows))]
         {
             use eframe::glow::HasContext as _;
 
             static GRAPHICS_DIAGNOSTICS: std::sync::Once = std::sync::Once::new();
             GRAPHICS_DIAGNOSTICS.call_once(|| {
-                if let Some(gl) = _frame.gl() {
+                let (renderer, vendor, version) = if let Some(gl) = _frame.gl() {
                     // The eframe update callback runs with its OpenGL context current.
                     let (renderer, vendor, version) = unsafe {
                         (
@@ -10890,17 +10910,33 @@ impl eframe::App for RealmHoundApp {
                             gl.get_parameter_string(eframe::glow::VERSION),
                         )
                     };
-                    tracing::info!(
-                        "[LATENCY][SYSTEM] graphics_renderer=\"{}\" graphics_vendor=\"{}\" graphics_version=\"{}\"",
+                    (
                         crate::sanitize_system_label(&renderer),
                         crate::sanitize_system_label(&vendor),
-                        crate::sanitize_system_label(&version)
-                    );
+                        crate::sanitize_system_label(&version),
+                    )
                 } else {
-                    tracing::info!(
-                        "[LATENCY][SYSTEM] graphics_renderer=\"unknown\" graphics_vendor=\"unknown\" graphics_version=\"unknown\""
-                    );
-                }
+                    (
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                    )
+                };
+                #[cfg(target_os = "linux")]
+                tracing::info!(
+                    "[STARTUP] Graphics: renderer=\"{}\" vendor=\"{}\" version=\"{}\" display_backend=\"{}\"",
+                    renderer,
+                    vendor,
+                    version,
+                    crate::overlay::platform::display_backend_label()
+                );
+                #[cfg(not(target_os = "linux"))]
+                tracing::info!(
+                    "[STARTUP] Graphics: renderer=\"{}\" vendor=\"{}\" version=\"{}\"",
+                    renderer,
+                    vendor,
+                    version
+                );
             });
         }
 
@@ -11097,7 +11133,7 @@ impl eframe::App for RealmHoundApp {
                 settings.characters.last_live_char_id = self.last_live_char_id;
             }
             settings.save();
-            tracing::info!(
+            tracing::debug!(
                 last_live_char_id = ?settings.characters.last_live_char_id,
                 "[SETTINGS] Saved settings on exit"
             );

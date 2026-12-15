@@ -44,6 +44,15 @@ pub enum InstallKind {
 }
 
 impl InstallKind {
+    /// Short stable label for startup diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OfficialUser => "official-user",
+            Self::PackageManaged => "package-managed",
+            Self::Unmanaged => "unmanaged",
+        }
+    }
+
     /// A short user-facing explanation when this install cannot self-update.
     pub fn update_hint(self) -> Option<&'static str> {
         match self {

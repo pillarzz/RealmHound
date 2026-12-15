@@ -429,9 +429,13 @@ impl SpriteRenderer {
                     ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
                 self.shiny_texture =
                     Some(ctx.load_texture("shiny_overlay", color_image, TextureOptions::NEAREST));
-                tracing::debug!("Loaded embedded shiny overlay sprite ({}x{})", w, h);
+                tracing::debug!(
+                    "[ASSETS] Loaded embedded shiny overlay sprite ({}x{})",
+                    w,
+                    h
+                );
             } else {
-                tracing::warn!("Failed to decode embedded Shiny.png");
+                tracing::warn!("[ASSETS] Failed to decode embedded Shiny.png");
             }
         }
 
@@ -460,9 +464,14 @@ impl SpriteRenderer {
                         color_image,
                         TextureOptions::LINEAR,
                     ));
-                    tracing::debug!("Loaded embedded {} overlay sprite ({}x{})", name, w, h);
+                    tracing::debug!(
+                        "[ASSETS] Loaded embedded {} overlay sprite ({}x{})",
+                        name,
+                        w,
+                        h
+                    );
                 } else {
-                    tracing::warn!("Failed to decode embedded {}.png", name);
+                    tracing::warn!("[ASSETS] Failed to decode embedded {}.png", name);
                 }
             }
         }
@@ -482,10 +491,18 @@ impl SpriteRenderer {
                     let texture =
                         ctx.load_texture(icon.texture_name(), color_image, TextureOptions::NEAREST);
                     self.embedded_icons.insert(icon, texture);
-                    tracing::debug!("Loaded embedded icon {} ({}x{})", icon.texture_name(), w, h);
+                    tracing::debug!(
+                        "[ASSETS] Loaded embedded icon {} ({}x{})",
+                        icon.texture_name(),
+                        w,
+                        h
+                    );
                 }
                 Err(_) => {
-                    tracing::warn!("Failed to decode embedded icon {}", icon.texture_name());
+                    tracing::warn!(
+                        "[ASSETS] Failed to decode embedded icon {}",
+                        icon.texture_name()
+                    );
                 }
             }
         }
@@ -518,7 +535,11 @@ impl SpriteRenderer {
                         self.modifier_icons.insert(icon, texture);
                     }
                     Err(_) => {
-                        tracing::warn!("Failed to decode modifier icon {:?} tier {}", base, tier);
+                        tracing::warn!(
+                            "[ASSETS] Failed to decode modifier icon {:?} tier {}",
+                            base,
+                            tier
+                        );
                     }
                 }
             }
@@ -547,10 +568,10 @@ impl SpriteRenderer {
                                 TextureOptions::NEAREST,
                             ));
                             self.collection_icon_dims = (w, h);
-                            tracing::debug!("Loaded CollectionIcon sheet ({}x{})", w, h);
+                            tracing::debug!("[ASSETS] Loaded CollectionIcon sheet ({}x{})", w, h);
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to load CollectionIcon.png: {}", e);
+                            tracing::warn!("[ASSETS] Failed to load CollectionIcon.png: {}", e);
                             self.collection_icon_failed = true;
                         }
                     }
@@ -591,7 +612,10 @@ impl SpriteRenderer {
                     .join(format!("{}.png", atlas_name));
 
                 if !path.exists() {
-                    tracing::warn!("Atlas file not found: {:?}", path);
+                    tracing::warn!(
+                        "[ASSETS] Atlas file not found: {}",
+                        realmhound_core::logging::redact_path(&path)
+                    );
                     continue;
                 }
 
@@ -599,8 +623,8 @@ impl SpriteRenderer {
                     Ok(reader) => match reader.decode() {
                         Ok(img) => {
                             let (width, height) = img.dimensions();
-                            tracing::info!(
-                                "Loaded sprite atlas {}: {}x{}",
+                            tracing::debug!(
+                                "[ASSETS] Loaded sprite atlas {}: {}x{}",
                                 atlas_name,
                                 width,
                                 height
@@ -613,11 +637,11 @@ impl SpriteRenderer {
                             });
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to decode atlas {}: {}", atlas_name, e);
+                            tracing::warn!("[ASSETS] Failed to decode atlas {}: {}", atlas_name, e);
                         }
                     },
                     Err(e) => {
-                        tracing::warn!("Failed to open atlas {}: {}", atlas_name, e);
+                        tracing::warn!("[ASSETS] Failed to open atlas {}: {}", atlas_name, e);
                     }
                 }
             }
@@ -1960,7 +1984,7 @@ impl SpriteRenderer {
                 height,
                 atlas_width = atlas.width(),
                 atlas_height = atlas.height(),
-                "Skipping invalid sprite atlas region"
+                "[ASSETS] Skipping invalid sprite atlas region"
             );
             return None;
         };
@@ -1997,7 +2021,7 @@ impl SpriteRenderer {
                 height,
                 atlas_width = atlas.width(),
                 atlas_height = atlas.height(),
-                "Skipping invalid sprite atlas region"
+                "[ASSETS] Skipping invalid sprite atlas region"
             );
             return None;
         };

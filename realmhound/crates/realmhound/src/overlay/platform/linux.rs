@@ -65,6 +65,19 @@ pub fn uses_x11() -> bool {
     USES_X11.load(Ordering::Relaxed)
 }
 
+/// Active Linux display backend label for startup diagnostics.
+pub fn display_backend_label() -> &'static str {
+    if uses_x11() {
+        if FORCED_X11.load(Ordering::Relaxed) || env_set("WAYLAND_DISPLAY") {
+            "xwayland"
+        } else {
+            "x11"
+        }
+    } else {
+        "wayland"
+    }
+}
+
 pub fn record_backend(ctx: &eframe::CreationContext<'_>) {
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     USES_X11.store(

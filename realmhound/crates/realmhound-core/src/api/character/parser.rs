@@ -33,11 +33,6 @@ fn reset_unmodelled_char_tags() {
 }
 
 /// Log the name of every character-list tag the parser does not model.
-///
-/// Called when a payload is finished, so parsing always produces a line --
-/// `none` included. That matters because this reports only what the parser saw,
-/// and an absent line would otherwise be indistinguishable from a payload that
-/// never reached it.
 fn dump_unmodelled_char_tags() {
     let mut names: Vec<String> = unmodelled_char_tags()
         .lock()
@@ -45,15 +40,14 @@ fn dump_unmodelled_char_tags() {
         .iter()
         .cloned()
         .collect();
+    if names.is_empty() {
+        return;
+    }
     names.sort_unstable();
-    tracing::info!(
-        "unmodelled char-list tags ({}): {}",
+    tracing::debug!(
+        "[API] unmodelled char-list tags ({}): {}",
         names.len(),
-        if names.is_empty() {
-            "none".to_string()
-        } else {
-            names.join(", ")
-        }
+        names.join(", ")
     );
 }
 

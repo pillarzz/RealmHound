@@ -3,7 +3,7 @@
 //! This panel consolidates the most important in-game events into a single, real-time feed.
 
 use crate::ui_ext::HoverTooltipExt;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
@@ -1221,6 +1221,8 @@ pub struct LiveFeedPanel {
     /// Pending actions to be picked up by `show()` and returned to the app.
     pending_actions: Vec<super::AppAction>,
     discovery_scope: u64,
+    /// Unmatched dungeon modifier token sets already warned on this session.
+    seen_unmatched_mods: HashSet<Vec<String>>,
 }
 
 impl Default for LiveFeedPanel {
@@ -1325,6 +1327,7 @@ impl LiveFeedPanel {
             battlepass_reset: None,
             pending_actions: Vec::new(),
             discovery_scope: 0,
+            seen_unmatched_mods: HashSet::new(),
         }
     }
 
@@ -1689,7 +1692,7 @@ impl LiveFeedPanel {
                     && entry.entered_at.elapsed() < NEXUS_ORIGIN_WINDOW =>
             {
                 entry.entered_from_nexus = true;
-                tracing::info!(
+                tracing::debug!(
                     "[LIVE_FEED] '{}' is hosted on a hub server: naming it as opened in the nexus",
                     entry.dungeon_name
                 );
@@ -1818,7 +1821,7 @@ impl LiveFeedPanel {
         self.nexus_parent_dungeon =
             !in_realm && !self.map_is_hub && realm_field_is_hub(realm_name_field);
         if !in_realm && !self.map_is_hub && crate::processing::health::pipeline_logs_enabled() {
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] entering '{display_name}': realm field '{realm_name_field}' \
                  (came from realm={}, hub={})",
                 self.left_from_realm,
@@ -2739,18 +2742,22 @@ impl LiveFeedPanel {
         grade: Option<String>,
         origin: Option<&crate::processing::contract::DungeonOrigin>,
     ) {
-        // Log any modifier tokens that don't resolve in the bonus table so the
-        // table can be extended with their exact raw form.
-        let unmatched: Vec<&String> = modifier_tokens
+        // Warn once per unique unmatched modifier token set per session.
+        let mut unmatched: Vec<String> = modifier_tokens
             .iter()
             .filter(|t| realmhound_core::dungeon_modifiers::modifier_info(t).is_none())
+            .cloned()
             .collect();
         if !unmatched.is_empty() {
-            tracing::info!(
-                "[DUNGEON_MOD_UNMATCHED] dungeon='{}' tokens={:?}",
-                dungeon_name,
-                unmatched
-            );
+            unmatched.sort();
+            unmatched.dedup();
+            if self.seen_unmatched_mods.insert(unmatched.clone()) {
+                tracing::warn!(
+                    "[LIVE_FEED] Unmatched dungeon modifiers for '{}': {:?}",
+                    dungeon_name,
+                    unmatched
+                );
+            }
         }
 
         let portal_id = get_dungeon_portal_map().get_portal_id(dungeon_name);
@@ -2802,7 +2809,7 @@ impl LiveFeedPanel {
             .is_some_and(|at| at.elapsed() < NEXUS_ORIGIN_WINDOW);
         if hub_hosted {
             self.hub_host_hint = None;
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] connected to a hub host just before '{display_name}': naming it as opened in the nexus"
             );
         }
@@ -2811,7 +2818,7 @@ impl LiveFeedPanel {
         // [`Self::nexus_parent_dungeon`]).
         let nexus_parent = std::mem::take(&mut self.nexus_parent_dungeon);
         if nexus_parent {
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] '{display_name}' names no realm of its own: naming it as opened in the nexus"
             );
         }
@@ -8787,5 +8794,44 @@ mod tests {
             rev: 2,
         });
         assert_eq!(panel.entries.len(), 4, "seq 1 is not replayed");
+    }
+
+    #[test]
+    fn unmatched_modifiers_warn_once_per_unique_token_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("live_feed.log");
+        let output = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || output.try_clone().unwrap())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut panel = LiveFeedPanel::default();
+            let set_a = vec![
+                "UNMATCHED_MOD_ONE".to_string(),
+                "UNMATCHED_MOD_TWO".to_string(),
+            ];
+            let set_a_reordered = vec![
+                "UNMATCHED_MOD_TWO".to_string(),
+                "UNMATCHED_MOD_ONE".to_string(),
+            ];
+            let set_b = vec!["UNMATCHED_MOD_THREE".to_string()];
+
+            panel.push_dungeon(1, "Snake Pit", &set_a, None);
+            panel.push_dungeon(2, "Undead Lair", &set_a, None);
+            panel.push_dungeon(3, "Abyss of Demons", &set_a_reordered, None);
+            panel.push_dungeon(4, "Spider Den", &set_b, None);
+        });
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let warn_lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(warn_lines.len(), 2, "got: {logged}");
+        assert!(warn_lines[0].contains("WARN") && warn_lines[0].contains("[LIVE_FEED]"));
+        assert!(warn_lines[0].contains("UNMATCHED_MOD_ONE"));
+        assert!(warn_lines[1].contains("WARN") && warn_lines[1].contains("[LIVE_FEED]"));
+        assert!(warn_lines[1].contains("UNMATCHED_MOD_THREE"));
     }
 }

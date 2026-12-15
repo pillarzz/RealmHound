@@ -68,8 +68,8 @@ impl std::fmt::Display for ConnectionKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}:{} <-> {}:{}",
-            self.client_ip, self.client_port, self.server_ip, self.server_port
+            "local:{} <-> {}:{}",
+            self.client_port, self.server_ip, self.server_port
         )
     }
 }
@@ -135,5 +135,23 @@ impl Connection {
     /// Close the connection.
     pub fn close(&mut self) {
         self.state = ConnectionState::Closed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_redacts_client_ip_and_keeps_port_and_server() {
+        let key = ConnectionKey::new(
+            Ipv4Addr::new(192, 168, 42, 77),
+            51234,
+            Ipv4Addr::new(54, 175, 200, 10),
+            2050,
+        );
+        let formatted = key.to_string();
+        assert_eq!(formatted, "local:51234 <-> 54.175.200.10:2050");
+        assert!(!formatted.contains("192.168.42.77"));
     }
 }

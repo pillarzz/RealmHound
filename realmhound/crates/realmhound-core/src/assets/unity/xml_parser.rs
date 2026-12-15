@@ -156,7 +156,11 @@ pub fn generate_asset_lists<P: AsRef<Path>, Q: AsRef<Path>>(
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("xml") {
             if let Err(e) = parse_xml_file(&path, &mut objects, &mut tiles) {
-                tracing::warn!("Failed to parse {:?}: {}", path, e);
+                tracing::warn!(
+                    "[ASSETS] Failed to parse {}: {}",
+                    crate::logging::redact_path(&path),
+                    e
+                );
             }
         }
     }

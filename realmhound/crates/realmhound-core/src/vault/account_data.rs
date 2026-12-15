@@ -557,7 +557,7 @@ impl AccountDataRepository {
         }
 
         data.dirty = false;
-        tracing::info!(
+        tracing::debug!(
             "[ACCOUNT] Loaded account data: {} characters, {} regular vault items, {} seasonal vault items",
             data.characters.characters.len(),
             data.regular_vault.vault_item_count(),

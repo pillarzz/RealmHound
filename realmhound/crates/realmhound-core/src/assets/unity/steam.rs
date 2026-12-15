@@ -71,12 +71,15 @@ fn discover_under(home: &Path, override_dir: Option<&Path>) -> Vec<PathBuf> {
         if !results.is_empty() {
             results.sort();
             results.dedup();
-            tracing::debug!("[ASSETS] REALMHOUND_GAME_DIR matched {:?}", dir);
+            tracing::debug!(
+                "[ASSETS] REALMHOUND_GAME_DIR matched {}",
+                crate::logging::redact_path(dir)
+            );
             return results;
         }
         tracing::debug!(
-            "[ASSETS] REALMHOUND_GAME_DIR={:?} matched nothing, falling back to Steam discovery",
-            dir
+            "[ASSETS] REALMHOUND_GAME_DIR={} matched nothing, falling back to Steam discovery",
+            crate::logging::redact_path(dir)
         );
     }
     let roots = [
@@ -100,7 +103,10 @@ fn discover_under(home: &Path, override_dir: Option<&Path>) -> Vec<PathBuf> {
                     }
                 }
             }
-            Err(error) => tracing::debug!("[ASSETS] Skipping unreadable {:?}: {error}", vdf),
+            Err(error) => tracing::debug!(
+                "[ASSETS] Skipping unreadable {}: {error}",
+                crate::logging::redact_path(&vdf)
+            ),
         }
     }
     for library in libraries {
@@ -108,7 +114,10 @@ fn discover_under(home: &Path, override_dir: Option<&Path>) -> Vec<PathBuf> {
         let entries = match std::fs::read_dir(&steamapps) {
             Ok(entries) => entries,
             Err(error) => {
-                tracing::debug!("[ASSETS] Skipping unreadable {:?}: {error}", steamapps);
+                tracing::debug!(
+                    "[ASSETS] Skipping unreadable {}: {error}",
+                    crate::logging::redact_path(&steamapps)
+                );
                 continue;
             }
         };
@@ -123,7 +132,10 @@ fn discover_under(home: &Path, override_dir: Option<&Path>) -> Vec<PathBuf> {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
-                    tracing::debug!("[ASSETS] Skipping unreadable {:?}: {error}", path);
+                    tracing::debug!(
+                        "[ASSETS] Skipping unreadable {}: {error}",
+                        crate::logging::redact_path(&path)
+                    );
                     continue;
                 }
             };
@@ -162,7 +174,10 @@ fn discover_under(home: &Path, override_dir: Option<&Path>) -> Vec<PathBuf> {
                         }
                     }
                     Err(error) => {
-                        tracing::debug!("[ASSETS] Skipping unreadable {:?}: {error}", users)
+                        tracing::debug!(
+                            "[ASSETS] Skipping unreadable {}: {error}",
+                            crate::logging::redact_path(&users)
+                        )
                     }
                 }
             }

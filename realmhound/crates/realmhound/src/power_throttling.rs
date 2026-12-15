@@ -29,7 +29,7 @@ pub fn disable_background_throttling() {
     };
 
     if ok != 0 {
-        tracing::info!("[POWER] Disabled background execution-speed throttling");
+        tracing::debug!("[POWER] Disabled background execution-speed throttling");
     } else {
         let err = unsafe { GetLastError() };
         tracing::warn!("[POWER] Failed to disable background throttling (error {err}, non-fatal)");

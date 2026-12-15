@@ -463,7 +463,8 @@ pub fn start(
     CaptureError,
 > {
     let helper = resolve_helper_path().map_err(CaptureError::CaptureError)?;
-    require_helper_version(MIN_SUPPORTED_HELPER_VERSION, helper_version_at(&helper))
+    let helper_ver = helper_version_at(&helper);
+    require_helper_version(MIN_SUPPORTED_HELPER_VERSION, helper_ver)
         .map_err(CaptureError::CaptureError)?;
     let mut child = Command::new(&helper)
         .args(helper_args(config))
@@ -476,7 +477,7 @@ pub fn start(
     let errors = child.stderr.take().unwrap();
     std::thread::spawn(move || {
         for line in BufReader::new(errors).lines().map_while(Result::ok) {
-            tracing::warn!("Linux capture helper: {line}");
+            tracing::warn!("[CAPTURE] Linux capture helper: {line}");
         }
     });
     let mut output = await_startup(output, &mut child, STARTUP_TIMEOUT)
@@ -485,19 +486,31 @@ pub fn start(
     let handle = CaptureHandle::with_linux_child(child.clone());
     let (tx, rx) = packet_channel(DEFAULT_QUEUE_CAPACITY);
     let (detected_tx, detected_rx) = tokio::sync::oneshot::channel();
-    let _ = detected_tx.send(capture_interface_name(
-        std::env::var("REALMHOUND_CAPTURE_INTERFACE").ok(),
-    ));
+    let iface = capture_interface_name(std::env::var("REALMHOUND_CAPTURE_INTERFACE").ok());
+    let _ = detected_tx.send(iface.clone());
+    let ver = helper_ver.number().unwrap_or(0);
+    tracing::info!("[CAPTURE] Capture started (interface={iface}, helper_v={ver})");
+    let reader_handle = handle.clone();
     std::thread::spawn(move || {
-        while let Ok(packet) = read_packet(&mut output) {
-            if tx.send(packet).is_err() {
-                break;
+        loop {
+            match read_packet(&mut output) {
+                Ok(packet) => {
+                    if tx.send(packet).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if !reader_handle.is_stopped() {
+                        tracing::warn!("[CAPTURE] Linux capture helper stopped unexpectedly: {e}");
+                    }
+                    break;
+                }
             }
         }
         if let Ok(mut child) = child.lock() {
             kill_and_wait(&mut child);
         }
-        tracing::debug!("Linux capture helper stopped");
+        tracing::debug!("[CAPTURE] Linux capture helper stopped");
     });
     Ok((handle, rx, detected_rx))
 }

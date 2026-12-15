@@ -390,7 +390,7 @@ impl LootDetector {
             let bag_type = pending.bag_type();
             let item_count = pending.items.iter().filter(|&&id| id > 0).count();
             tracing::trace!(
-                "[LOOT_DETECT] New bag spawn: id={}, type={:?}, items={}, should_track={}",
+                "[LOOT] New bag spawn: id={}, type={:?}, items={}, should_track={}",
                 object_id,
                 bag_type,
                 item_count,

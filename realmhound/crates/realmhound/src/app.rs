@@ -230,8 +230,95 @@ fn reveal_in_file_explorer(path: &std::path::Path) {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut uri = String::from("file://");
+    for &byte in abs.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(byte as char);
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn reveal_via_file_manager_dbus(uri: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    // --print-reply waits for the D-Bus reply so missing/failing FileManager1 services fall back.
+    let dbus_send = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--reply-timeout=2000",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{uri}"))
+        .arg("string:")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match dbus_send {
+        Ok(status) => return status.success(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!("[UI] Failed to launch dbus-send: {error}");
+            return false;
+        }
+    }
+
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout=2",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("['{uri}']"))
+        .arg("")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn reveal_in_file_explorer(path: &std::path::Path) {
-    open_in_file_explorer(path.parent().unwrap_or(path));
+    let parent = path.parent().unwrap_or(path).to_path_buf();
+    if !path.exists() {
+        open_in_file_explorer(&parent);
+        return;
+    }
+
+    let uri = path_to_file_uri(path);
+    let path_display = path.display().to_string();
+    std::thread::spawn(move || {
+        if !reveal_via_file_manager_dbus(&uri) {
+            tracing::warn!(
+                "[UI] org.freedesktop.FileManager1.ShowItems failed for {path_display}, falling back to folder open"
+            );
+            open_in_file_explorer(&parent);
+        }
+    });
 }
 
 fn latest_log_file(log_dir: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -10887,5 +10974,23 @@ mod slang_tests {
         assert_eq!(short_of("The Ivory Wyvern"), Some("ivory"));
         // The legacy block keeps its curated default.
         assert_eq!(short_of("Legacy The Shatters"), Some("leg shatts"));
+    }
+}
+
+#[cfg(all(test, not(windows), not(target_os = "macos")))]
+mod reveal_uri_tests {
+    use super::path_to_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn encodes_reserved_and_delimiter_characters() {
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/user/logs/RealmHound_2026-12-15.log")),
+            "file:///home/user/logs/RealmHound_2026-12-15.log"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/a b,c'd%e#f/test.log")),
+            "file:///tmp/a%20b%2Cc%27d%25e%23f/test.log"
+        );
     }
 }

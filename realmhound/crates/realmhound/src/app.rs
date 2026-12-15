@@ -3530,18 +3530,14 @@ impl RealmHoundApp {
             }
         });
 
-        // Fall back to the default when a hand-edited settings file lost a
-        // placeholder; the stored template is repaired on the next edit.
-        let source = if tokens.iter().all(|token| template.contains(token)) {
-            template.clone()
-        } else {
-            default.to_string()
-        };
-        let mut segments: Vec<String> = realmhound_core::thanks::split_segments(&source, tokens)
-            .expect("the default template contains every placeholder")
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        // Fall back to the default when a hand-edited settings file lost or
+        // reordered a placeholder; the stored template is repaired on the next
+        // edit.
+        let mut segments: Vec<String> =
+            realmhound_core::thanks::template_segments(template.as_str(), default, tokens)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
 
         let budget = realmhound_core::thanks::editable_budget(tokens);
 

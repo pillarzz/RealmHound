@@ -71,6 +71,15 @@ pub fn split_segments<'a>(template: &'a str, tokens: &[&str]) -> Option<Vec<&'a 
     Some(segments)
 }
 
+/// Split `template` into segments around `tokens` in order. When the template
+/// is missing a token or has them out of order (e.g. from a hand-edited
+/// settings file), the built-in `default` layout is used instead.
+pub fn template_segments<'a>(template: &'a str, default: &'a str, tokens: &[&str]) -> Vec<&'a str> {
+    split_segments(template, tokens)
+        .or_else(|| split_segments(default, tokens))
+        .unwrap_or_else(|| vec![""; tokens.len() + 1])
+}
+
 /// Join player names, dropping blanks and case-insensitive duplicates while
 /// preserving the first spelling and the original order.
 pub fn join_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
@@ -231,6 +240,24 @@ mod tests {
             split_segments("[Rune] [Names]", &[NAMES_TOKEN, RUNE_TOKEN]),
             None,
             "out-of-order tokens are rejected"
+        );
+    }
+
+    #[test]
+    fn reordered_placeholders_fall_back_to_the_default_split() {
+        let tokens = [NAMES_TOKEN, RUNE_TOKEN];
+        let default = vec!["Thanks ", " for the ", "!"];
+        assert_eq!(
+            template_segments("[Rune]: thanks [Names]!", DEFAULT_RUNES, &tokens),
+            default
+        );
+        assert_eq!(
+            template_segments("Thanks [Names] for the [Rune]!", DEFAULT_RUNES, &tokens),
+            default
+        );
+        assert_eq!(
+            template_segments("Thanks for the runes", DEFAULT_RUNES, &tokens),
+            default
         );
     }
 

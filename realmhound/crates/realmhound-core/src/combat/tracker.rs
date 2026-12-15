@@ -3655,8 +3655,10 @@ impl CombatTracker {
     ///
     /// The hit carries no projectile variant, so the burst with the most
     /// projectiles -- the main volley -- is used, at the midpoint of its
-    /// declared damage. Only a hit inside the active animal form or within the
-    /// normal ability's attribution window is claimed, so an unrelated
+    /// declared damage. The mode comes from the owning ability activation's
+    /// captured form, so a volley fired in animal form still prices as
+    /// transformed after the skin reverts. Only a hit inside the active form or
+    /// within the activation's attribution window is claimed, so an unrelated
     /// unresolved hit is not silently rewritten.
     fn sigil_hit_damage(
         &self,
@@ -3672,7 +3674,17 @@ impl CombatTracker {
             return None;
         }
         let state = self.sigil_state.as_ref().filter(|s| s.item_id == item)?;
-        let in_form = state.form.is_some();
+        let in_form = self
+            .local_ability_uses
+            .iter()
+            .rev()
+            .find(|u| {
+                u.item_id == item
+                    && u.time_ms <= time_ms
+                    && time_ms - u.time_ms <= ABILITY_ATTRIBUTION_WINDOW_MS
+            })
+            .map(|u| u.form_skin.is_some())
+            .unwrap_or(state.form.is_some());
         if !in_form && time_ms.saturating_sub(state.last_use_ms) > ABILITY_ATTRIBUTION_WINDOW_MS {
             return None;
         }
@@ -4783,11 +4795,13 @@ impl CombatTracker {
                                 ls_extra += bonus as i64;
                                 ls_empowered = true;
                                 // Post-sneak LS spawns two invisible side procs
-                                // that must be simulated. An on-shoot LS (Cloak
-                                // of the Deep) instead fires real BulletCreate
-                                // bullets, observed as their own shots, so
-                                // simulating side procs here would double-count.
+                                // that must be simulated when its params declare
+                                // extra shots. An on-shoot LS (Cloak of the Deep)
+                                // fires real BulletCreate bullets observed as their
+                                // own shots, and a sigil's shark form declares no
+                                // side shots, so either would double-count.
                                 if !params.on_shoot
+                                    && params.extra_shots != 0
                                     && !shot.procs_credited
                                     && !shot.extra_projectile
                                 {
@@ -7594,6 +7608,153 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sigil_hit_after_revert_prices_with_the_activations_captured_form() {
+        // Sharktooth Sigil (0x7B73): a transformed volley fired while the shark
+        // form was up is still priced from the form's burst if its hit lands
+        // after the skin has reverted.
+        use crate::assets::ProjectileBurstEffect;
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        let Some(effects) = get_asset_manager().ability_effects(0x7b73) else {
+            return;
+        };
+        let Some(switch) = effects.switch.as_ref() else {
+            return;
+        };
+        let Some(form_skin) = switch.transform_skin else {
+            return;
+        };
+        let Some(meter) = effects.meter().copied() else {
+            return;
+        };
+        let normal_skin = if form_skin == 40912 { 40913 } else { 40912 };
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, normal_skin),
+                    stat(StatType::Speed, 60),
+                    stat(StatType::Attack, 100),
+                    stat(StatType::Dexterity, 60),
+                ],
+            ),
+            10,
+        );
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = meter.max_value as i32;
+            obj.ability_meter_seen = true;
+        }
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, normal_skin),
+                ],
+            ),
+            20,
+        );
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 0;
+        }
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::SkinId, form_skin),
+                    stat(StatType::Inventory1, 0x7b73),
+                ],
+            ),
+            30,
+        );
+        assert!(
+            t.sigil_state
+                .as_ref()
+                .and_then(|s| s.form.as_ref())
+                .is_some(),
+            "the spent meter and form skin open the shark form"
+        );
+
+        t.on_use_item(0x7b73, 0.0, 0.0, 1, 40);
+        t.on_object_status(
+            1000,
+            &status(1000, vec![stat(StatType::SkinId, normal_skin)]),
+            50,
+        );
+        assert!(
+            t.sigil_state.as_ref().unwrap().form.is_none(),
+            "reverting the skin ends the form before the hit lands"
+        );
+
+        let (transformed, charging) = {
+            let local = t.objects.get(&1000).expect("local object");
+            let price = |bursts: &[ProjectileBurstEffect]| -> i32 {
+                let burst = bursts
+                    .iter()
+                    .max_by_key(|b| {
+                        let stat = b
+                            .scaling_stat
+                            .and_then(|s| local.effective_scaling_stat(s))
+                            .unwrap_or(0);
+                        b.shots_for(stat)
+                    })
+                    .expect("burst");
+                let stat = burst
+                    .scaling_stat
+                    .and_then(|s| local.effective_scaling_stat(s))
+                    .unwrap_or(0);
+                (burst.min_for(stat) + burst.max_for(stat)) / 2
+            };
+            (price(&switch.bursts), price(&effects.normal_bursts))
+        };
+        assert_ne!(
+            transformed, charging,
+            "the asset's two modes must price differently for this test"
+        );
+
+        t.on_local_hit(500, 90, 1000, 1000, 60);
+        // A later normal activation prices the charging burst.
+        t.on_use_item(0x7b73, 0.0, 0.0, 0, 100);
+        t.on_local_hit(500, 91, 1000, 1000, 110);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        assert_eq!(
+            local.damage,
+            transformed as i64 + charging as i64,
+            "the reverted-form hit keeps the transformed price ({transformed}), \
+             and the later charging hit uses the normal price ({charging})"
+        );
+    }
+
     fn stat(id: StatType, value: i32) -> StatData {
         StatData {
             stat_type_id: id as u8,
@@ -9134,6 +9295,61 @@ mod tests {
         // primary: 1000 + 100 (main) + 200 (procs) = 1300
         // secondary: 1000 + 100 (main) = 1100  (procs NOT re-credited)
         assert_eq!(local.damage, 2400);
+    }
+
+    #[test]
+    fn lethal_strike_without_extra_shots_credits_no_side_procs() {
+        // Sharktooth Sigil's shark form grants Lethal Strike without declaring
+        // any side-projectile BulletCreate entries (extra_shots == 0), so a hit
+        // gets only the main-shot bonus. Simulating two procs would credit it
+        // three times.
+        use crate::assets::ScalingStat;
+        let params = LethalStrikeParams {
+            ignore_flat: 25.0,
+            ignore_perc: 0.0,
+            stat_mod_flat: 0.0,
+            stat_mod_perc: 0.0,
+            stat_mod_scaling_min: 50.0,
+            scaling_stat: ScalingStat::Speed,
+            duration: 7.0,
+            extra_shots: 0,
+            on_shoot: false,
+            required_condition_bit: 0,
+        };
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.lethal_strike_windows.push_back((0, 10_000));
+        t.pending_shots.insert(
+            10,
+            PendingShot {
+                base_damage: 1000,
+                shot_time: 100,
+                lethal_strike: Some((params, 0)),
+                ..Default::default()
+            },
+        );
+        t.on_local_hit(500, 10, 1000, 1000, 100);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        assert_eq!(local.damage, 1025, "1000 base + one 25 main bonus");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::api::blood_ritual::BloodRitualDef;
 use crate::api::crucible::CrucibleDef;
 use crate::assets::{
     AbilityEffect, AssetManager, EnchantEffectKind, ProcEffect, ProcTrigger, ProjectileBurstEffect,
-    ScalingStat, StatBonuses, StatKind,
+    ScalingStat, StatBonuses, StatBoostEffect, StatKind,
 };
 use crate::combat::damage::damage_with_defense;
 
@@ -1920,8 +1920,11 @@ fn ability_readout_from(
     let mut charging_damage = is_meter_item
         .then(|| burst_mode_damage(&effects.normal_bursts, eff))
         .flatten();
+    let transformed_eff = switch
+        .map(|sw| with_stat_boosts(eff, &sw.stat_boosts))
+        .unwrap_or(*eff);
     let mut transformed_damage = is_meter_item
-        .then(|| switch.and_then(|sw| burst_mode_damage(&sw.bursts, eff)))
+        .then(|| switch.and_then(|sw| burst_mode_damage(&sw.bursts, &transformed_eff)))
         .flatten();
     // Keep both rows in the same stat order (the charging volley's order), so
     // the ATT/DEX bonuses cannot swap places between modes.
@@ -1946,7 +1949,7 @@ fn ability_readout_from(
 
     let mut transformed_lines = switch
         .filter(|_| is_meter_item)
-        .map(|sw| burst_lines(&sw.bursts, eff))
+        .map(|sw| burst_lines(&sw.bursts, &transformed_eff))
         .unwrap_or_default();
     // Match the charging breakdown's stat order (the UI shows both rows).
     transformed_lines.sort_by_key(|line| {
@@ -2195,6 +2198,28 @@ fn stat_from_label(label: &str) -> Option<ScalingStat> {
         "MP" => Some(ScalingStat::MaxMp),
         _ => None,
     }
+}
+
+/// A copy of `eff` with the switch form's stat boosts applied, for pricing the
+/// transformed volley off the stats it actually scales with.
+fn with_stat_boosts(eff: &EffectiveStats, boosts: &[StatBoostEffect]) -> EffectiveStats {
+    let mut e = *eff;
+    for boost in boosts {
+        let Some(stat) = ScalingStat::parse(&boost.stat) else {
+            continue;
+        };
+        match stat {
+            ScalingStat::Wisdom => e.wisdom += boost.amount,
+            ScalingStat::Attack => e.attack += boost.amount,
+            ScalingStat::Defense => e.defense += boost.amount,
+            ScalingStat::Dexterity => e.dexterity += boost.amount,
+            ScalingStat::Vitality => e.vitality += boost.amount,
+            ScalingStat::Speed => e.speed += boost.amount,
+            ScalingStat::MaxMp => e.max_mp += boost.amount,
+            ScalingStat::MaxHp => e.max_hp += boost.amount,
+        }
+    }
+    e
 }
 
 /// A copy of `eff` with one scaling stat set to zero, for isolating that stat's
@@ -2485,6 +2510,96 @@ mod tests {
         assert!(
             ro.lines.iter().all(|l| l.label != "Buff"),
             "switch boosts must not also appear as separate Buff lines"
+        );
+    }
+
+    #[test]
+    fn transformed_readout_includes_switch_stat_boosts() {
+        use crate::assets::{
+            AbilityEffects, MeterDef, ProjectileBurstEffect, StatBoostEffect, SwitchAbility,
+        };
+        let burst =
+            |min: f32, max: f32, shots: i32, stat: ScalingStat, per: f32| ProjectileBurstEffect {
+                min_damage: min,
+                max_damage: max,
+                num_shots: shots,
+                armor_piercing: false,
+                scaling_stat: Some(stat),
+                stat_mod_scaling_min: 50.0,
+                stat_mod_damage: per,
+                stat_mod_num_shots: 0.0,
+            };
+        let bursts = vec![
+            burst(110.0, 130.0, 10, ScalingStat::Attack, 2.25),
+            burst(680.0, 720.0, 4, ScalingStat::Dexterity, 4.5),
+        ];
+        let effects = AbilityEffects {
+            meters: vec![MeterDef {
+                id: 0,
+                max_value: 650,
+                start_value: 0,
+            }],
+            switch: Some(SwitchAbility {
+                meter_id: 0,
+                minimum_meter: 650,
+                meter_cost: 650,
+                transform_skin: Some(0x7ea7),
+                duration: 7.6,
+                stat_boosts: vec![
+                    StatBoostEffect {
+                        stat: "ATT".into(),
+                        amount: 25,
+                        duration: 7.6,
+                    },
+                    StatBoostEffect {
+                        stat: "DEX".into(),
+                        amount: 30,
+                        duration: 7.6,
+                    },
+                ],
+                bursts: bursts.clone(),
+                ..Default::default()
+            }),
+            normal_bursts: bursts,
+            ..Default::default()
+        };
+        let eff = EffectiveStats {
+            attack: 100,
+            dexterity: 100,
+            ..Default::default()
+        };
+        let ro = ability_readout_from(&effects, 0x7b7c, &eff);
+
+        let charging = ro.damage_per_use.expect("charging damage");
+        assert_eq!(
+            charging.total, 6_030,
+            "charging volley scales off the unboosted stats"
+        );
+
+        let transformed = ro.transformed_damage_per_use.expect("transformed damage");
+        assert_eq!(
+            transformed.total, 7_130,
+            "transformed volley includes the form's +25 ATT / +30 DEX"
+        );
+        let line_text = |label: &str| -> String {
+            ro.transformed_lines
+                .iter()
+                .find(|l| l.label == label)
+                .unwrap_or_else(|| panic!("missing {label} line"))
+                .segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect()
+        };
+        assert!(
+            line_text("ATT").starts_with("279-299 x10"),
+            "got {}",
+            line_text("ATT")
+        );
+        assert!(
+            line_text("DEX").starts_with("1040-1080 x4"),
+            "got {}",
+            line_text("DEX")
         );
     }
 

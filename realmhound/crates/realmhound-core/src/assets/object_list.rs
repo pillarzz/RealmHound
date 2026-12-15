@@ -152,7 +152,7 @@ pub enum ScalingStat {
 }
 
 impl ScalingStat {
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_uppercase().as_str() {
             "WIS" | "WISDOM" => Some(Self::Wisdom),
             "ATT" | "ATTACK" => Some(Self::Attack),
@@ -5656,6 +5656,7 @@ mod tests {
         let ls = switch.lethal_strike.expect("LethalStrike");
         assert!((ls.ignore_flat - 25.0).abs() < 1e-4);
         assert!((ls.duration - 7.0).abs() < 1e-4);
+        assert_eq!(ls.extra_shots, 0, "shark form declares no side procs");
         assert!(switch.boost_range.is_some());
 
         // The tooltip-only normal burst and the form's own burst are split by

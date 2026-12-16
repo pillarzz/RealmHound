@@ -113,7 +113,7 @@ const DENIED_ITEMS_OVERRIDE: &[(&str, &[i32])] = &[
 /// aren't dropped directly but are exclusive outputs tied to a dungeon's
 /// crafting material (e.g. Kogbold Enhancement Core upgrades), for drops the
 /// scrape has dropped or not yet listed (e.g. a shiny of an existing drop), and
-/// for the new shinies of Season 31 Part 1. Membership only: whether an entry is
+/// for the new shinies of Seasons 31 and 32. Membership only: whether an entry is
 /// a forge upgrade is decided by [`FORGE_UPGRADE_ITEMS`]. Precursor
 /// weapons used as crafting ingredients (Doom Bow, Tezcacoatl's Tail,
 /// Ancient Stone Sword, Void Blade) are intentionally excluded.
@@ -152,6 +152,7 @@ const EXTRA_ITEMS_OVERRIDE: &[(&str, &[i32])] = &[
             5751,  // Flowering Kimono Shiny (Season 31 P1)
             5753,  // Sage's Wakibiki Shiny (Season 31 P1)
             5752,  // Ethereal Happi Shiny (Season 31 P1)
+            11048, // Tezutsu Hanabi Shiny (Season 32 P1)
         ],
     ),
     (
@@ -184,6 +185,12 @@ const EXTRA_ITEMS_OVERRIDE: &[(&str, &[i32])] = &[
             // Shiny copies of existing biome whites (not in the scrape).
             53212, 53213, 53214, 53215, 53216, 53217, 53218, 53219, 53220, 53221, 53222, 53223,
             53224,
+            // Shiny copies of Realm event whites (not in the scrape).
+            6657,  // Shifting Shroud Shiny (Season 31 P2)
+            6661,  // Kageboshi Shiny (Season 31 P2)
+            11044, // Obsidian Lyre Shiny (Season 32 P1)
+            11046, // Cold Front Shiny (Season 32 P1)
+            11061, // Rectangular Prism Shiny (Season 32 P1)
         ],
     ),
     // Newly added shiny counterparts of existing dungeon UTs; placed in the
@@ -208,7 +215,33 @@ const EXTRA_ITEMS_OVERRIDE: &[(&str, &[i32])] = &[
     ),
     (
         "Ice Citadel",
-        &[7506], // Esben's Vows Shiny
+        &[
+            7506, // Esben's Vows Shiny
+            6663, // Esben's Wedding Ring Shiny (Season 31 P2)
+        ],
+    ),
+    (
+        "Lost Halls",
+        &[6664], // Magical Lodestone Shiny (Season 31 P2)
+    ),
+    (
+        "The Third Dimension",
+        &[
+            6665, // Morning Square Shiny (Season 31 P2)
+            6668, // The Triangle Shiny (Season 31 P2)
+        ],
+    ),
+    (
+        "Deadwater Docks",
+        &[11041], // Big Berdtha Shiny (Season 32 P1)
+    ),
+    (
+        // New dungeon; neither item is in RealmEye's scrape yet.
+        "Primordial Cavern",
+        &[
+            36589, // Wormtooth Saw (0x8eed)
+            36588, // Wormface (0x8eec)
+        ],
     ),
     (
         "Woodland Labyrinth",
@@ -217,7 +250,10 @@ const EXTRA_ITEMS_OVERRIDE: &[(&str, &[i32])] = &[
     (
         // New UT added to Ancient Ruins (Sandstone Titan); not yet in the scrape.
         "Ancient Ruins",
-        &[57471], // Titan's Heart
+        &[
+            57471, // Titan's Heart
+            11040, // Titan's Heart Shiny (Season 32 P1)
+        ],
     ),
     (
         // The Forgotten Ring (Ring of Decades reskin) and its shiny; not present
@@ -665,6 +701,11 @@ const EVENT_WHITE_SHINY_ITEMS: &[i32] = &[
     5345, 5344, 65531, // Kendo Stick Shiny
     7501,  // Hama Yumi Shiny
     3990,  // Greaterhosen Shiny
+    6657,  // Shifting Shroud Shiny (Season 31 P2)
+    6661,  // Kageboshi Shiny (Season 31 P2)
+    11044, // Obsidian Lyre Shiny (Season 32 P1)
+    11046, // Cold Front Shiny (Season 32 P1)
+    11061, // Rectangular Prism Shiny (Season 32 P1)
 ];
 
 /// Group "Realm" items into: Crystal Prisoner UTs, Alien Gear, Jack Frost
@@ -1003,6 +1044,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Season 31 Part 2 and Season 32 Part 1 added shinies to existing dungeon
+    /// collections; each joins the collection (and section) of its base.
+    #[test]
+    fn season31_p2_and_s32_p1_shinies_join_their_base_collections() {
+        let extra = |dungeon: &str| {
+            EXTRA_ITEMS_OVERRIDE
+                .iter()
+                .find(|(name, _)| *name == dungeon)
+                .map(|(_, ids)| *ids)
+                .unwrap_or_else(|| panic!("{dungeon} missing from EXTRA_ITEMS_OVERRIDE"))
+        };
+        for (shiny, dungeon) in [
+            (6657, "Realm"),               // Shifting Shroud (base 47999)
+            (6661, "Realm"),               // Kageboshi (base 6205)
+            (6663, "Ice Citadel"),         // Esben's Wedding Ring (base 46072)
+            (6664, "Lost Halls"),          // Magical Lodestone (base 598)
+            (6665, "The Third Dimension"), // Morning Square (base 44913)
+            (6668, "The Third Dimension"), // The Triangle (base 44916)
+            (11040, "Ancient Ruins"),      // Titan's Heart (base 57471)
+            (11041, "Deadwater Docks"),    // Big Berdtha (base 48140)
+            (11044, "Realm"),              // Obsidian Lyre (base 47998)
+            (11046, "Realm"),              // Cold Front (base 47955)
+            (11048, "Moonlight Village"),  // Tezutsu Hanabi (base 20466)
+            (11061, "Realm"),              // Rectangular Prism (base 47947)
+        ] {
+            assert!(
+                extra(dungeon).contains(&shiny),
+                "shiny {shiny} missing from {dungeon}"
+            );
+        }
+
+        // Realm event-white shinies belong to "Shiny Event Whites", not the
+        // Shiny Biome Whites catch-all.
+        let realm_shinies: Vec<CollectionItem> = [6657, 6661, 11044, 11046, 11061]
+            .into_iter()
+            .map(|id| CollectionItem {
+                item_id: id,
+                name: format!("item{id}"),
+                group: ItemGroup::ShinyUt,
+                st_set_key: None,
+                set_name: None,
+                slot_order: 0,
+            })
+            .collect();
+        for item in &realm_shinies {
+            assert!(
+                EVENT_WHITE_SHINY_ITEMS.contains(&item.item_id),
+                "event white shiny {} missing from EVENT_WHITE_SHINY_ITEMS",
+                item.item_id
+            );
+        }
+        let sections = group_by_realm_category(&realm_shinies);
+        assert_eq!(sections.len(), 1, "all five land in one section");
+        assert_eq!(sections[0].name, "Shiny Event Whites");
+        assert_eq!(sections[0].items.len(), 5);
+
+        // Moonlight Village splits Dungeon Drops from Forge Upgrades; Tezutsu
+        // Hanabi Shiny is a drop, not a forge upgrade.
+        let forge_ids = FORGE_UPGRADE_ITEMS
+            .iter()
+            .find(|(name, _)| *name == "Moonlight Village")
+            .map(|(_, ids)| *ids)
+            .unwrap_or(&[]);
+        assert!(!forge_ids.contains(&11048));
+    }
+
+    #[test]
+    fn primordial_cavern_declares_its_collection_members() {
+        let ids = EXTRA_ITEMS_OVERRIDE
+            .iter()
+            .find(|(name, _)| *name == "Primordial Cavern")
+            .map(|(_, ids)| *ids)
+            .expect("Primordial Cavern override");
+        assert_eq!(ids, &[36589, 36588]);
+        assert!(!NO_COLLECTION_DUNGEONS.contains(&"Primordial Cavern"));
+        assert!(!is_sectioned_dungeon("Primordial Cavern"));
     }
 
     /// The Legacy dungeons are absent from RealmEye's scrape, so their retro UTs

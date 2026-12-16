@@ -146,6 +146,33 @@ impl TreasurySection {
     }
 }
 
+/// Storage-side filter for the Treasury panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageScope {
+    #[default]
+    Both,
+    Seasonal,
+    Regular,
+}
+
+impl StorageScope {
+    fn includes_seasonal(self) -> bool {
+        !matches!(self, Self::Regular)
+    }
+
+    fn includes_regular(self) -> bool {
+        !matches!(self, Self::Seasonal)
+    }
+
+    fn matches_section(self, section: TreasurySection) -> bool {
+        if section.is_seasonal() {
+            self.includes_seasonal()
+        } else {
+            self.includes_regular()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TotalEntry
 // ---------------------------------------------------------------------------
@@ -196,6 +223,7 @@ impl TreasuryAggregator {
         &mut self,
         character_cache: Option<&CharacterCache>,
         live_vault_data: Option<&LiveVaultData>,
+        scope: StorageScope,
     ) {
         self.totals.clear();
         let am = get_asset_manager();
@@ -203,15 +231,28 @@ impl TreasuryAggregator {
         // --- Characters (equipment, inventory, backpack, extender, belt) ---
         if let Some(cache) = character_cache {
             for character in &cache.characters {
-                Self::add_character_items(&mut self.totals, character, am);
+                let include = if character.seasonal {
+                    scope.includes_seasonal()
+                } else {
+                    scope.includes_regular()
+                };
+                if include {
+                    Self::add_character_items(&mut self.totals, character, am);
+                }
             }
 
             // --- Pet inventories (only pets with inventory unlocked) ---
-            for pet in cache
-                .regular_pets
-                .values()
-                .chain(cache.seasonal_pets.values())
-            {
+            let regular_pets = scope
+                .includes_regular()
+                .then_some(cache.regular_pets.values())
+                .into_iter()
+                .flatten();
+            let seasonal_pets = scope
+                .includes_seasonal()
+                .then_some(cache.seasonal_pets.values())
+                .into_iter()
+                .flatten();
+            for pet in regular_pets.chain(seasonal_pets) {
                 if !pet.has_inventory() {
                     continue;
                 }
@@ -234,7 +275,14 @@ impl TreasuryAggregator {
 
         // --- Vault storage (regular + seasonal, all types) ---
         if let Some(data) = live_vault_data {
-            for storage in [&data.regular, &data.seasonal] {
+            let storages = [
+                (scope.includes_regular(), &data.regular),
+                (scope.includes_seasonal(), &data.seasonal),
+            ];
+            for (include, storage) in storages {
+                if !include {
+                    continue;
+                }
                 for items in [
                     &storage.vault_items,
                     &storage.material_items,
@@ -554,6 +602,12 @@ pub struct TreasuryPanel {
     /// vault slot). Collected during the immutable render pass and processed
     /// afterwards to toggle the item filter, mirroring a totals-cell click.
     pending_item_click: std::cell::Cell<Option<i32>>,
+    /// Expand every section with matching items on the next render (set on
+    /// cross-panel jumps such as Quests -> Find in Treasury).
+    pending_expand_matching: bool,
+    /// Storage-side filter (Both / Seasonal / Regular), applied to both the
+    /// aggregated totals grid and the storage sections below.
+    storage_scope: StorageScope,
 }
 
 impl TreasuryPanel {
@@ -602,6 +656,8 @@ impl TreasuryPanel {
                 Vec::new(),
             ),
             pending_item_click: std::cell::Cell::new(None),
+            pending_expand_matching: false,
+            storage_scope: StorageScope::Both,
         }
     }
 
@@ -621,6 +677,44 @@ impl TreasuryPanel {
     pub fn set_character_cache(&mut self, cache: CharacterCache) {
         self.character_cache = Some(cache);
         self.dirty = true;
+    }
+
+    /// Replace all active Treasury filters with an OR-set of `item_ids` and
+    /// schedule auto-expansion of every section that has matches.
+    pub fn set_item_filters_exclusive(
+        &mut self,
+        item_ids: impl IntoIterator<Item = i32>,
+        seasonal_only: bool,
+    ) {
+        let am = get_asset_manager();
+        self.active_item_filters.clear();
+        for id in item_ids {
+            if id > 0 {
+                let (base_id, _) = am.get_stack_info(id);
+                self.active_item_filters.insert(base_id);
+            }
+        }
+        self.active_text_filter = None;
+        self.search_text.clear();
+        self.search_prev_text.clear();
+        self.search_popup_open = false;
+        self.search_selected_index = None;
+        self.active_dungeon_filters.clear();
+        self.dungeon_search_text.clear();
+        self.dungeon_search_prev_text.clear();
+        self.dungeon_search_popup_open = false;
+        self.dungeon_search_selected_index = None;
+        self.active_category = None;
+        self.active_subcategory = None;
+        self.props = PropFilter::default();
+        self.storage_scope = if seasonal_only {
+            StorageScope::Seasonal
+        } else {
+            StorageScope::Both
+        };
+        self.dirty = true;
+        self.display_cache_valid = false;
+        self.pending_expand_matching = true;
     }
 
     /// Get the current section display order (for settings persistence).
@@ -753,8 +847,11 @@ impl TreasuryPanel {
         }
 
         if self.dirty {
-            self.aggregator
-                .rebuild(self.character_cache.as_ref(), self.live_vault_data.as_ref());
+            self.aggregator.rebuild(
+                self.character_cache.as_ref(),
+                self.live_vault_data.as_ref(),
+                self.storage_scope,
+            );
             self.dirty = false;
             self.display_cache_valid = false;
         }
@@ -994,6 +1091,18 @@ impl TreasuryPanel {
         // Rebuild aggregation if data changed
         self.rebuild_if_dirty();
 
+        if self.pending_expand_matching {
+            self.pending_expand_matching = false;
+            for (&section, &count) in &self.cached_section_counts {
+                if count > 0 && self.storage_scope.matches_section(section) {
+                    let id = egui::Id::new(("treasury_section", section.to_key()));
+                    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, true);
+                    state.set_open(true);
+                    state.store(ui.ctx());
+                }
+            }
+        }
+
         let shadcn = ctx.shadcn;
 
         // --- Filter toolbar (title + search + category bar): single band ---
@@ -1173,9 +1282,82 @@ impl TreasuryPanel {
                 self.render_dungeon_search_bar(ui, sprite_renderer, shadcn);
             }
 
+            // Storage scope segmented control (Both | Seasonal | Regular)
+            ui.separator();
+            let prev_scope = self.storage_scope;
+            let palette = shadcn.colors();
+            egui::Frame::NONE
+                .fill(palette.secondary)
+                .stroke(egui::Stroke::new(1.0_f32, shadcn.border()))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let segments = [
+                            (
+                                StorageScope::Both,
+                                "Both",
+                                None,
+                                "Show both Seasonal and Regular storage",
+                            ),
+                            (
+                                StorageScope::Seasonal,
+                                "Seasonal",
+                                Some(SEASONAL_COLOR),
+                                "Show Seasonal storage only",
+                            ),
+                            (
+                                StorageScope::Regular,
+                                "Regular",
+                                Some(REGULAR_COLOR),
+                                "Show Regular storage only (includes Seasonal Spoils)",
+                            ),
+                        ];
+                        for (scope, label, accent, tip) in segments {
+                            let active = self.storage_scope == scope;
+                            let (fill, text_color) = if active {
+                                match accent {
+                                    Some(c) => (
+                                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 44),
+                                        c,
+                                    ),
+                                    None => (palette.accent, palette.accent_foreground),
+                                }
+                            } else {
+                                (Color32::TRANSPARENT, palette.muted_foreground)
+                            };
+                            let text = if active {
+                                RichText::new(label).small().strong().color(text_color)
+                            } else {
+                                RichText::new(label).small().color(text_color)
+                            };
+                            let btn = egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(3.0)
+                                .min_size(egui::vec2(0.0, 20.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .hover_tip(tip)
+                                .clicked()
+                            {
+                                self.storage_scope = scope;
+                            }
+                        }
+                    });
+                });
+            if self.storage_scope != prev_scope {
+                self.dirty = true;
+            }
+
             // Expand All / Collapse All for section headers
             ui.separator();
-            let sections = TreasurySection::default_order();
+            let sections: Vec<TreasurySection> = TreasurySection::default_order()
+                .into_iter()
+                .filter(|&s| self.storage_scope.matches_section(s))
+                .collect();
             let all_expanded = sections.iter().all(|&s| {
                 let id = egui::Id::new(("treasury_section", s.to_key()));
                 CollapsingState::load_with_default_open(ui.ctx(), id, true).is_open()
@@ -2283,6 +2465,9 @@ impl TreasuryPanel {
         sprite_renderer: &mut SpriteRenderer,
     ) {
         realmhound_core::prof_function!();
+        if !self.storage_scope.matches_section(section) {
+            return;
+        }
         // Use cached section count (rebuilt only when data/filters change)
         let item_count = self
             .cached_section_counts
@@ -3347,7 +3532,7 @@ impl Panel for TreasuryPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::PropFilter;
+    use super::{HashSet, ItemCategory, PropFilter, StorageScope, TreasuryPanel, TreasurySection};
 
     /// Build a rarity-only filter (type filters off) selecting exactly the given tiers.
     fn rarity_only(none: bool, unc: bool, rare: bool, leg: bool, div: bool) -> PropFilter {
@@ -3424,5 +3609,54 @@ mod tests {
         let mut p = PropFilter::default();
         p.ut = true;
         assert!(p.type_active());
+    }
+
+    #[test]
+    fn set_item_filters_exclusive_resets_other_filters_and_schedules_expand() {
+        let mut panel = TreasuryPanel::new();
+        panel.active_item_filters.insert(999);
+        panel.active_text_filter = Some("sword".into());
+        panel.search_text = "sword".into();
+        panel.search_popup_open = true;
+        panel.active_dungeon_filters.insert(5);
+        panel.dungeon_search_text = "oryx".into();
+        panel.active_category = Some(ItemCategory::Weapons);
+        panel.props.ut = true;
+        panel.display_cache_valid = true;
+
+        panel.set_item_filters_exclusive([101, 202, 101, 0, -1], true);
+
+        assert_eq!(panel.active_item_filters, HashSet::from([101, 202]));
+        assert_eq!(panel.storage_scope, StorageScope::Seasonal);
+        assert!(panel.dirty);
+        assert!(panel.active_text_filter.is_none());
+        assert!(panel.search_text.is_empty());
+        assert!(!panel.search_popup_open);
+        assert!(panel.active_dungeon_filters.is_empty());
+        assert!(panel.dungeon_search_text.is_empty());
+        assert!(panel.active_category.is_none());
+        assert!(panel.active_subcategory.is_none());
+        assert_eq!(panel.props, PropFilter::default());
+        assert!(!panel.display_cache_valid);
+        assert!(panel.pending_expand_matching);
+
+        panel.set_item_filters_exclusive([303], false);
+        assert_eq!(panel.active_item_filters, HashSet::from([303]));
+        assert_eq!(panel.storage_scope, StorageScope::Both);
+    }
+
+    #[test]
+    fn storage_scope_matches_expected_sections() {
+        assert!(StorageScope::Both.matches_section(TreasurySection::SeasonalVault));
+        assert!(StorageScope::Both.matches_section(TreasurySection::RegularVault));
+        assert!(StorageScope::Both.matches_section(TreasurySection::SeasonalSpoils));
+
+        assert!(StorageScope::Seasonal.matches_section(TreasurySection::SeasonalVault));
+        assert!(!StorageScope::Seasonal.matches_section(TreasurySection::RegularVault));
+        assert!(!StorageScope::Seasonal.matches_section(TreasurySection::SeasonalSpoils));
+
+        assert!(!StorageScope::Regular.matches_section(TreasurySection::SeasonalVault));
+        assert!(StorageScope::Regular.matches_section(TreasurySection::RegularVault));
+        assert!(StorageScope::Regular.matches_section(TreasurySection::SeasonalSpoils));
     }
 }

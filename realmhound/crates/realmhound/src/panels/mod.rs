@@ -213,6 +213,11 @@ pub enum AppAction {
     OpenFight {
         selection: realmhound_core::combat::FightSelection,
     },
+    /// Filter Treasury to specific items (OR logic), auto-expanding matching sections, and switch to Treasury.
+    ViewItemsInTreasury {
+        item_ids: Vec<i32>,
+        seasonal_only: bool,
+    },
     /// Chat filter settings changed -- app should persist them.
     SaveChatSettings,
     /// Loot filter settings changed -- app should persist them.

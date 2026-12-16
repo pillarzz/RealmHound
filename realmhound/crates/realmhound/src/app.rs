@@ -10589,6 +10589,14 @@ impl RealmHoundApp {
                     self.combat_panel.open_fight(selection);
                     self.active_tab = ActiveTab::CombatHistory;
                 }
+                AppAction::ViewItemsInTreasury {
+                    item_ids,
+                    seasonal_only,
+                } => {
+                    self.treasury_panel
+                        .set_item_filters_exclusive(item_ids, seasonal_only);
+                    self.active_tab = ActiveTab::Treasury;
+                }
                 AppAction::SaveChatSettings => {
                     self.save_chat_settings(self.chat_panel.filters());
                 }

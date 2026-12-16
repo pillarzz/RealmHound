@@ -1655,7 +1655,7 @@ impl LootPanel {
                     self.history_total_count = Some(count);
                 }
                 Err(e) => {
-                    eprintln!("Failed to count history: {}", e);
+                    tracing::error!("[LOOT] Failed to count history: {}", e);
                     self.history_total_count = None;
                 }
             }
@@ -1686,7 +1686,7 @@ impl LootPanel {
                 self.history_needs_refresh = false;
             }
             Err(e) => {
-                eprintln!("Failed to load history: {}", e);
+                tracing::error!("[LOOT] Failed to load history: {}", e);
             }
         }
     }

@@ -2955,11 +2955,11 @@ impl CombatHistoryPanel {
         match std::fs::write(&path, json) {
             Ok(()) => {
                 let total = fights.len() + encounters.len();
-                tracing::info!(
+                tracing::debug!(
                     "[COMBAT] exported {} fight(s) + {} encounter(s) to {}",
                     fights.len(),
                     encounters.len(),
-                    path.display()
+                    realmhound_core::logging::redact_path(&path)
                 );
                 let noun = if total == 1 { "entry" } else { "entries" };
                 let msg = if failed > 0 {
@@ -2970,7 +2970,10 @@ impl CombatHistoryPanel {
                 self.status_message = Some((msg, Instant::now(), failed > 0));
             }
             Err(e) => {
-                tracing::warn!("[COMBAT] export: write {} failed: {e}", path.display());
+                tracing::warn!(
+                    "[COMBAT] export: write {} failed: {e}",
+                    realmhound_core::logging::redact_path(&path)
+                );
                 self.status_message = Some((format!("Export failed: {e}"), Instant::now(), true));
             }
         }

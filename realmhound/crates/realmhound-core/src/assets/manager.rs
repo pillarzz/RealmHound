@@ -2649,9 +2649,17 @@ fn merge_equipment_xml_files(list: &mut ObjectList, assets_dir: &Path) -> usize 
         match list.merge_equipment_xml(&path) {
             Ok(count) => {
                 merged += count;
-                tracing::info!("Merged equipment data for {} items from {:?}", count, path);
+                tracing::debug!(
+                    "[ASSETS] Merged equipment data for {} items from {}",
+                    count,
+                    crate::logging::redact_path(&path)
+                );
             }
-            Err(e) => tracing::warn!("Failed to merge equipment XML {:?}: {}", path, e),
+            Err(e) => tracing::warn!(
+                "[ASSETS] Failed to merge equipment XML {}: {}",
+                crate::logging::redact_path(&path),
+                e
+            ),
         }
     }
     merged
@@ -2778,7 +2786,11 @@ impl AssetManager {
                 success = false;
             }
             Ok(mut list) => {
-                tracing::info!("Loaded {} objects from {:?}", list.len(), object_path);
+                tracing::debug!(
+                    "[ASSETS] Loaded {} objects from {}",
+                    list.len(),
+                    crate::logging::redact_path(&object_path)
+                );
 
                 // Enrich Summon-class objects with projectile display metadata
                 // (displayId, ignoreOnTooltip) before equipment XML merge, so
@@ -2787,14 +2799,14 @@ impl AssetManager {
                 if allies_xml_path.exists() {
                     match list.merge_allies_xml(&allies_xml_path) {
                         Ok(count) => {
-                            tracing::info!(
-                                "Enriched {} summon projectiles from {:?}",
+                            tracing::debug!(
+                                "[ASSETS] Enriched {} summon projectiles from {}",
                                 count,
-                                allies_xml_path
+                                crate::logging::redact_path(&allies_xml_path)
                             );
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to merge allies XML: {}", e);
+                            tracing::warn!("[ASSETS] Failed to merge allies XML: {}", e);
                         }
                     }
                 }
@@ -2810,7 +2822,7 @@ impl AssetManager {
                 // catalogs are not merged here, so their HP refills used to
                 // be booked as healing (see the method's docs).
                 let aphi = list.index_always_positive_health(&assets_dir.join("xml"));
-                tracing::info!("Indexed {} always-positive-health objects", aphi);
+                tracing::debug!("[ASSETS] Indexed {} always-positive-health objects", aphi);
 
                 // Index which items spawn which summoned creatures, so a credited
                 // summon can be traced back to its source (Pocket Rat, Summoner
@@ -2822,8 +2834,10 @@ impl AssetManager {
                     .filter(|path| path.exists())
                     .collect();
                 match list.merge_summon_sources_xml(&summon_paths) {
-                    Ok(count) => tracing::info!("Indexed {} item -> summon source link(s)", count),
-                    Err(e) => tracing::warn!("Failed to index summon sources: {}", e),
+                    Ok(count) => {
+                        tracing::debug!("[ASSETS] Indexed {} item -> summon source link(s)", count)
+                    }
+                    Err(e) => tracing::warn!("[ASSETS] Failed to index summon sources: {}", e),
                 }
 
                 // Merge cosmetic unlock targets: skin items (equipSkins.xml) and
@@ -2837,14 +2851,14 @@ impl AssetManager {
                     }
                     match list.merge_cosmetic_unlocks(&path) {
                         Ok(count) => {
-                            tracing::info!(
-                                "Merged {} cosmetic unlock targets from {:?}",
+                            tracing::debug!(
+                                "[ASSETS] Merged {} cosmetic unlock targets from {}",
                                 count,
-                                path
+                                crate::logging::redact_path(&path)
                             );
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to merge cosmetic unlocks: {}", e);
+                            tracing::warn!("[ASSETS] Failed to merge cosmetic unlocks: {}", e);
                         }
                     }
                 }
@@ -2861,7 +2875,11 @@ impl AssetManager {
         let tile_path = assets_dir.join("TileID.list");
         match TileList::load_from_file(&tile_path) {
             Ok(list) => {
-                tracing::info!("Loaded {} tiles from {:?}", list.len(), tile_path);
+                tracing::debug!(
+                    "[ASSETS] Loaded {} tiles from {}",
+                    list.len(),
+                    crate::logging::redact_path(&tile_path)
+                );
                 *self.tiles.write().unwrap() = Some(list);
             }
             Err(e) => {
@@ -2874,8 +2892,8 @@ impl AssetManager {
         let sprite_path = assets_dir.join("flatbuffer").join("spritesheetf");
         match SpriteAtlas::load_from_file(&sprite_path) {
             Ok(atlas) => {
-                tracing::info!(
-                    "Loaded sprite atlas: {} sheets, {} sprites",
+                tracing::debug!(
+                    "[ASSETS] Loaded sprite atlas: {} sheets, {} sprites",
                     atlas.sheet_count(),
                     atlas.sprite_count()
                 );
@@ -2891,11 +2909,15 @@ impl AssetManager {
         let enchant_path = assets_dir.join("xml").join("enchantments.xml");
         match EnchantmentList::load_from_file(&enchant_path) {
             Ok(list) => {
-                tracing::info!("Loaded {} enchantments from {:?}", list.len(), enchant_path);
+                tracing::debug!(
+                    "[ASSETS] Loaded {} enchantments from {}",
+                    list.len(),
+                    crate::logging::redact_path(&enchant_path)
+                );
                 *self.enchantments.write().unwrap() = Some(list);
             }
             Err(e) => {
-                tracing::warn!("Failed to load enchantments: {}", e);
+                tracing::warn!("[ASSETS] Failed to load enchantments: {}", e);
                 // Enchantments are optional, don't fail
             }
         }
@@ -2904,15 +2926,15 @@ impl AssetManager {
         let mods_path = assets_dir.join("xml").join("mods.xml");
         match ModifierTable::load_from_file(&mods_path) {
             Ok(table) => {
-                tracing::info!(
-                    "Loaded {} dungeon modifiers from {:?}",
+                tracing::debug!(
+                    "[ASSETS] Loaded {} dungeon modifiers from {}",
                     table.len(),
-                    mods_path
+                    crate::logging::redact_path(&mods_path)
                 );
                 *self.modifiers.write().unwrap() = Some(table);
             }
             Err(e) => {
-                tracing::warn!("Failed to load dungeon modifiers: {}", e);
+                tracing::warn!("[ASSETS] Failed to load dungeon modifiers: {}", e);
                 // The app can continue with raw modifier tokens.
             }
         }
@@ -2922,7 +2944,7 @@ impl AssetManager {
         let dungeon_data = DungeonData::build(objects_guard.as_ref());
         drop(objects_guard);
         *self.dungeon_data.write().unwrap() = Some(dungeon_data);
-        tracing::info!("[ASSETS] Built dungeon data: item-dungeon mappings loaded");
+        tracing::debug!("[ASSETS] Built dungeon data: item-dungeon mappings loaded");
 
         if success {
             *self.last_error.write().unwrap() = None;
@@ -2930,8 +2952,8 @@ impl AssetManager {
         } else {
             let message = errors.join("; ");
             tracing::warn!(
-                "[ASSETS] Failed to load assets from {:?}: {}",
-                assets_dir,
+                "[ASSETS] Failed to load assets from {}: {}",
+                crate::logging::redact_path(&assets_dir),
                 message
             );
             *self.last_error.write().unwrap() = Some(message);
@@ -4351,7 +4373,7 @@ impl AssetManager {
             Some(o) => o,
             None => {
                 tracing::trace!(
-                    "get_object_sprite: no object found for id={} (0x{:04X})",
+                    "[ASSETS] get_object_sprite: no object found for id={} (0x{:04X})",
                     id,
                     id
                 );
@@ -4580,14 +4602,14 @@ impl AssetManager {
     fn required_assets_missing(assets_dir: &Path) -> bool {
         let collection_icon = assets_dir.join("sprites").join("CollectionIcon.png");
         if !collection_icon.exists() {
-            tracing::info!(
+            tracing::debug!(
                 "[ASSETS] CollectionIcon.png missing - re-extraction needed for category icons"
             );
             return true;
         }
         let modifiers = assets_dir.join("xml").join("mods.xml");
         if !modifiers.exists() {
-            tracing::info!(
+            tracing::debug!(
                 "[ASSETS] mods.xml missing - re-extraction needed for dungeon modifiers"
             );
             return true;
@@ -4606,7 +4628,7 @@ impl AssetManager {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) => {
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] ObjectID.list could not be read ({error}) - re-extraction needed"
                 );
                 return true;
@@ -4619,7 +4641,7 @@ impl AssetManager {
         {
             Some(line) => {
                 if line.split(';').count() < 14 {
-                    tracing::info!(
+                    tracing::debug!(
                         "[ASSETS] ObjectID.list uses old format - re-extraction needed for enemy hitbox data"
                     );
                     return true;
@@ -4627,7 +4649,7 @@ impl AssetManager {
                 false
             }
             None => {
-                tracing::info!("[ASSETS] ObjectID.list has no entries - re-extraction needed");
+                tracing::debug!("[ASSETS] ObjectID.list has no entries - re-extraction needed");
                 true
             }
         }
@@ -4641,7 +4663,10 @@ impl AssetManager {
         let resources_path = find_resources_assets()
             .ok_or_else(|| "Could not find resources.assets - is RotMG installed?".to_string())?;
 
-        tracing::info!("Found resources.assets at: {:?}", resources_path);
+        tracing::debug!(
+            "[ASSETS] Found resources.assets at: {}",
+            crate::logging::redact_path(&resources_path)
+        );
 
         // Determine output directory
         let output_dir = self
@@ -4651,7 +4676,10 @@ impl AssetManager {
             .clone()
             .unwrap_or_else(default_assets_dir);
 
-        tracing::info!("Extracting assets to: {:?}", output_dir);
+        tracing::debug!(
+            "[ASSETS] Extracting assets to: {}",
+            crate::logging::redact_path(&output_dir)
+        );
 
         // Create output directory
         std::fs::create_dir_all(&output_dir)
@@ -4664,7 +4692,7 @@ impl AssetManager {
             .map_err(|e| format!("Extraction failed: {}", e))?;
 
         tracing::info!(
-            "Extraction complete: {} XML files, {} sprites, {} objects, {} tiles",
+            "[ASSETS] Extraction complete: {} XML files, {} sprites, {} objects, {} tiles",
             result.xml_files,
             result.sprites,
             result.objects,
@@ -4752,8 +4780,8 @@ impl AssetManager {
             }
 
             tracing::warn!(
-                "[ASSETS] Assets at {:?} could not be loaded ({}); re-extracting",
-                dir,
+                "[ASSETS] Assets at {} could not be loaded ({}); re-extracting",
+                crate::logging::redact_path(&dir),
                 self.last_error()
                     .unwrap_or_else(|| "unknown error".to_string())
             );
@@ -4796,7 +4824,7 @@ impl AssetManager {
 
         let saved_stamp = {
             use crate::settings::Settings;
-            Settings::load().assets_stamp
+            Settings::load_quiet().assets_stamp
         };
 
         match saved_stamp {
@@ -4808,7 +4836,7 @@ impl AssetManager {
                 false
             }
             Some(saved) => {
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] Assets stamp mismatch: saved={}, current={}",
                     saved,
                     current_stamp
@@ -4818,7 +4846,7 @@ impl AssetManager {
             None => {
                 // No saved stamp - we can't reliably determine if existing
                 // assets match the current resources.assets, so re-extract.
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] No saved assets stamp - re-extracting to ensure assets are current (resources.assets stamp: {})",
                     current_stamp
                 );
@@ -4838,7 +4866,7 @@ impl AssetManager {
         use crate::settings::Settings;
 
         // Always persist to disk
-        let mut settings = Settings::load();
+        let mut settings = Settings::load_quiet();
         settings.assets_stamp = Some(stamp);
         settings.save();
 
@@ -4849,7 +4877,7 @@ impl AssetManager {
             }
         }
 
-        tracing::info!("[ASSETS] Saved assets stamp: {}", stamp);
+        tracing::debug!("[ASSETS] Saved assets stamp: {}", stamp);
     }
 
     /// Get statistics about loaded assets.

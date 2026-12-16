@@ -620,7 +620,7 @@ pub fn resolve_custom_sound_key(settings: &SoundSettings, key: &str) -> Option<P
         tracing::warn!(
             "[SOUND] Custom sound file missing for key {}: {}",
             key,
-            path.display()
+            realmhound_core::logging::redact_path(&path)
         );
         None
     }
@@ -735,7 +735,7 @@ impl SoundEngine {
                             tracing::warn!(
                                 "[SOUND] Failed to decode custom {:?} ({}): {}",
                                 sound,
-                                path.display(),
+                                realmhound_core::logging::redact_path(&path),
                                 e
                             );
                             false
@@ -745,7 +745,7 @@ impl SoundEngine {
                         tracing::warn!(
                             "[SOUND] Failed to read custom {:?} ({}): {}",
                             sound,
-                            path.display(),
+                            realmhound_core::logging::redact_path(&path),
                             e
                         );
                         false
@@ -831,7 +831,7 @@ impl SoundEngine {
                             tracing::warn!(
                                 "[SOUND] Failed to decode custom event {:?} ({}): {}",
                                 sound,
-                                path.display(),
+                                realmhound_core::logging::redact_path(&path),
                                 e
                             );
                             false
@@ -841,7 +841,7 @@ impl SoundEngine {
                         tracing::warn!(
                             "[SOUND] Failed to read custom event {:?} ({}): {}",
                             sound,
-                            path.display(),
+                            realmhound_core::logging::redact_path(&path),
                             e
                         );
                         false

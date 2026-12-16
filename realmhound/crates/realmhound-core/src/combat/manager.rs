@@ -108,7 +108,7 @@ impl CombatManager {
                 self.maintenance_log = crate::maintenance::MaintenanceLog::default();
                 self.database = Some(db);
                 self.loot_path = loot_path.map(std::path::Path::to_path_buf);
-                tracing::info!("[COMBAT] Combat history database opened");
+                tracing::debug!("[COMBAT] Combat history database opened");
             }
             Err(e) => {
                 tracing::error!("[COMBAT] Failed to open combat database: {}", e);
@@ -130,7 +130,7 @@ impl CombatManager {
         self.maintenance_log = crate::maintenance::MaintenanceLog::default();
         self.database = Some(db);
         self.loot_path = loot_path.map(std::path::Path::to_path_buf);
-        tracing::info!("[COMBAT] Combat history database opened (strict)");
+        tracing::debug!("[COMBAT] Combat history database opened (strict)");
         Ok(())
     }
 
@@ -711,7 +711,7 @@ impl CombatManager {
         // have left unprocessed rows, and that is the bounded startup catch-up.
         match db.repair_remote_deaths() {
             Ok(0) => {}
-            Ok(repaired) => tracing::info!(
+            Ok(repaired) => tracing::debug!(
                 "[COMBAT] Applied {} stored death broadcast(s), repaired {} participant(s)",
                 pending.len(),
                 repaired
@@ -728,25 +728,25 @@ impl CombatManager {
             self.note_boss_death(&fight);
             let recorded = self.should_record(&fight);
             let outcome = if recorded { "recorded" } else { "untracked" };
-            tracing::info!(
-                "[COMBAT] Fight {}: boss='{}' dungeon='{}' killed={} duration={}s participants={} observed_dmg={} tracked={}",
-                outcome,
+            let (you_dmg, you_hits, provenance) = fight
+                .participants
+                .iter()
+                .find(|p| p.is_local)
+                .map(|me| (me.damage, me.hits, me.provenance.as_str()))
+                .unwrap_or((0, 0, "none"));
+            tracing::debug!(
+                "[COMBAT] Fight {outcome}: boss='{}' dungeon='{}' killed={} duration={}s participants={} total_dmg={} you_dmg={} hits={} provenance={} tracked={}",
                 fight.boss_name,
                 fight.dungeon,
                 fight.killed,
                 fight.duration_ms() / 1000,
                 fight.participant_count(),
                 fight.total_damage(),
+                you_dmg,
+                you_hits,
+                provenance,
                 recorded,
             );
-            if let Some(me) = fight.participants.iter().find(|p| p.is_local) {
-                tracing::info!(
-                    "[COMBAT]   You: damage={} hits={} provenance={}",
-                    me.damage,
-                    me.hits,
-                    me.provenance.as_str(),
-                );
-            }
             if !recorded {
                 continue;
             }

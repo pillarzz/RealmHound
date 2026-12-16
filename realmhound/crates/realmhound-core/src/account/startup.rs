@@ -644,7 +644,7 @@ impl StartupResolver {
             _lock: lock,
         };
 
-        tracing::info!(
+        tracing::debug!(
             "[STARTUP] Opened selected profile: {}",
             context.display_name.as_deref().unwrap_or("-")
         );

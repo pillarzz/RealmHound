@@ -560,7 +560,7 @@ impl LootTracker {
         if !pending_bags.is_empty() {
             self.total_bags_seen += pending_bags.len() as u64;
             tracing::trace!(
-                "[LOOT_TICK] Processing {} pending bags (total: {})",
+                "[LOOT] Processing {} pending bags (total: {})",
                 pending_bags.len(),
                 self.total_bags_seen
             );
@@ -573,7 +573,7 @@ impl LootTracker {
             // (high-tier bags always, shiny always, low-tier based on settings)
             if !bag.should_be_tracked_with_settings(&self.tracking_settings) {
                 tracing::trace!(
-                    "[LOOT_TICK] Skipping bag (not tracked): type={:?}",
+                    "[LOOT] Skipping bag (not tracked): type={:?}",
                     bag.bag_type()
                 );
                 continue;
@@ -581,24 +581,17 @@ impl LootTracker {
 
             let bag_type_for_log = bag.bag_type();
             if let Some(drop) = self.process_bag(bag, map_seed, time_ms) {
-                tracing::info!(
-                    "[LOOT] {} dropped {} - {} items (player: {}, class_id: {})",
+                tracing::debug!(
+                    "[LOOT] {} dropped {} - {} items (char_id={}, class_id={})",
                     drop.mob_name,
                     drop.bag_type.name(),
                     drop.items.len(),
-                    if drop.player.name.is_empty() {
-                        "unknown"
-                    } else {
-                        &drop.player.name
-                    },
+                    drop.player.char_id,
                     drop.player.class_id,
                 );
                 new_drops.push(drop);
             } else {
-                tracing::trace!(
-                    "[LOOT_TICK] Failed to process bag: type={:?}",
-                    bag_type_for_log
-                );
+                tracing::trace!("[LOOT] Failed to process bag: type={:?}", bag_type_for_log);
             }
         }
 
@@ -1666,7 +1659,7 @@ impl LootTracker {
             };
 
             if let Err(e) = db.insert_loot_drop(&new_drop) {
-                tracing::error!("Failed to write loot drop to database: {}", e);
+                tracing::error!("[LOOT] Failed to write loot drop to database: {}", e);
                 self.persistence_errors.push(e.to_string());
             }
         }

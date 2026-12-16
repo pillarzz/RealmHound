@@ -274,7 +274,10 @@ impl RotmgApiClient {
             if let Err(e) = std::fs::write(&filepath, response) {
                 tracing::warn!("[API] Failed to save debug response: {}", e);
             } else {
-                tracing::debug!("[API] Saved response to {:?}", filepath);
+                tracing::debug!(
+                    "[API] Saved response to {}",
+                    crate::logging::redact_path(&filepath)
+                );
             }
         }
     }

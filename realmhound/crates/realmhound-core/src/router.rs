@@ -380,7 +380,7 @@ impl PacketRouter {
             // ----- Death -----
             ParsedPacket::Death(death) => {
                 tracing::warn!(
-                    "☠️ [DEATH] Character died: char_id={}, killed_by='{}', fame={}",
+                    "[COMBAT] Character died: char_id={}, killed_by='{}', fame={}",
                     death.char_id,
                     death.killed_by,
                     death.total_fame
@@ -400,7 +400,7 @@ impl PacketRouter {
             // ----- Quest fetch response -----
             ParsedPacket::QuestFetchResponse(quest_response) => {
                 let displayable_count = quest_response.displayable_quests().len();
-                tracing::info!(
+                tracing::debug!(
                     "[QUEST] Received {} quests ({} displayable), refresh cost: {} gold",
                     quest_response.quests.len(),
                     displayable_count,
@@ -516,8 +516,8 @@ impl PacketRouter {
 
             // ----- Create (outgoing) -----
             ParsedPacket::Create(create) => {
-                tracing::info!(
-                    "[CREATE] New character creation: class={}, skin={}, seasonal={}",
+                tracing::debug!(
+                    "[ROUTER] New character creation: class={}, skin={}, seasonal={}",
                     create.class_type,
                     create.skin_type,
                     create.is_seasonal
@@ -535,14 +535,14 @@ impl PacketRouter {
                 let new_character = session.pending_create.take();
                 session.on_create_success(create_success.object_id, create_success.char_id);
 
-                tracing::info!(
-                    "[CREATE_SUCCESS] Player loaded (object_id={}, char_id={})",
+                tracing::debug!(
+                    "[ROUTER] Player loaded (object_id={}, char_id={})",
                     create_success.object_id,
                     create_success.char_id
                 );
                 if let Some(ref pending) = new_character {
-                    tracing::info!(
-                        "[CREATE_SUCCESS] New character created! char_id={}, class={}, seasonal={}",
+                    tracing::debug!(
+                        "[ROUTER] New character created: char_id={}, class={}, seasonal={}",
                         create_success.char_id,
                         pending.class_id,
                         pending.is_seasonal
@@ -559,14 +559,11 @@ impl PacketRouter {
 
             // ----- NewCharacterInfo -----
             ParsedPacket::NewCharacterInfo(char_info) => {
-                tracing::info!(
-                    "[NEW_CHARACTER_INFO] Received character data (xml_len={})",
+                tracing::debug!(
+                    "[ROUTER] Received character data (xml_len={})",
                     char_info.character_xml.len()
                 );
-                tracing::trace!(
-                    "[NEW_CHARACTER_INFO] Full XML content:\n{}",
-                    char_info.character_xml
-                );
+                tracing::trace!("[ROUTER] Full XML content:\n{}", char_info.character_xml);
 
                 if char_info.has_character_data() {
                     let xml = char_info.get_parseable_xml();
@@ -601,11 +598,6 @@ impl PacketRouter {
             ParsedPacket::MapInfo(map_info) => {
                 let display_name = map_info.display_name.clone();
                 let allows_api = map_info.allows_char_list_api();
-                tracing::info!(
-                    "[MAP_INFO] Entering map: '{}' (allows_api={})",
-                    display_name,
-                    allows_api
-                );
 
                 // Update session: max realm score
                 if map_info.max_realm_score > 0 {
@@ -623,12 +615,13 @@ impl PacketRouter {
                 let is_dungeon = map_info.is_dungeon_for_feed();
                 let (dungeon_modifiers, dungeon_grade) = map_info.decode_dungeon_modifiers();
 
-                // TEMPORARY: log raw dungeon modifier wire data so we can verify
-                // the exact token format from a real modified dungeon, then build
-                // the loot-bonus lookup table. Remove once tokens are confirmed.
+                let log_map_name =
+                    crate::assets::get_dungeon_portal_map().normalize_dungeon_name(&display_name);
+                tracing::info!("[MAP] Entering {}", log_map_name);
+
                 if !map_info.dungeon_modifiers.trim().is_empty() {
-                    tracing::info!(
-                        "[DUNGEON_MODIFIERS] map='{}' raw='{}' tokens={:?} grade={:?}",
+                    tracing::trace!(
+                        "[ROUTER] Dungeon modifiers raw: map='{}' raw='{}' tokens={:?} grade={:?}",
                         display_name,
                         map_info.dungeon_modifiers,
                         dungeon_modifiers,
@@ -760,8 +753,8 @@ impl PacketRouter {
                     if let Some(is_seasonal) = update.is_object_seasonal(player_id) {
                         if session.player.is_seasonal != Some(is_seasonal) {
                             session.player.is_seasonal = Some(is_seasonal);
-                            tracing::info!(
-                                "[UPDATE] Player seasonal status: {} (object_id={})",
+                            tracing::debug!(
+                                "[ROUTER] Player seasonal status: {} (object_id={})",
                                 if is_seasonal { "SEASONAL" } else { "REGULAR" },
                                 player_id
                             );
@@ -789,8 +782,8 @@ impl PacketRouter {
                             && session.player.is_crucible != Some(true)
                         {
                             session.player.is_crucible = Some(true);
-                            tracing::info!(
-                                "[UPDATE] Player crucible status: ACTIVE (object_id={})",
+                            tracing::debug!(
+                                "[ROUTER] Player crucible status: ACTIVE (object_id={})",
                                 player_id
                             );
                             events.push(GameEvent::CrucibleStatusReceived {
@@ -991,8 +984,8 @@ impl PacketRouter {
                             {
                                 if session.player.is_crucible != Some(is_crucible) {
                                     session.player.is_crucible = Some(is_crucible);
-                                    tracing::info!(
-                                        "[NEWTICK] Player crucible status: {} (object_id={})",
+                                    tracing::debug!(
+                                        "[ROUTER] Player crucible status: {} (object_id={})",
                                         if is_crucible { "ACTIVE" } else { "INACTIVE" },
                                         player_id
                                     );
@@ -1067,12 +1060,10 @@ impl PacketRouter {
                     _ => false,
                 };
 
-                tracing::info!(
-                    "[RECONNECT] name='{}' host='{}' port={} current_server={:?} (cross_server={})",
+                tracing::debug!(
+                    "[ROUTER] Reconnect: name='{}' port={} cross_server={}",
                     reconnect.name,
-                    reconnect.host,
                     reconnect.port,
-                    session.connection.server_ip,
                     is_new_server
                 );
 
@@ -2389,5 +2380,87 @@ mod tests {
     fn route_result_is_routed() {
         assert!(RouteResult::Routed(vec![]).is_routed());
         assert!(!RouteResult::Unmapped.is_routed());
+    }
+
+    #[test]
+    fn router_create_success_and_status_updates_emit_no_info_logs() {
+        use crate::logging::test_support::LogRecorder;
+        use crate::protocol::data::{ObjectData, StatData, StatType, WorldPosData};
+        use crate::protocol::packets::UpdatePacket;
+
+        let recorder = LogRecorder::new();
+        let events = recorder.capture(|| {
+            let mut router = PacketRouter::new();
+            let mut session = GameSession::new();
+            session.connection.main_connection = Some(crate::stream::ConnectionKey::new(
+                [127, 0, 0, 1].into(),
+                50000,
+                [1, 2, 3, 4].into(),
+                2050,
+            ));
+            session.connection.pending_account_verification = false;
+
+            let create_success = ParsedPacket::CreateSuccess(CreateSuccessPacket {
+                object_id: 42,
+                char_id: 100,
+                pc_stats: String::new(),
+            });
+            router.route(&create_success, &mut session);
+
+            let update = ParsedPacket::Update(UpdatePacket {
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                level_type: 0,
+                tiles: vec![],
+                new_objects: vec![ObjectData {
+                    object_type: 782,
+                    status: status_at(
+                        42,
+                        1.0,
+                        1.0,
+                        vec![
+                            StatData {
+                                stat_type_id: StatType::Seasonal as u8,
+                                stat_type: StatType::Seasonal,
+                                stat_value: 1,
+                                string_stat_value: None,
+                                stat_value_two: 0,
+                            },
+                            StatData {
+                                stat_type_id: StatType::Crucible as u8,
+                                stat_type: StatType::Crucible,
+                                stat_value: 0,
+                                string_stat_value: Some("season-1".to_string()),
+                                stat_value_two: 0,
+                            },
+                        ],
+                    ),
+                }],
+                drops: vec![],
+            });
+            router.route(&update, &mut session);
+
+            let new_tick = new_tick_with(vec![status_at(
+                42,
+                1.0,
+                1.0,
+                vec![StatData {
+                    stat_type_id: StatType::Crucible as u8,
+                    stat_type: StatType::Crucible,
+                    stat_value: 0,
+                    string_stat_value: Some(String::new()),
+                    stat_value_two: 0,
+                }],
+            )]);
+            router.route(&new_tick, &mut session);
+        });
+
+        let info_logs: Vec<_> = events
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::INFO)
+            .collect();
+        assert!(
+            info_logs.is_empty(),
+            "expected no INFO logs from router status transitions, got: {info_logs:?}"
+        );
     }
 }

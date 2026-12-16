@@ -15,8 +15,8 @@ use realmhound_core::Settings;
 use std::fs;
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
-use tracing::{info, Level};
-use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing::info;
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[cfg(windows)]
 mod power_throttling;
@@ -124,7 +124,13 @@ fn main() -> Result<()> {
     // In release builds: log to file (no console window)
     let _guard = init_logging();
 
-    info!("{} v{} starting...", PKG_NAME, VERSION);
+    info!(
+        "[STARTUP] RealmHound v{} starting (os={}, arch={}, install={})",
+        VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        realmhound_core::install::detect_install_kind().label()
+    );
     #[cfg(feature = "latency-diagnostics")]
     info!(
         "[LATENCY] Diagnostic instrumentation enabled pipeline_age_warn_ms=500 \
@@ -405,8 +411,7 @@ fn format_memory(bytes: u64) -> String {
     }
 }
 
-#[cfg(all(feature = "latency-diagnostics", windows))]
-fn sanitize_system_label(value: &str) -> String {
+pub(crate) fn sanitize_system_label(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -667,7 +672,7 @@ impl eframe::App for RootApp {
 
         if self.restore_maximized {
             self.restore_maximized = false;
-            info!("[WINDOW] Restoring maximized window state");
+            tracing::debug!("[WINDOW] Restoring maximized window state");
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
 
@@ -1238,7 +1243,7 @@ static NORMAL_WINDOW_PLACEMENT_CHECKED: std::sync::atomic::AtomicBool =
 /// Center the window when the saved position's title bar is unreachable.
 fn validated_window_position(x: f32, y: f32, size: [f32; 2]) -> Option<[f32; 2]> {
     if !x.is_finite() || !y.is_finite() || !size[0].is_finite() || !size[1].is_finite() {
-        tracing::info!("[WINDOW] Ignoring invalid saved window geometry {x},{y} {size:?}");
+        tracing::warn!("[WINDOW] Ignoring invalid saved window geometry {x},{y} {size:?}");
         return None;
     }
     // Windows parks minimized windows near -32000.
@@ -1278,7 +1283,7 @@ fn launch_window_position(
     }
 
     let work_area = primary.or_else(|| work_areas.first().copied())?;
-    tracing::info!("[WINDOW] Ignoring off-screen saved position {x:.0},{y:.0}; centering instead");
+    tracing::warn!("[WINDOW] Ignoring off-screen saved position {x:.0},{y:.0}; centering instead");
     let [centered_x, centered_y, ..] = centered_window(window, work_area);
     Some([centered_x, centered_y])
 }
@@ -1438,7 +1443,7 @@ fn ensure_window_visible<W: raw_window_handle::HasWindowHandle>(window: &W) {
         ) != 0
         {
             NORMAL_WINDOW_PLACEMENT_CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!("[WINDOW] Recentered window after display layout change");
+            tracing::debug!("[WINDOW] Recentered window after display layout change");
         }
     }
 }
@@ -1575,16 +1580,33 @@ unsafe extern "system" fn keep_caption_active_subclass(
 
 #[cfg(windows)]
 const KEEP_ACTIVE_SUBCLASS_ID: usize = 1;
-/// Global log filter: keep `level` for our crates, but silence the noisy
-/// per-rebuild "Initializing egui-shadcn theme" INFO from the theme crate
-/// (the live theme rebuilds every frame while scrubbing the color picker).
-fn theme_log_filter(level: Level) -> Targets {
-    Targets::new()
-        .with_default(level)
-        .with_target("egui_shadcn", Level::WARN)
-        .with_target("symphonia_format_isomp4", Level::WARN)
-        .with_target("symphonia_core", Level::WARN)
-        .with_target("symphonia_bundle_mp3", Level::WARN)
+/// Defaults to `info` across debug and release builds; set `RUST_LOG` (e.g. `debug` or `trace`)
+/// to opt into verbose output. Silences noisy third-party crates unless explicitly targeted.
+fn build_log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let trimmed = rust_log.map(str::trim).filter(|s| !s.is_empty());
+    let mut filter = match trimmed {
+        Some(spec) => match EnvFilter::try_new(spec) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("Invalid RUST_LOG={spec:?} ({err}); falling back to info");
+                EnvFilter::new("info")
+            }
+        },
+        None => EnvFilter::new("info"),
+    };
+    for noisy in [
+        "egui_shadcn",
+        "symphonia_format_isomp4",
+        "symphonia_core",
+        "symphonia_bundle_mp3",
+    ] {
+        if !trimmed.is_some_and(|spec| spec.contains(noisy)) {
+            if let Ok(directive) = format!("{noisy}=warn").parse() {
+                filter = filter.add_directive(directive);
+            }
+        }
+    }
+    filter
 }
 
 static CURRENT_LOG_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -1593,13 +1615,17 @@ pub(crate) fn current_log_file() -> Option<std::path::PathBuf> {
     CURRENT_LOG_FILE.get().cloned()
 }
 
+struct UtcMillisTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for UtcMillisTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"))
+    }
+}
+
 /// Returns a guard that must stay alive for the program duration to flush buffered logs.
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    let level = if cfg!(debug_assertions) {
-        Level::DEBUG
-    } else {
-        Level::INFO
-    };
+    let filter = build_log_filter(std::env::var("RUST_LOG").ok().as_deref());
 
     let log_dir = get_log_directory();
     let (file_layer, guard) = match fs::create_dir_all(&log_dir) {
@@ -1617,6 +1643,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
             let _ = CURRENT_LOG_FILE.set(log_path);
 
             let layer = fmt::layer()
+                .with_timer(UtcMillisTimer)
                 .with_writer(non_blocking)
                 .with_target(false)
                 .with_thread_ids(false)
@@ -1632,13 +1659,14 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
 
     let console_layer = cfg!(debug_assertions).then(|| {
         fmt::layer()
+            .with_timer(UtcMillisTimer)
             .with_target(false)
             .with_thread_ids(false)
             .compact()
     });
 
     tracing_subscriber::registry()
-        .with(theme_log_filter(level))
+        .with(filter)
         .with(file_layer)
         .with(console_layer)
         .init();
@@ -1695,5 +1723,32 @@ fn cleanup_old_logs(log_dir: &std::path::Path, keep_count: usize) {
     // Remove old files beyond keep_count
     for (path, _) in log_files.into_iter().skip(keep_count) {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::build_log_filter;
+
+    #[test]
+    fn defaults_to_info_and_silences_noisy_crates() {
+        let filter = build_log_filter(None).to_string();
+        assert!(filter.contains("info"));
+        assert!(filter.contains("egui_shadcn=warn"));
+        assert!(filter.contains("symphonia_core=warn"));
+    }
+
+    #[test]
+    fn honors_rust_log_and_allows_explicit_override() {
+        let debug_filter = build_log_filter(Some("debug")).to_string();
+        assert!(debug_filter.contains("debug"));
+        assert!(debug_filter.contains("egui_shadcn=warn"));
+
+        let override_filter = build_log_filter(Some("debug,egui_shadcn=trace")).to_string();
+        assert!(override_filter.contains("egui_shadcn=trace"));
+        assert!(!override_filter.contains("egui_shadcn=warn"));
+
+        let fallback = build_log_filter(Some("   ")).to_string();
+        assert!(fallback.contains("info"));
     }
 }

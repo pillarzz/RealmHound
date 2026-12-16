@@ -551,7 +551,7 @@ impl PacketProcessor {
             .and_then(|cutoff| LootTracker::with_database(&loot_path, Some(&combat_path), cutoff))
         {
             Ok(tracker) => {
-                tracing::info!("[LOOT] Initialized loot tracker with database");
+                tracing::debug!("[LOOT] Initialized loot tracker with database");
                 tracker
             }
             Err(e) => {
@@ -1446,7 +1446,7 @@ impl PacketProcessor {
         }
         if let Some(since) = self.session.connection.candidate_since_ms {
             if now_ms.saturating_sub(since) >= IDENTITY_TIMEOUT_MS {
-                tracing::info!("[ACCOUNT] Identity timeout; discarding unverified candidate.");
+                tracing::debug!("[ACCOUNT] Identity timeout; discarding unverified candidate.");
                 self.discard_unverified_candidate();
                 return true;
             }
@@ -1601,14 +1601,17 @@ impl PacketProcessor {
     fn start_recorder_at(&mut self, path: PathBuf) -> Option<PathBuf> {
         match CaptureWriter::create(&path) {
             Ok(w) => {
-                tracing::info!("[RECORD] Recording raw packets to {}", path.display());
+                tracing::info!(
+                    "[RECORD] Recording raw packets to {}",
+                    realmhound_core::logging::redact_path(&path)
+                );
                 self.recorder = Some(w);
                 Some(path)
             }
             Err(e) => {
                 tracing::warn!(
                     "[RECORD] Failed to open capture file {}: {}",
-                    path.display(),
+                    realmhound_core::logging::redact_path(&path),
                     e
                 );
                 None
@@ -1694,12 +1697,12 @@ impl PacketProcessor {
                     .characters
                     .update_from_api(&data.characters, data.account_id.as_deref())
                 {
-                    tracing::warn!(
-                        "[ACCOUNT] Rejected ApplyApiAccountData from a different account; \
-                         exaltations and account stats left unchanged."
-                    );
                     return;
                 }
+                let chars_count = data.characters.len();
+                let vault_count = data.vault.chest_count();
+                let gifts_count = data.gifts.count();
+                let exalts_count = data.exaltation_stats.len();
                 // The character list reports each character's Blood Ritual, which is
                 // what makes the ritual known for characters that are not the live
                 // one. The list can lag behind the live status, so a
@@ -1786,6 +1789,13 @@ impl PacketProcessor {
                 }
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
+                tracing::info!(
+                    "[ACCOUNT] API refresh applied: chars={} vault={} gifts={} exalts={}",
+                    chars_count,
+                    vault_count,
+                    gifts_count,
+                    exalts_count
+                );
             }
             ControlMsg::ApplyMissionData {
                 defs,
@@ -1850,7 +1860,7 @@ impl PacketProcessor {
             Ok(()) => {
                 #[cfg(feature = "latency-diagnostics")]
                 self.log_account_storage_latency("account_exit_save", started.elapsed());
-                tracing::info!("[ACCOUNT] Saved account data on exit");
+                tracing::debug!("[ACCOUNT] Saved account data on exit");
                 Ok(())
             }
             Err(e) => {
@@ -2379,12 +2389,11 @@ impl PacketProcessor {
                         2050,
                     );
                     if Some(seg_key) == self.session.connection.main_connection {
-                        tracing::info!(
-                            "[ACCOUNT] Main connection {} (FIN={}, RST={})",
-                            if segment.flags.rst { "reset" } else { "closed" },
-                            segment.flags.fin,
-                            segment.flags.rst
-                        );
+                        if segment.flags.rst {
+                            tracing::warn!("[CAPTURE] Main connection reset (RST)");
+                        } else {
+                            tracing::debug!("[CAPTURE] Main connection closed (FIN)");
+                        }
                         self.session.on_disconnect();
                         self.live_char_id = None;
                         self.live_stat_raw.clear();
@@ -2428,7 +2437,7 @@ impl PacketProcessor {
 
                             match self.session.evaluate_hello(conn_key) {
                                 HelloAction::Accept { needs_verification } => {
-                                    tracing::info!(
+                                    tracing::debug!(
                                         "[ACCOUNT] Tentative main connection: {} (verification={})",
                                         conn_key,
                                         needs_verification
@@ -2455,7 +2464,7 @@ impl PacketProcessor {
                                 }
                                 HelloAction::Reject => {
                                     self.reassembler.ignore_connection(&conn_key);
-                                    tracing::info!(
+                                    tracing::debug!(
                                         "[ACCOUNT] Ignoring secondary connection: {}",
                                         conn_key
                                     );
@@ -2861,7 +2870,9 @@ impl PacketProcessor {
         };
         let identity = extract_account_identity(&obj.status);
         if let Some(name) = identity.account_name.as_ref() {
-            tracing::info!("[ACCOUNT] Detected player name: {}", name);
+            if self.session.connection.detected_account_name.as_deref() != Some(name.as_str()) {
+                tracing::debug!("[ACCOUNT] Detected player name: {}", name);
+            }
         }
         let verify = self.session.verify_account_identity(
             identity.account_id.as_deref(),
@@ -2874,8 +2885,8 @@ impl PacketProcessor {
             } => {
                 tracing::warn!(
                     "[ACCOUNT] Account mismatch! detected={}, saved={}. Ignoring connection.",
-                    detected_id,
-                    saved_id
+                    realmhound_core::logging::mask_account_id(detected_id),
+                    realmhound_core::logging::mask_account_id(saved_id)
                 );
                 if let Some(conn_key) = self.session.connection.main_connection.take() {
                     self.reassembler.ignore_connection(&conn_key);
@@ -2893,10 +2904,7 @@ impl PacketProcessor {
                 self.clear_party();
             }
             AccountVerifyResult::Verified => {
-                tracing::info!(
-                    "[ACCOUNT] Account verified: {}",
-                    identity.account_id.as_deref().unwrap_or("?")
-                );
+                tracing::debug!("[ACCOUNT] Account verified");
                 self.release_pending_credential();
             }
             AccountVerifyResult::FirstRun { account_id, .. } => {
@@ -2905,7 +2913,10 @@ impl PacketProcessor {
                 // migration/compat input only. The session already carries the
                 // selected id, so this branch is effectively unreachable at
                 // runtime and simply logs.
-                tracing::info!("[ACCOUNT] First-run verification for {account_id}");
+                tracing::info!(
+                    "[ACCOUNT] First-run verification for {}",
+                    realmhound_core::logging::mask_account_id(account_id)
+                );
                 self.release_pending_credential();
             }
             AccountVerifyResult::NoAction => {}
@@ -2914,6 +2925,10 @@ impl PacketProcessor {
     }
 
     fn dispatch_event(&mut self, event: GameEvent) {
+        self.dispatch_event_inner(event, false);
+    }
+
+    fn dispatch_event_inner(&mut self, event: GameEvent, skip_verify: bool) {
         // --- Multi-client isolation gate ---
         // Once a main account is known, a freshly-accepted connection is
         // tentative until its `Update` verifies it as that main. RotMG opens a
@@ -2941,9 +2956,9 @@ impl PacketProcessor {
                     // verifying Update so its objects/loot/combat aren't lost.
                     let buffered = std::mem::take(&mut self.pending_events);
                     for ev in buffered {
-                        self.dispatch_event(ev);
+                        self.dispatch_event_inner(ev, false);
                     }
-                    self.dispatch_event(event);
+                    self.dispatch_event_inner(event, true);
                 }
                 Some(AccountVerifyResult::Mismatch { .. }) => {
                     // Rejected mule: the helper already cleared the buffer.
@@ -3074,7 +3089,7 @@ impl PacketProcessor {
                 if self.session.connection.is_account_verified() {
                     match realmhound_core::api::parse_char_list(xml) {
                         Ok(characters) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 "[CHARACTERS] Parsed {} characters from packet",
                                 characters.len()
                             );
@@ -3536,7 +3551,7 @@ impl PacketProcessor {
                 // notification carries the `s.death` payload (victim + killer) and
                 // picture_type is the exact gravestone object type.
                 if let Some((victim, killer)) = parse_remote_death("", message) {
-                    tracing::info!(
+                    tracing::debug!(
                         "[COMBAT] Remote death notification: player='{}' killed_by='{}' grave_type={}",
                         victim,
                         killer,
@@ -3600,7 +3615,7 @@ impl PacketProcessor {
                 // authoritative signal as a PlayerDeath notification, but accept
                 // the rendered/stringlist form here too.
                 if let Some((victim, killer)) = parse_remote_death(&text.name, &text.text) {
-                    tracing::info!(
+                    tracing::debug!(
                         "[COMBAT] Remote death broadcast: player='{}' killed_by='{}'",
                         victim,
                         killer
@@ -3904,12 +3919,16 @@ impl PacketProcessor {
                         // API refresh.
                         self.merge_live_stats(&obj.status);
 
-                        // Multi-client isolation: verify account identity. All
-                        // mismatch/first-run/name side effects live in the helper
-                        // so the gated dispatch path can reuse them verbatim.
-                        let verify = self.run_account_verification(update);
-                        let account_mismatch =
-                            matches!(verify, AccountVerifyResult::Mismatch { .. });
+                        // Multi-client isolation: verify account identity. Skip when
+                        // the gated pass already verified this exact Update packet.
+                        let account_mismatch = if skip_verify {
+                            false
+                        } else {
+                            matches!(
+                                self.run_account_verification(update),
+                                AccountVerifyResult::Mismatch { .. }
+                            )
+                        };
 
                         // The Update packet carries the player's full status, so it
                         // is the reliable source for the current skin/dyes when a
@@ -4568,16 +4587,20 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
     if packet_type != realmhound_core::protocol::PacketType::Unknown
         && packet.incoming != packet_type.is_incoming()
     {
+        let (server_ip, server_port, local_port) = if packet.incoming {
+            (packet.src_ip, packet.src_port, packet.dst_port)
+        } else {
+            (packet.dst_ip, packet.dst_port, packet.src_port)
+        };
         tracing::warn!(
-            "[DIRECTION] id={} ({}) direction mismatch: observed={} expected={} src={}:{} dst={}:{} len={}",
+            "[CAPTURE] id={} ({}) direction mismatch: observed={} expected={} server={}:{} local_port={} len={}",
             packet.header.raw_id,
             packet.type_name(),
-            if packet.incoming { "server->client" } else { "client->server" },
-            if packet_type.is_incoming() { "server->client" } else { "client->server" },
-            packet.src_ip,
-            packet.src_port,
-            packet.dst_ip,
-            packet.dst_port,
+            if packet.incoming { "server->local" } else { "local->server" },
+            if packet_type.is_incoming() { "server->local" } else { "local->server" },
+            server_ip,
+            server_port,
+            local_port,
             packet.payload.len(),
         );
     }
@@ -4588,7 +4611,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
         match &result.packet {
             Some(_) if result.fully_parsed => {
                 tracing::trace!(
-                    "[PARSE] id={} ({}) fully parsed (len={})",
+                    "[CAPTURE] id={} ({}) fully parsed (len={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -4597,7 +4620,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
             Some(_) => {
                 let unread = &packet.payload[result.bytes_consumed..];
                 tracing::warn!(
-                    "[PARSE] id={} ({}) partially parsed (len={}, consumed={}, unread={})",
+                    "[CAPTURE] id={} ({}) partially parsed (len={}, consumed={}, unread={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -4607,7 +4630,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
             }
             None => {
                 tracing::debug!(
-                    "[PARSE] id={} ({}) parse failed (len={}, consumed={})",
+                    "[CAPTURE] id={} ({}) parse failed (len={}, consumed={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -7240,6 +7263,102 @@ mod isolation_gate_tests {
 
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
         assert_eq!(p.last_account_gen, 2, "older API completion rejected");
+    }
+
+    #[test]
+    fn map_load_update_emits_no_duplicate_name_or_sensitive_info_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let debug_log = temp.path().join("debug.log");
+        let info_log = temp.path().join("info.log");
+        let raw_account_id = "12345678901234567";
+        let client_lan_ip = Ipv4Addr::new(192, 168, 1, 77);
+
+        let setup_processor = || {
+            let mut p = PacketProcessor::new_for_test(AccountData::new());
+            p.session.connection.saved_account_id = Some(raw_account_id.to_string());
+            p.session.connection.main_connection = Some(ConnectionKey::new(
+                client_lan_ip,
+                51234,
+                Ipv4Addr::new(54, 1, 2, 3),
+                2050,
+            ));
+            p.session.connection.pending_account_verification = true;
+            p.session.player.object_id = Some(1);
+            p
+        };
+
+        let debug_out = std::fs::File::create(&debug_log).unwrap();
+        let debug_sub = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || debug_out.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(debug_sub, || {
+            let mut p = setup_processor();
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            // Also verify connection close / disconnect never logs client LAN IP.
+            let mut fin = disconnect_frame(51234, 0x11);
+            fin.data[12..16].copy_from_slice(&client_lan_ip.octets());
+            fin.data[16..20].copy_from_slice(&[54, 1, 2, 3]);
+            p.process_available(vec![fin]);
+        });
+
+        let info_out = std::fs::File::create(&info_log).unwrap();
+        let info_sub = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || info_out.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(info_sub, || {
+            let mut p = setup_processor();
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            let mut fin = disconnect_frame(51234, 0x11);
+            fin.data[12..16].copy_from_slice(&client_lan_ip.octets());
+            fin.data[16..20].copy_from_slice(&[54, 1, 2, 3]);
+            p.process_available(vec![fin]);
+        });
+
+        let debug_text = std::fs::read_to_string(&debug_log).unwrap();
+        assert_eq!(
+            debug_text.matches("Detected player name: HeroName").count(),
+            1,
+            "debug logs: {debug_text}"
+        );
+        assert_eq!(
+            debug_text.matches("Account verified").count(),
+            1,
+            "debug logs: {debug_text}"
+        );
+        assert!(
+            !debug_text.contains(raw_account_id),
+            "debug logs leaked account_id: {debug_text}"
+        );
+        assert!(
+            !debug_text.contains("192.168.1.77"),
+            "debug logs leaked client LAN IP: {debug_text}"
+        );
+
+        let info_text = std::fs::read_to_string(&info_log).unwrap();
+        assert!(
+            !info_text.contains("Detected player name"),
+            "info logs: {info_text}"
+        );
+        assert!(
+            !info_text.contains("Account verified"),
+            "info logs: {info_text}"
+        );
+        assert!(
+            !info_text.contains(raw_account_id),
+            "info logs leaked account_id: {info_text}"
+        );
+        assert!(
+            !info_text.contains("192.168.1.77"),
+            "info logs leaked client LAN IP: {info_text}"
+        );
     }
 }
 

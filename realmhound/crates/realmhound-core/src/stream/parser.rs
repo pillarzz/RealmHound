@@ -173,7 +173,7 @@ fn record_fragmentation(header: &etherparse::Ipv4HeaderSlice) {
         let n = FRAG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n % 50 == 0 {
             tracing::warn!(
-                "[frag-diag] observed IP-fragmented datagram #{} (more_fragments={}, \
+                "[CAPTURE] observed IP-fragmented datagram #{} (more_fragments={}, \
                  frag_offset={}); a userspace defragmenter would be needed if this is frequent",
                 n,
                 header.more_fragments(),

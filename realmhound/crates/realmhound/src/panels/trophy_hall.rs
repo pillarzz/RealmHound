@@ -288,7 +288,7 @@ impl TrophyHallPanel {
                     self.cached_data_source = None;
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to import RealmShark stats: {}", e);
+                    tracing::warn!("[TROPHY] Failed to import RealmShark stats: {}", e);
                 }
             }
         }

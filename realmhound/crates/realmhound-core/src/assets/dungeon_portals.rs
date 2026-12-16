@@ -56,6 +56,8 @@ impl DungeonPortalMap {
         localization_map.insert("{s.vault}".to_string(), "Vault".to_string());
         localization_map.insert("{s.wine_cellar}".to_string(), "Wine Cellar".to_string());
         localization_map.insert("{s.nexus}".to_string(), "Nexus".to_string());
+        localization_map.insert("{s.guildhall}".to_string(), "Guild Hall".to_string());
+        localization_map.insert("{s.guild_hall}".to_string(), "Guild Hall".to_string());
 
         // Portal ID mappings (dungeon name -> portal object ID)
         // These IDs are from ObjectID.list Portal class objects

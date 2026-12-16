@@ -523,7 +523,7 @@ impl CharactersPanel {
     ///
     /// The cache is provided by AccountData to ensure single source of truth.
     pub fn with_cache(cache: CharacterCache) -> Self {
-        tracing::info!(
+        tracing::debug!(
             "[CHARACTERS] Initialized with {} cached characters, {} exaltation classes",
             cache.characters.len(),
             cache.exaltation_stats.len()
@@ -899,47 +899,59 @@ impl CharactersPanel {
         if let Some(rx) = &self.api_result_rx {
             match rx.try_recv() {
                 Ok(Ok(account_data)) => {
-                    tracing::info!(
+                    tracing::debug!(
                         "[CHARACTERS] Loaded {} characters from API, {} exaltation classes",
                         account_data.characters.len(),
                         account_data.exaltation_stats.len()
                     );
-                    let applied = self.cache.update_from_api(
+                    let applied = self.cache.update_from_api_quiet(
                         &account_data.characters,
                         account_data.account_id.as_deref(),
                     );
-                    if applied {
-                        // Store exaltation stats for display in stats panel
-                        self.exaltation_stats = account_data.exaltation_stats.clone();
-                        // Also persist to cache for next app startup
-                        self.cache.exaltation_stats = account_data.exaltation_stats.clone();
-                        // Account-wide accelerators (dust boost) from char/list.
-                        self.cache.account_accelerators = account_data.accelerators.clone();
-                        // Seed each card's loot-boost from the API snapshot. Live
-                        // packets override the playing character afterwards.
-                        for c in &account_data.characters {
-                            match c.loot_boost_secs {
-                                Some(secs) => {
-                                    self.loot_boost_by_char.insert(c.char_id, secs);
-                                    self.loot_boost_at
-                                        .insert(c.char_id, std::time::Instant::now());
-                                    if let Some(cached) = self.cache.find_character_mut(c.char_id) {
-                                        cached.loot_boost_secs = Some(secs);
-                                    }
+                    if !applied {
+                        match (
+                            self.cache.owner_account_id.as_deref(),
+                            account_data.account_id.as_deref(),
+                        ) {
+                            (Some(owner), Some(incoming)) => tracing::warn!(
+                                "[CHARACTERS] API result rejected (different account owner={}, incoming={}); display left unchanged.",
+                                realmhound_core::logging::mask_account_id(owner),
+                                realmhound_core::logging::mask_account_id(incoming)
+                            ),
+                            _ => tracing::warn!(
+                                "[CHARACTERS] API result rejected (different account); display left unchanged."
+                            ),
+                        }
+                        self.fetch_state = CharactersFetchState::Idle;
+                        self.api_result_rx = None;
+                        return None;
+                    }
+                    // Store exaltation stats for display in stats panel
+                    self.exaltation_stats = account_data.exaltation_stats.clone();
+                    // Also persist to cache for next app startup
+                    self.cache.exaltation_stats = account_data.exaltation_stats.clone();
+                    // Account-wide accelerators (dust boost) from char/list.
+                    self.cache.account_accelerators = account_data.accelerators.clone();
+                    // Seed each card's loot-boost from the API snapshot. Live
+                    // packets override the playing character afterwards.
+                    for c in &account_data.characters {
+                        match c.loot_boost_secs {
+                            Some(secs) => {
+                                self.loot_boost_by_char.insert(c.char_id, secs);
+                                self.loot_boost_at
+                                    .insert(c.char_id, std::time::Instant::now());
+                                if let Some(cached) = self.cache.find_character_mut(c.char_id) {
+                                    cached.loot_boost_secs = Some(secs);
                                 }
-                                None => {
-                                    self.loot_boost_by_char.remove(&c.char_id);
-                                    self.loot_boost_at.remove(&c.char_id);
-                                    if let Some(cached) = self.cache.find_character_mut(c.char_id) {
-                                        cached.loot_boost_secs = None;
-                                    }
+                            }
+                            None => {
+                                self.loot_boost_by_char.remove(&c.char_id);
+                                self.loot_boost_at.remove(&c.char_id);
+                                if let Some(cached) = self.cache.find_character_mut(c.char_id) {
+                                    cached.loot_boost_secs = None;
                                 }
                             }
                         }
-                    } else {
-                        tracing::warn!(
-                            "[CHARACTERS] API result rejected (different account); display left unchanged."
-                        );
                     }
                     self.recompute_tab_counts();
                     self.fetch_state = CharactersFetchState::Idle;

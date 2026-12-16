@@ -583,12 +583,12 @@ impl QuestPanel {
         match realmhound_core::storage::load_json_at::<CachedQuests>(path) {
             Ok(realmhound_core::storage::LoadOutcome::Primary(cached))
             | Ok(realmhound_core::storage::LoadOutcome::RecoveredBackup(cached)) => {
-                tracing::info!("[QUEST_PANEL] Loaded cached quests");
+                tracing::debug!("[QUEST] Loaded cached quests");
                 Some(cached)
             }
             Ok(realmhound_core::storage::LoadOutcome::Missing) => None,
             Err(e) => {
-                tracing::debug!("[QUEST_PANEL] Failed to read quest cache: {}", e);
+                tracing::debug!("[QUEST] Failed to read quest cache: {}", e);
                 None
             }
         }
@@ -608,8 +608,8 @@ impl QuestPanel {
             &cached,
             realmhound_core::storage::BackupPolicy::Single,
         ) {
-            Ok(()) => tracing::debug!("[QUEST_PANEL] Saved quests to cache"),
-            Err(e) => tracing::warn!("[QUEST_PANEL] Failed to save cache: {}", e),
+            Ok(()) => tracing::debug!("[QUEST] Saved quests to cache"),
+            Err(e) => tracing::warn!("[QUEST] Failed to save cache: {}", e),
         }
     }
 
@@ -658,7 +658,7 @@ impl QuestPanel {
         // Save to cache
         self.save_cache();
 
-        tracing::info!("[QUEST_PANEL] Updated with {} quests", self.quests.len());
+        tracing::debug!("[QUEST] Updated with {} quests", self.quests.len());
     }
 
     /// Get quests that should be displayed (filters based on settings).

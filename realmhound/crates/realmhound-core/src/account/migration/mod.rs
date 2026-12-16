@@ -664,7 +664,7 @@ impl FlatLayoutMigration {
             // are missing or corrupt so the copy pass recreates them. The
             // destination is migration-owned because the Prepared journal exists.
             self.revalidate_known_destinations(journal, items, &paths, &account_id)?;
-            tracing::info!("[MIGRATION] Copying account data and databases into the profile");
+            tracing::debug!("[MIGRATION] Copying account data and databases into the profile");
             self.copy_known_sources(journal, items, &paths, &account_id)?;
             if phase_before(journal.phase, MigrationPhase::CopiesValidated) {
                 journal.phase = MigrationPhase::CopiesValidated;
@@ -683,7 +683,7 @@ impl FlatLayoutMigration {
                 last_client_launch_unix: settings.last_client_launch_unix,
                 credential_target: None,
             };
-            tracing::info!("[MIGRATION] Committing account selection to the registry");
+            tracing::debug!("[MIGRATION] Committing account selection to the registry");
             self.registry.commit_migration_known(&binding)?;
             journal.phase = MigrationPhase::RegistryCommitted;
             journal.recovery = RecoveryStatus::ResumableAfterCommit;
@@ -704,7 +704,7 @@ impl FlatLayoutMigration {
         account_key: AccountKey,
     ) -> Result<MigrationOutcome, MigrationError> {
         if phase_before(journal.phase, MigrationPhase::OriginalsBackedUp) {
-            tracing::info!("[MIGRATION] Backing up and removing legacy originals");
+            tracing::debug!("[MIGRATION] Backing up and removing legacy originals");
             self.back_up_originals(journal, items)?;
             if let Err(error) = self.remove_plaintext_token(journal) {
                 // Startup retries cleanup and surfaces a warning, independently
@@ -744,7 +744,7 @@ impl FlatLayoutMigration {
             MigrationLock::acquire_target(&self.local, Path::new(QUARANTINE_DIR))?;
 
         if phase_before(journal.phase, MigrationPhase::RegistryCommitted) {
-            tracing::info!("[MIGRATION] Quarantining unattributed legacy data");
+            tracing::debug!("[MIGRATION] Quarantining unattributed legacy data");
             self.revalidate_unknown_destinations(journal, items)?;
             self.copy_unknown_sources(journal, items)?;
             if phase_before(journal.phase, MigrationPhase::CopiesValidated) {

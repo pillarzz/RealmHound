@@ -287,7 +287,7 @@ impl WindowRuntime {
             (MIN_H, cfg.height.max(MIN_H))
         };
         self.native_title = format!("{} #{}", self.title, next_generation());
-        tracing::info!("[OVERLAY] opening window {:?}", self.native_title);
+        tracing::debug!("[OVERLAY] opening window {:?}", self.native_title);
         let mut builder = egui::ViewportBuilder::default()
             .with_title(&self.native_title)
             .with_decorations(false)

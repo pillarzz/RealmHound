@@ -120,7 +120,7 @@ impl StreamBuffer {
         // Safety check: prevent buffer from growing too large
         if self.data.len() + payload.len() > self.max_buffer_size {
             tracing::warn!(
-                "Stream buffer overflow ({} + {} > {}), clearing buffer",
+                "[CAPTURE] Stream buffer overflow ({} + {} > {}), clearing buffer",
                 self.data.len(),
                 payload.len(),
                 self.max_buffer_size
@@ -236,7 +236,7 @@ impl StreamBuffer {
 
         let skipped = next.wrapping_sub(self.next_seq);
         tracing::debug!(
-            "Gap-skip: {} pending segments (count_exceeded={}, age_exceeded={}), advancing seq {} -> {} ({} bytes lost), resyncing",
+            "[CAPTURE] Gap-skip: {} pending segments (count_exceeded={}, age_exceeded={}), advancing seq {} -> {} ({} bytes lost), resyncing",
             self.pending.len(),
             count_exceeded,
             age_exceeded,
@@ -259,7 +259,7 @@ impl StreamBuffer {
         self.consecutive_invalid += 1;
         if self.consecutive_invalid >= Self::MAX_CONSECUTIVE_INVALID {
             tracing::warn!(
-                "Stream appears corrupted ({} consecutive invalid headers), resetting",
+                "[CAPTURE] Stream appears corrupted ({} consecutive invalid headers), resetting",
                 self.consecutive_invalid
             );
             self.data.clear();
@@ -323,10 +323,16 @@ impl TcpReassembler {
             // Multiple game clients create separate connections that coexist
             // until we identify which is the main account (via HELLO packet).
             if self.connections.remove(&key).is_some() {
-                tracing::debug!("Replacing existing connection on new SYN: {}", key);
+                tracing::debug!(
+                    "[CAPTURE] Replacing existing connection on new SYN: {}",
+                    key
+                );
             }
             self.recently_closed.remove(&key);
-            tracing::info!("New connection (SYN): {} - cipher will be synced", key);
+            tracing::debug!(
+                "[CAPTURE] New connection (SYN): {} - cipher will be synced",
+                key
+            );
             self.create_fresh_connection(key, segment.sequence, 0);
             return Vec::new();
         }
@@ -341,8 +347,8 @@ impl TcpReassembler {
                 conn_data.incoming_buffer.waiting_for_start = false;
                 // Mark incoming cipher as synced since we caught the connection start
                 conn_data.incoming_aligner.mark_synced();
-                tracing::info!(
-                    "Connection established (SYN-ACK): {} - incoming cipher synced",
+                tracing::debug!(
+                    "[CAPTURE] Connection established (SYN-ACK): {} - incoming cipher synced",
                     key
                 );
             }
@@ -350,7 +356,7 @@ impl TcpReassembler {
         }
 
         if segment.flags.is_terminating() {
-            tracing::debug!("Connection closing: {}", key);
+            tracing::debug!("[CAPTURE] Connection closing: {}", key);
             self.connections.remove(&key);
             self.ignored_connections.remove(&key);
             self.recently_closed.insert(key, std::time::Instant::now());
@@ -369,7 +375,7 @@ impl TcpReassembler {
                     }
                     self.recently_closed.remove(&key);
                 }
-                tracing::debug!("Mid-stream join: {}", key);
+                tracing::debug!("[CAPTURE] Mid-stream join: {}", key);
                 self.create_connection(key, 0, 0);
                 match self.connections.get_mut(&key) {
                     Some(c) => c,
@@ -406,7 +412,7 @@ impl TcpReassembler {
             aligner.reset();
             self.metrics.record_gap_skip(bytes_lost);
             self.metrics.record_resync_start();
-            tracing::debug!("Cipher aligner reset after gap-skip; awaiting tick resync");
+            tracing::debug!("[CAPTURE] Cipher aligner reset after gap-skip; awaiting tick resync");
         }
 
         // Extract complete packets
@@ -427,7 +433,7 @@ impl TcpReassembler {
                         // Stream was reset due to corruption, reset aligner too
                         aligner.reset();
                         self.metrics.record_resync_start();
-                        tracing::warn!("Cipher reset due to stream corruption");
+                        tracing::warn!("[CAPTURE] Cipher reset due to stream corruption");
                     }
                 }
                 ExtractResult::Unsynced => {
@@ -489,7 +495,7 @@ impl TcpReassembler {
         // Remove old connections if at limit
         if self.connections.len() >= self.max_connections {
             if let Some(old_key) = self.connections.keys().next().copied() {
-                tracing::debug!("Removing old connection: {}", old_key);
+                tracing::debug!("[CAPTURE] Removing old connection: {}", old_key);
                 self.connections.remove(&old_key);
             }
         }
@@ -520,7 +526,7 @@ impl TcpReassembler {
         // Remove old connections if at limit
         if self.connections.len() >= self.max_connections {
             if let Some(old_key) = self.connections.keys().next().copied() {
-                tracing::debug!("Removing old connection: {}", old_key);
+                tracing::debug!("[CAPTURE] Removing old connection: {}", old_key);
                 self.connections.remove(&old_key);
             }
         }
@@ -574,7 +580,7 @@ impl TcpReassembler {
         // Validate packet size
         if packet_size < PacketHeader::SIZE || packet_size > 65535 {
             tracing::debug!(
-                "Invalid packet size {}, buffer may be misaligned (buffer len: {})",
+                "[CAPTURE] Invalid packet size {}, buffer may be misaligned (buffer len: {})",
                 packet_size,
                 buffer.data.len()
             );
@@ -603,7 +609,7 @@ impl TcpReassembler {
             // PAST this packet's payload, so it must NOT be decrypted or emitted
             // (doing so yields garbage and over-advances the cipher, desyncing
             // every following packet). Consume it and resume on the next packet.
-            tracing::debug!("Cipher synchronized mid-stream!");
+            tracing::debug!("[CAPTURE] Cipher synchronized mid-stream!");
             buffer.data.drain(..packet_size);
             return ExtractResult::SyncedSkip;
         }
@@ -716,7 +722,19 @@ impl TcpReassembler {
     pub fn clear(&mut self) {
         // Log session summary if any traffic was processed
         let m = &self.metrics;
-        if m.gap_skips > 0 || m.resyncs > 0 || m.packets_dropped_unsynced > 0 || m.queue_drops > 0 {
+        if m.gap_skips == 0 && m.packets_dropped_unsynced == 0 && m.queue_drops == 0 {
+            if m.resyncs > 0 {
+                tracing::debug!(
+                    "[CAPTURE] Session ended | gap-skips: 0 (0 bytes) | resyncs: {}/{} ok | \
+                     dropped: 0 pkts | total unsynced: {}ms | queue drops: 0",
+                    m.resyncs_ok,
+                    m.resyncs,
+                    m.total_unsync_duration_ms(),
+                );
+            } else {
+                tracing::debug!("[CAPTURE] Session ended");
+            }
+        } else {
             tracing::info!(
                 "[CAPTURE] Session ended | gap-skips: {} ({} bytes) | resyncs: {}/{} ok | \
                  dropped: {} pkts | total unsynced: {}ms | queue drops: {}",

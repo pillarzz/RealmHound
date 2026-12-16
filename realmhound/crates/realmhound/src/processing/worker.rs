@@ -513,11 +513,11 @@ impl Worker {
         match start_rx.recv() {
             Ok(StartSignal::Activate) => {}
             Ok(StartSignal::Cancel) | Err(_) => {
-                tracing::info!("[WORKER] staged worker cancelled before activation");
+                tracing::debug!("[WORKER] staged worker cancelled before activation");
                 return;
             }
         }
-        tracing::info!("[WORKER] processing thread started");
+        tracing::debug!("[WORKER] processing thread started");
         let mut maintenance_log = realmhound_core::maintenance::MaintenanceLog::default();
         loop {
             #[cfg(feature = "latency-diagnostics")]
@@ -849,7 +849,7 @@ impl Worker {
         }
         self.health.set_capture_state(CaptureState::Stopped);
         self.publish_snapshot();
-        tracing::info!("[WORKER] processing thread stopped: {:?}", report);
+        tracing::debug!("[WORKER] processing thread stopped: {:?}", report);
         let _ = done_tx.send(report);
     }
 }
@@ -1251,7 +1251,7 @@ impl Worker {
             tracing::debug!("[API] Fetching exalt stats...");
             let client = realmhound_core::api::RotmgApiClient::new(token);
             match client.get_power_up_stats() {
-                Ok(xml) => tracing::info!("[EXALTS] Loaded exalt stats ({} bytes)", xml.len()),
+                Ok(xml) => tracing::debug!("[EXALTS] Loaded exalt stats ({} bytes)", xml.len()),
                 Err(error) => tracing::warn!("[EXALTS] Failed to load: {}", error),
             }
         });

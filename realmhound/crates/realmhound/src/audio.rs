@@ -491,7 +491,7 @@ fn run(
         }
     }
 
-    tracing::info!("[AUDIO] audio thread stopped");
+    tracing::debug!("[AUDIO] audio thread stopped");
 }
 
 /// Resolve a bag notification's enabled state, per-sound volume and custom file

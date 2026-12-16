@@ -191,7 +191,11 @@ impl UnityExtractor {
             Ok((objects, tiles)) => {
                 result.objects = objects;
                 result.tiles = tiles;
-                tracing::info!("Generated lists: {} objects, {} tiles", objects, tiles);
+                tracing::debug!(
+                    "[ASSETS] Generated lists: {} objects, {} tiles",
+                    objects,
+                    tiles
+                );
             }
             Err(e) => {
                 result
@@ -317,9 +321,9 @@ fn discover_newest_resources_assets() -> Option<PathBuf> {
             let mtime_b = std::fs::metadata(b).and_then(|m| m.modified()).ok();
             mtime_b.cmp(&mtime_a) // newest first
         });
-        tracing::info!(
-            "[ASSETS] Multiple resources.assets found, using newest: {:?}",
-            candidates[0]
+        tracing::debug!(
+            "[ASSETS] Multiple resources.assets found, using newest: {}",
+            crate::logging::redact_path(&candidates[0])
         );
     }
 

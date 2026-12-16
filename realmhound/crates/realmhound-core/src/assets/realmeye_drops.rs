@@ -170,7 +170,7 @@ impl RealmEyeDropData {
 
     fn from_json(json: &str) -> Self {
         let raw: RawCompact = serde_json::from_str(json).unwrap_or_else(|e| {
-            eprintln!("Failed to parse realmeye_drops.json: {e}");
+            tracing::error!("[ASSETS] Failed to parse realmeye_drops.json: {e}");
             RawCompact {
                 sources: Vec::new(),
                 dungeons: Vec::new(),

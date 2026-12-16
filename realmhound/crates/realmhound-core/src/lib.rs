@@ -46,6 +46,7 @@ pub mod dungeon_modifiers;
 pub mod dust;
 pub mod install;
 pub mod keyper;
+pub mod logging;
 pub mod loot;
 pub mod maintenance;
 pub mod profiling;

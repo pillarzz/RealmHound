@@ -260,7 +260,7 @@ pub(super) fn dismiss_stale(prefix: &str, keep: &str) {
         } else {
             // A second window under the same prefix means the previous one
             // outlived the viewport that owned it.
-            tracing::info!("[OVERLAY] retiring stale overlay window {title:?}");
+            tracing::debug!("[OVERLAY] retiring stale overlay window {title:?}");
         }
         window.orderOut(None);
     }

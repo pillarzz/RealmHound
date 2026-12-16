@@ -145,7 +145,7 @@ impl TickAligner {
                 if let Some(tick_a) = self.tick_a.take() {
                     // We have two tick packets - attempt sync
                     tracing::debug!(
-                        "Attempting sync with {} bytes between ticks",
+                        "[CAPTURE] Attempting sync with {} bytes between ticks",
                         self.packet_bytes
                     );
 
@@ -169,21 +169,23 @@ impl TickAligner {
                         self.current_tick = tick_value;
                         self.packet_bytes = 0;
 
-                        tracing::info!(
-                            "Cipher synced mid-stream at offset {} (tick {})",
+                        tracing::debug!(
+                            "[CAPTURE] Cipher synced mid-stream at offset {} (tick {})",
                             offset,
                             tick_value
                         );
                         return true;
                     } else {
-                        tracing::debug!("Tick sync failed. Retrying with next tick pair.");
+                        tracing::debug!(
+                            "[CAPTURE] Tick sync failed. Retrying with next tick pair."
+                        );
                         self.packet_bytes = packet_size - 5;
                     }
                 } else {
                     // First tick packet - save it
                     self.tick_a = Some(tick_bytes);
                     self.packet_bytes = packet_size - 5;
-                    tracing::debug!("Captured first tick packet for sync");
+                    tracing::debug!("[CAPTURE] Captured first tick packet for sync");
                 }
             }
         } else {
@@ -221,7 +223,7 @@ impl TickAligner {
             // A complete tick packet always carries at least a 4-byte counter;
             // anything shorter is misframed/corrupt, so force a resync.
             tracing::warn!(
-                "Tick packet too short ({} bytes) to validate; re-syncing",
+                "[CAPTURE] Tick packet too short ({} bytes) to validate; re-syncing",
                 encrypted_data.len()
             );
             self.reset();
@@ -245,7 +247,7 @@ impl TickAligner {
         let expected = self.current_tick.wrapping_add(1);
         if expected != tick {
             tracing::warn!(
-                "Tick sync lost! Expected {} got {}. Re-syncing...",
+                "[CAPTURE] Tick sync lost! Expected {} got {}. Re-syncing...",
                 expected,
                 tick
             );
@@ -307,7 +309,7 @@ fn sync_cipher(
         // Check if consecutive tick values (a + 1 == b)
         if value_a >= 0 && value_b >= 0 && value_a.wrapping_add(1) == value_b {
             tracing::debug!(
-                "Found sync at offset {} (tick {} -> {})",
+                "[CAPTURE] Found sync at offset {} (tick {} -> {})",
                 offset,
                 value_a,
                 value_b

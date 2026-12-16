@@ -26,10 +26,13 @@ pub(crate) fn back_up_corrupt_file(path: &std::path::Path) {
     };
     let backup = path.with_extension(ext);
     match std::fs::rename(path, &backup) {
-        Ok(()) => tracing::warn!("[SETTINGS] Backed up corrupt file to {:?}", backup),
+        Ok(()) => tracing::warn!(
+            "[SETTINGS] Backed up corrupt file to {}",
+            crate::logging::redact_path(&backup)
+        ),
         Err(e) => tracing::error!(
-            "[SETTINGS] Failed to back up corrupt file {:?}: {}",
-            path,
+            "[SETTINGS] Failed to back up corrupt file {}: {}",
+            crate::logging::redact_path(path),
             e
         ),
     }
@@ -2914,6 +2917,15 @@ impl Settings {
     /// - The file cannot be read
     /// - The JSON is invalid/corrupted
     pub fn load() -> Self {
+        Self::load_with_log(true)
+    }
+
+    /// Load settings without emitting the debug load-path line (for internal checks).
+    pub fn load_quiet() -> Self {
+        Self::load_with_log(false)
+    }
+
+    fn load_with_log(log_loaded: bool) -> Self {
         let Some(path) = Self::settings_path() else {
             tracing::warn!("[SETTINGS] Could not determine settings path, using defaults");
             return Self::default();
@@ -2927,7 +2939,12 @@ impl Settings {
         match std::fs::read_to_string(&path) {
             Ok(contents) => match Self::from_json(&contents) {
                 Ok(settings) => {
-                    tracing::info!("[SETTINGS] Loaded settings from {:?}", path);
+                    if log_loaded {
+                        tracing::debug!(
+                            "[SETTINGS] Loaded settings from {}",
+                            crate::logging::redact_path(&path)
+                        );
+                    }
                     settings
                 }
                 Err(e) => {
@@ -3059,7 +3076,10 @@ impl Settings {
 
         let json = serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?;
         std::fs::write(&path, json).map_err(SettingsSaveError::Io)?;
-        tracing::debug!("[SETTINGS] Saved settings to {:?}", path);
+        tracing::debug!(
+            "[SETTINGS] Saved settings to {}",
+            crate::logging::redact_path(&path)
+        );
         Ok(())
     }
 }

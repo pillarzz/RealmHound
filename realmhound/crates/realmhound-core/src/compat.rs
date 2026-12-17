@@ -20,6 +20,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::storage::{write_json_atomic, BackupPolicy, StorageError, StorageRoot};
 
@@ -31,6 +32,138 @@ pub const CURRENT_EPOCH: u32 = 1;
 /// Bridge release `vB` keeps this at `0` so unstamped installations open and
 /// stamp themselves to Epoch `1`.
 pub const MIN_SUPPORTED_EPOCH: u32 = 0;
+
+/// Maximum consecutive non-transient failures before an async historical repair
+/// row is marked abandoned (`complete = 2`) so a poison row cannot wedge a
+/// user on the bridge release forever.
+pub const MAX_REPAIR_RETRIES: i64 = 5;
+
+/// Repair progress row states stored in the `complete` column.
+pub const REPAIR_STATUS_PENDING: i64 = 0;
+pub const REPAIR_STATUS_COMPLETE: i64 = 1;
+pub const REPAIR_STATUS_ABANDONED: i64 = 2;
+
+/// Schema for the per-database compat epoch stamp table.
+pub const RH_META_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS rh_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        compat_epoch INTEGER NOT NULL
+    );
+";
+
+/// Summary of historical repair progress rows in a database.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingSummary {
+    /// Incomplete (`complete = 0`) historical repair rows.
+    pub pending_repairs: usize,
+    /// Completed (`complete = 1`) historical repair rows.
+    pub completed_repairs: usize,
+    /// Abandoned (`complete = 2`) poison repair rows.
+    pub abandoned_repairs: usize,
+}
+
+impl PendingSummary {
+    /// Whether zero historical repairs remain pending.
+    pub fn is_complete(&self) -> bool {
+        self.pending_repairs == 0
+    }
+
+    /// Total number of tracked historical repair rows.
+    pub fn total(&self) -> usize {
+        self.pending_repairs + self.completed_repairs + self.abandoned_repairs
+    }
+}
+
+/// Error returned by Layer 2 database compatibility checks on open.
+#[derive(Debug, Error)]
+pub enum CompatDbError {
+    #[error(
+        "database compat epoch {found_epoch} (schema v{user_version}) is below minimum supported epoch {min_supported_epoch} and requires a bridge release"
+    )]
+    NeedsBridge {
+        found_epoch: u32,
+        user_version: i32,
+        min_supported_epoch: u32,
+    },
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Error returned when stamping `rh_meta.compat_epoch` on a database.
+#[derive(Debug, Error)]
+pub enum CompatStampError {
+    #[error("cannot stamp compat epoch: schema user_version is {found}, expected {expected}")]
+    SchemaVersionMismatch { found: i32, expected: i32 },
+    #[error("cannot stamp compat epoch: {remaining} historical repair(s) still pending")]
+    PendingRepairs { remaining: usize },
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Layer 2 check run in a read-only transaction before any schema migration.
+///
+/// Returns `Ok(None)` for a brand-new empty database (`user_version == 0` and
+/// no user tables), `Ok(Some(found_epoch))` for an existing supported database,
+/// or `Err(CompatDbError::NeedsBridge)` if `found_epoch < min_supported_epoch`.
+pub fn check_db_compat_epoch(
+    conn: &rusqlite::Connection,
+    min_supported_epoch: u32,
+) -> Result<Option<u32>, CompatDbError> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = (|| {
+        let user_version: i32 =
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let has_tables: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+            [],
+            |row| row.get(0),
+        )?;
+        if user_version == 0 && !has_tables {
+            return Ok(None);
+        }
+        let found_epoch = read_rh_meta_epoch(conn)?;
+        if found_epoch < min_supported_epoch {
+            return Err(CompatDbError::NeedsBridge {
+                found_epoch,
+                user_version,
+                min_supported_epoch,
+            });
+        }
+        Ok(Some(found_epoch))
+    })();
+    let _ = conn.execute_batch("ROLLBACK");
+    result
+}
+
+/// Read `rh_meta.compat_epoch` from an open SQLite connection, returning `0`
+/// if the table or row does not exist.
+pub fn read_rh_meta_epoch(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rh_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_meta {
+        return Ok(0);
+    }
+    let epoch: Option<i64> = conn
+        .query_row(
+            "SELECT compat_epoch FROM rh_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(epoch.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
+}
+
+/// Return whether a SQLite error is transient lock contention rather than a
+/// deterministic row/query failure.
+pub fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
 
 /// Root-relative filename of the top-level compatibility marker.
 pub const COMPAT_MARKER_FILE: &str = "compat.json";

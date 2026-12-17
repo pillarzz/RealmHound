@@ -167,6 +167,7 @@ impl CombatDatabase {
     pub(super) fn legacy_combat_repair_batch(
         &mut self,
         log: &mut MaintenanceLog,
+        active_repair: &mut Option<String>,
     ) -> SqlResult<Option<RepairBatch>> {
         for &(_, job, ref kind) in JOBS {
             let progress: Option<(i64, i64, i64, String)> = self
@@ -188,6 +189,7 @@ impl CombatDatabase {
                     ..Default::default()
                 }));
             }
+            *active_repair = Some(job.to_string());
             log.start(
                 job,
                 cursor,

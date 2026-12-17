@@ -15,7 +15,9 @@ pub(super) const SCHEMA: &str = "
         seed_cursor INTEGER NOT NULL DEFAULT -2147483649,
         boss_cursor INTEGER NOT NULL DEFAULT -2147483649,
         time_cursor INTEGER NOT NULL DEFAULT -9223372036854775808,
-        complete INTEGER NOT NULL DEFAULT 0
+        complete INTEGER NOT NULL DEFAULT 0,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
     );
 ";
 
@@ -236,20 +238,63 @@ impl LootDatabase {
         log: &mut MaintenanceLog,
     ) -> SqlResult<(bool, bool)> {
         log.begin_batch("loot-maintenance");
+        let mut active_repair: Option<String> = None;
         let result = (|| {
             self.conn.busy_timeout(std::time::Duration::ZERO)?;
             let tx = self.conn.unchecked_transaction()?;
-            let batch = self.loot_repair_batch_inner(log)?;
+            let batch = self.loot_repair_batch_inner(log, &mut active_repair)?;
             log.task("loot-maintenance-commit");
             tx.commit()?;
             Ok(batch)
         })();
-        log.finish(&result);
         self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if let Err(ref err) = result {
+            if !crate::compat::is_transient_sqlite_error(err) {
+                if let Some(repair_id) = active_repair.as_deref() {
+                    self.record_loot_repair_failure(repair_id, &err.to_string());
+                }
+            }
+        }
+        log.finish(&result);
         result
     }
 
-    fn loot_repair_batch_inner(&self, log: &mut MaintenanceLog) -> SqlResult<(bool, bool)> {
+    fn record_loot_repair_failure(&self, repair_id: &str, error_msg: &str) {
+        let updated = self.conn.query_row(
+            "UPDATE legacy_loot_repairs
+             SET retry_count = retry_count + 1,
+                 last_error = ?2,
+                 complete = CASE
+                     WHEN retry_count + 1 >= ?3 THEN ?4
+                     ELSE complete
+                 END
+             WHERE repair_id = ?1 AND complete = 0
+             RETURNING retry_count, complete",
+            params![
+                repair_id,
+                error_msg,
+                crate::compat::MAX_REPAIR_RETRIES,
+                crate::compat::REPAIR_STATUS_ABANDONED,
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        if let Ok((retries, status)) = updated {
+            if status == crate::compat::REPAIR_STATUS_ABANDONED {
+                tracing::warn!(
+                    repair_id,
+                    retries,
+                    error = error_msg,
+                    "[COMPAT] Abandoning poison loot historical repair row after retry cap"
+                );
+            }
+        }
+    }
+
+    fn loot_repair_batch_inner(
+        &self,
+        log: &mut MaintenanceLog,
+        active_repair: &mut Option<String>,
+    ) -> SqlResult<(bool, bool)> {
         let progress: Option<(String, i64, Option<i64>, i64, i64, i64, i64)> = self
             .conn
             .query_row(
@@ -273,6 +318,7 @@ impl LootDatabase {
         else {
             return Ok((false, false));
         };
+        *active_repair = Some(job.clone());
         let Some((_, id, kind)) = JOBS.iter().find(|(_, id, _)| *id == job) else {
             tracing::error!("[LOOT] Unrecognized historical repair: {job}");
             return Err(rusqlite::Error::InvalidQuery);

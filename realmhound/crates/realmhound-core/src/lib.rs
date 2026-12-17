@@ -42,6 +42,7 @@ pub mod capture;
 pub mod chat_ping;
 pub mod combat;
 pub mod compat;
+pub mod compat_sweep;
 pub mod crypto;
 pub mod dungeon_modifiers;
 pub mod dust;

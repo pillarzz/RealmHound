@@ -994,9 +994,8 @@ fn ability_owner(ability_item: i32, fired_item: i32) -> Option<i32> {
         return Some(ability_item);
     }
     get_asset_manager()
-        .ability_effects(ability_item)
-        .filter(|fx| fx.bullet_create_children.contains(&fired_item))
-        .map(|_| ability_item)
+        .is_bullet_create_child(ability_item, fired_item)
+        .then_some(ability_item)
 }
 
 /// What produced one bulletless `DamagePacket` the server credited to the local
@@ -4336,7 +4335,10 @@ impl CombatTracker {
         // through here. Detecting it up front keeps the ability's damage out of
         // the weapon breakdown, which would otherwise read as a weapon row named
         // after the ability.
-        let ability_item = if weapon_id >= 0 {
+        let ability_item = if weapon_id >= 0
+            && !(weapon_id == local_equipment[WEAPON_SLOT]
+                && weapon_id != local_equipment[ABILITY_SLOT])
+        {
             ability_owner(local_equipment[ABILITY_SLOT], weapon_id)
         } else {
             None

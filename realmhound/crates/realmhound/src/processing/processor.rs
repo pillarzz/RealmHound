@@ -3175,14 +3175,30 @@ impl PacketProcessor {
                 // unexalted character into nexus can't overwrite the main's
                 // exaltation progress.
                 if self.session.connection.is_account_verified() {
-                    let changed = self
+                    let has_baseline = !self.account_data.characters.exaltation_stats.is_empty();
+                    let previous = self
                         .account_data
                         .characters
                         .exaltation_stats
                         .get(&class_type)
+                        .cloned();
+                    let changed = previous
+                        .as_ref()
                         .map(|existing| existing != exaltation)
                         .unwrap_or(true);
                     if changed {
+                        if has_baseline {
+                            let baseline = previous.unwrap_or_default();
+                            for change in baseline.diff_capped_gains(exaltation) {
+                                self.record_live_event(LiveEventView::Exaltation {
+                                    class_type,
+                                    stat: change.stat,
+                                    current: change.current,
+                                    delta: change.delta,
+                                    is_milestone: change.is_milestone(),
+                                });
+                            }
+                        }
                         self.account_data
                             .characters
                             .exaltation_stats
@@ -5652,6 +5668,108 @@ mod keyper_tests {
                 .last()
                 .map(|entry| &entry.event),
             Some(crate::processing::contract::LiveEventView::DustFull { .. })
+        ));
+    }
+
+    #[test]
+    fn live_event_window_records_exaltation_gains_with_baseline_and_cap() {
+        use realmhound_core::api::{ClassExaltation, ExaltationStat};
+        use realmhound_core::loot::class_ids;
+        use realmhound_core::stream::ConnectionKey;
+
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.session.connection.main_connection = Some(ConnectionKey {
+            client_ip: std::net::Ipv4Addr::LOCALHOST,
+            client_port: 12345,
+            server_ip: std::net::Ipv4Addr::LOCALHOST,
+            server_port: 2050,
+        });
+        processor.session.connection.pending_account_verification = false;
+
+        // First packet with empty exaltation_stats establishes baseline and is suppressed.
+        let initial = ClassExaltation {
+            class_type: class_ids::KNIGHT,
+            dexterity: 7,
+            attack: 75,
+            ..Default::default()
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: initial.clone(),
+        });
+        assert!(processor.live_event_window().events.is_empty());
+
+        // Gain on already-maxed stat (75 -> 76) is ignored, while DEX (7 -> 8) emits incremental +1.
+        let updated = ClassExaltation {
+            dexterity: 8,
+            attack: 76,
+            ..initial
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: updated.clone(),
+        });
+        let window = processor.live_event_window();
+        let events: Vec<_> = window.events.iter().map(|e| &e.event).collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Dexterity,
+                current: 8,
+                delta: 1,
+                is_milestone: false,
+            } if *class_type == class_ids::KNIGHT
+        ));
+
+        // Crossing a tier boundary (8 -> 15) emits a milestone notification.
+        let milestone = ClassExaltation {
+            dexterity: 15,
+            ..updated
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: milestone,
+        });
+        assert!(matches!(
+            processor
+                .live_event_window()
+                .events
+                .last()
+                .map(|entry| &entry.event),
+            Some(crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Dexterity,
+                current: 15,
+                delta: 7,
+                is_milestone: true,
+            }) if *class_type == class_ids::KNIGHT
+        ));
+
+        // Uncached class once baseline exists diffs against all-zeros.
+        let rogue_first = ClassExaltation {
+            class_type: class_ids::ROGUE,
+            speed: 1,
+            ..Default::default()
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::ROGUE,
+            exaltation: rogue_first,
+        });
+        assert!(matches!(
+            processor
+                .live_event_window()
+                .events
+                .last()
+                .map(|entry| &entry.event),
+            Some(crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Speed,
+                current: 1,
+                delta: 1,
+                is_milestone: false,
+            }) if *class_type == class_ids::ROGUE
         ));
     }
 

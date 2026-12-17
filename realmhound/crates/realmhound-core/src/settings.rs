@@ -702,6 +702,11 @@ pub struct LiveFeedSettings {
     #[serde(default = "default_true")]
     pub show_dust_full: bool,
 
+    /// Show exaltation progress gain notifications in the Live Feed. Defaults
+    /// to `true`.
+    #[serde(default = "default_true")]
+    pub show_exaltations: bool,
+
     /// Capture the server's `/who` reply and show the sorted player roster as a
     /// click-to-copy entry in the Live Feed. Defaults to `true`.
     #[serde(default = "default_true")]
@@ -1255,6 +1260,7 @@ impl Default for LiveFeedSettings {
             show_loot_drops: true,
             show_realm_warnings: true,
             show_dust_full: true,
+            show_exaltations: true,
             custom_clip_buttons: default_clip_buttons(),
             season_warnings: SeasonWarningSettings::default(),
             taskbar: TaskbarSettings::default(),

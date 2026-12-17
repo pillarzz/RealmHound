@@ -9,8 +9,8 @@ mod pcstats;
 mod storage;
 
 pub use character::{
-    pet_ability_name, CharacterClass, ClassExaltation, Pet, PetAbility, PetInventoryItem,
-    RealmCharacter,
+    pet_ability_name, CharacterClass, ClassExaltation, ExaltationStat, ExaltationStatChange, Pet,
+    PetAbility, PetInventoryItem, RealmCharacter,
 };
 pub use parser::{parse_account_data, parse_char_list};
 pub use pcstats::{

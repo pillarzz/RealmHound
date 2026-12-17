@@ -17,7 +17,8 @@ pub use character::{
     accelerator_info, debug_order_alignment, decode_pcstats, decode_pcstats_debug,
     get_unmapped_pcstats, parse_accelerators, parse_account_data, parse_char_list,
     pet_ability_name, AcceleratorInfo, AccountAccelerator, AccountData, AccountVault, BiomeStats,
-    CharacterClass, CharacterStats, ClassExaltation, DungeonStats, GiftStorage, MaterialStorage,
+    CharacterClass, CharacterStats, ClassExaltation, DungeonStats, ExaltationStat,
+    ExaltationStatChange, GiftStorage, MaterialStorage,
     Pet, PetAbility, PetInventoryItem, PotionStorage, RealmCharacter, StorageItem, VaultChest,
 };
 pub use client::{ApiError, RotmgApiClient};

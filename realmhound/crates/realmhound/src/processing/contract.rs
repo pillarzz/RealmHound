@@ -583,6 +583,16 @@ pub enum LiveEventView {
         is_seasonal: bool,
         dust_type: realmhound_core::dust::DustType,
     },
+    Exaltation {
+        class_type: i32,
+        stat: realmhound_core::api::ExaltationStat,
+        /// Capped raw completions after the update (0..=75).
+        current: u32,
+        /// Effective capped completions gained (>= 1).
+        delta: u32,
+        /// True when this gain crossed a tier boundary (1/5..=5/5).
+        is_milestone: bool,
+    },
     KickAlert {
         name: String,
     },

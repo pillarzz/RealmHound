@@ -24,6 +24,23 @@ use crate::loot::class_ids;
 /// Maximum total exalt levels for a single class (8 stats * 5 levels).
 pub const MAX_CLASS_LEVELS: u32 = 40;
 
+/// Raw completion thresholds for exaltation levels 0..=5.
+const LEVEL_THRESHOLDS: [u32; 6] = [0, 5, 15, 30, 50, ClassExaltation::MAX_RAW];
+/// Completions needed within each tier (0->1, 1->2, 2->3, 3->4, 4->5).
+const NEEDED_PER_LEVEL: [u32; 5] = [5, 10, 15, 20, 25];
+
+/// Convert a raw exaltation completion count into `(level, progress, max_progress)`.
+/// Caps at `(5, 25, 25)` once `raw >= ClassExaltation::MAX_RAW` (75).
+pub fn stat_tier_progress(raw: u32) -> (u8, u32, u32) {
+    let level = ClassExaltation::raw_to_exalt_level(raw);
+    if level >= 5 {
+        (5, 25, 25)
+    } else {
+        let idx = level as usize;
+        (level, raw - LEVEL_THRESHOLDS[idx], NEEDED_PER_LEVEL[idx])
+    }
+}
+
 /// The per-stat exalt levels (0-5) of a class, in display order
 /// (ATT, DEF, SPD, DEX, VIT, WIS, HP, MP).
 pub fn stat_levels(exalt: &ClassExaltation) -> [u8; 8] {
@@ -315,5 +332,104 @@ mod tests {
         );
         assert_eq!(stat_levels(&ninja), [5; 8]);
         assert_eq!(class_total_levels(&ninja), 40);
+    }
+
+    #[test]
+    fn stat_tier_progress_matches_thresholds_and_caps_at_75() {
+        assert_eq!(stat_tier_progress(0), (0, 0, 5));
+        assert_eq!(stat_tier_progress(3), (0, 3, 5));
+        assert_eq!(stat_tier_progress(4), (0, 4, 5));
+        assert_eq!(stat_tier_progress(5), (1, 0, 10));
+        assert_eq!(stat_tier_progress(8), (1, 3, 10));
+        assert_eq!(stat_tier_progress(14), (1, 9, 10));
+        assert_eq!(stat_tier_progress(15), (2, 0, 15));
+        assert_eq!(stat_tier_progress(30), (3, 0, 20));
+        assert_eq!(stat_tier_progress(50), (4, 0, 25));
+        assert_eq!(stat_tier_progress(74), (4, 24, 25));
+        assert_eq!(stat_tier_progress(75), (5, 25, 25));
+        assert_eq!(stat_tier_progress(1719), (5, 25, 25));
+    }
+
+    #[test]
+    fn diff_capped_gains_handles_normal_cap_and_already_maxed() {
+        use crate::api::{ExaltationStat, ExaltationStatChange};
+
+        let prev = ClassExaltation {
+            class_type: class_ids::KNIGHT,
+            attack: 75,    // already maxed
+            defense: 74,   // 1 away from cap
+            speed: 3,      // normal gain
+            dexterity: 10, // unchanged
+            vitality: 20,  // decreased (should be ignored)
+            wisdom: 108,   // way past cap
+            hp: 0,
+            mp: 4,
+        };
+        let next = ClassExaltation {
+            class_type: class_ids::KNIGHT,
+            attack: 77,
+            defense: 76, // +2 raw, capped to +1
+            speed: 5,    // +2
+            dexterity: 10,
+            vitality: 19,
+            wisdom: 109,
+            hp: 0,
+            mp: 5, // +1 (level 0 -> 1)
+        };
+
+        let changes = prev.diff_capped_gains(&next);
+        assert_eq!(
+            changes,
+            vec![
+                ExaltationStatChange {
+                    stat: ExaltationStat::Defense,
+                    previous: 74,
+                    current: 75,
+                    delta: 1,
+                },
+                ExaltationStatChange {
+                    stat: ExaltationStat::Speed,
+                    previous: 3,
+                    current: 5,
+                    delta: 2,
+                },
+                ExaltationStatChange {
+                    stat: ExaltationStat::Mp,
+                    previous: 4,
+                    current: 5,
+                    delta: 1,
+                },
+            ]
+        );
+        assert!(changes[0].is_milestone()); // 4/5 -> 5/5
+        assert!(changes[1].is_milestone()); // 0/5 -> 1/5
+        assert!(changes[2].is_milestone()); // 0/5 -> 1/5
+        assert!(
+            !ExaltationStatChange {
+                stat: ExaltationStat::Wisdom,
+                previous: 37,
+                current: 38,
+                delta: 1,
+            }
+            .is_milestone()
+        );
+
+        assert_eq!(ExaltationStat::Attack.banner_item_id(), 27010);
+        assert_eq!(ExaltationStat::Defense.banner_item_id(), 27011);
+        assert_eq!(ExaltationStat::Dexterity.banner_item_id(), 27012);
+        assert_eq!(ExaltationStat::Speed.banner_item_id(), 27013);
+        assert_eq!(ExaltationStat::Vitality.banner_item_id(), 27014);
+        assert_eq!(ExaltationStat::Wisdom.banner_item_id(), 27015);
+        assert_eq!(ExaltationStat::Hp.banner_item_id(), 27016);
+        assert_eq!(ExaltationStat::Mp.banner_item_id(), 27017);
+
+        assert_eq!(ExaltationStat::Attack.potion_item_id(), 2591);
+        assert_eq!(ExaltationStat::Defense.potion_item_id(), 2592);
+        assert_eq!(ExaltationStat::Speed.potion_item_id(), 2593);
+        assert_eq!(ExaltationStat::Dexterity.potion_item_id(), 2636);
+        assert_eq!(ExaltationStat::Vitality.potion_item_id(), 2612);
+        assert_eq!(ExaltationStat::Wisdom.potion_item_id(), 2613);
+        assert_eq!(ExaltationStat::Hp.potion_item_id(), 2793);
+        assert_eq!(ExaltationStat::Mp.potion_item_id(), 2794);
     }
 }

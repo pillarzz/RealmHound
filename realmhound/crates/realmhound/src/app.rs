@@ -891,6 +891,14 @@ pub struct RealmHoundApp {
     pending_relaunch: Option<RelaunchReason>,
     /// Update notification panel
     update_panel: UpdatePanel,
+    /// Progress receiver for the background/foreground compat epoch sweep.
+    compat_sweep_progress_rx:
+        Option<std::sync::mpsc::Receiver<realmhound_core::compat_sweep::SweepProgress>>,
+    /// Completion receiver for the compat epoch sweep.
+    compat_sweep_done_rx:
+        Option<std::sync::mpsc::Receiver<realmhound_core::compat_sweep::SweepOutcome>>,
+    /// Earliest time to retry an incomplete background compat sweep.
+    compat_sweep_next_retry: Option<Instant>,
     /// Whether this run has reached its first rendered frame.
     startup_confirmed: bool,
     /// Last synced character cache epoch `(account generation, character-view
@@ -1118,6 +1126,8 @@ impl RealmHoundApp {
             realmhound_core::capture::NetworkInterface::list_all().map_err(|e| e.to_string());
 
         // Identifies whether this copy may replace itself from upstream.
+        let initial_compat_epoch =
+            realmhound_core::compat::read_local_epoch(account.storage_root());
         let install_kind = realmhound_core::install::detect_install_kind();
 
         // Every account-scoped path comes from the immutable account context.
@@ -1390,10 +1400,17 @@ impl RealmHoundApp {
             expanded_chat_alert: None,
             settings: settings.clone(),
             modals: ModalState::new(),
-            update_checker: UpdateChecker::new(),
+            update_checker: {
+                let mut checker = UpdateChecker::new();
+                checker.set_local_epoch(initial_compat_epoch);
+                checker
+            },
             self_updater: SelfUpdater::new(install_kind),
             pending_relaunch: None,
             update_panel: UpdatePanel::new(),
+            compat_sweep_progress_rx: None,
+            compat_sweep_done_rx: None,
+            compat_sweep_next_retry: None,
             startup_confirmed: false,
             treasury_cache_epoch: (u64::MAX, u64::MAX), // Force initial sync
             last_char_view_gen: u64::MAX,               // Force initial sync
@@ -2209,6 +2226,7 @@ impl RealmHoundApp {
                         ui.add_space(6.0);
 
                         use realmhound_core::update::UpdateState;
+                        let mut finish_upgrade_now = false;
                         match self.update_checker.state() {
                             UpdateState::Unknown => {
                                 if shadcn.btn(ui, "Check for Updates").clicked() {
@@ -2333,6 +2351,22 @@ impl RealmHoundApp {
                                     }
                                 }
                             }
+                            UpdateState::BlockedByUpgrade {
+                                target_version,
+                                progress,
+                            } => {
+                                let pct = progress.map_or_else(String::new, |p| format!(" ({p}%)"));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Finishing a one-time data upgrade{pct} before updating to v{target_version}."
+                                    ))
+                                    .color(Color32::from_rgb(255, 200, 100)),
+                                );
+                                ui.add_space(4.0);
+                                if shadcn.btn(ui, "Finish now").clicked() {
+                                    finish_upgrade_now = true;
+                                }
+                            }
                             UpdateState::Error(err) => {
                                 ui.label(
                                     RichText::new(format!("Update check failed: {}", err.message))
@@ -2344,6 +2378,11 @@ impl RealmHoundApp {
                                     self.update_checker.force_check();
                                 }
                             }
+                        }
+                        if finish_upgrade_now {
+                            self.start_compat_sweep(
+                                realmhound_core::compat_sweep::SweepMode::Foreground,
+                            );
                         }
                     });
                 });
@@ -8568,6 +8607,100 @@ impl RealmHoundApp {
     /// Clear any season/battlepass end date whose instant has passed, so the
     /// widget returns to its empty "not set" state and prompts the user to enter
     /// the next cycle's date. Persists and re-applies the change when it fires.
+    fn start_compat_sweep(&mut self, mode: realmhound_core::compat_sweep::SweepMode) {
+        if self.compat_sweep_done_rx.is_some() {
+            return;
+        }
+        let local = self.account.storage_root().clone();
+        let roaming = std::env::var_os("APPDATA")
+            .map(|app_data| std::path::PathBuf::from(app_data).join("RealmHound"))
+            .and_then(|path| realmhound_core::storage::StorageRoot::from_path(path).ok());
+        let credentials = self.account.credentials().clone();
+        let active_account = Some(self.account.account_key());
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.compat_sweep_progress_rx = Some(progress_rx);
+        self.compat_sweep_done_rx = Some(done_rx);
+
+        std::thread::Builder::new()
+            .name("compat-sweep".to_string())
+            .spawn(move || {
+                let outcome = realmhound_core::compat_sweep::run_all_account_sweep(
+                    &local,
+                    roaming.as_ref(),
+                    credentials,
+                    realmhound_core::compat_sweep::SweepConfig {
+                        mode,
+                        stamped_by: env!("CARGO_PKG_VERSION").to_string(),
+                        active_account,
+                        progress_tx: Some(progress_tx),
+                    },
+                );
+                let _ = done_tx.send(outcome);
+            })
+            .ok();
+    }
+
+    fn poll_compat_sweep(&mut self) {
+        if let Some(rx) = &self.compat_sweep_progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                self.update_checker
+                    .set_upgrade_progress(Some(progress.percent));
+            }
+        }
+
+        if let Some(rx) = &self.compat_sweep_done_rx {
+            match rx.try_recv() {
+                Ok(
+                    realmhound_core::compat_sweep::SweepOutcome::Stamped { .. }
+                    | realmhound_core::compat_sweep::SweepOutcome::AlreadyStamped,
+                ) => {
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry = None;
+                    if let Ok(mut s) = self.settings.write() {
+                        s.compat_epoch = realmhound_core::compat::CURRENT_EPOCH;
+                    }
+                    self.update_checker
+                        .on_compat_stamped(realmhound_core::compat::CURRENT_EPOCH);
+                }
+                Ok(realmhound_core::compat_sweep::SweepOutcome::Incomplete { reason, .. }) => {
+                    tracing::debug!("[COMPAT] Sweep incomplete ({reason}); will retry");
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry =
+                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry =
+                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                }
+            }
+        }
+
+        if self.update_panel.take_finish_upgrade_request() {
+            self.start_compat_sweep(realmhound_core::compat_sweep::SweepMode::Foreground);
+            return;
+        }
+
+        let already_stamped = realmhound_core::compat::read_local_epoch(self.account.storage_root())
+            >= realmhound_core::compat::CURRENT_EPOCH;
+        if !already_stamped
+            && self.compat_sweep_done_rx.is_none()
+            && realmhound_core::assets::get_asset_manager().is_loaded()
+            && self
+                .compat_sweep_next_retry
+                .is_none_or(|at| Instant::now() >= at)
+        {
+            self.start_compat_sweep(realmhound_core::compat_sweep::SweepMode::Background {
+                batch_delay: std::time::Duration::from_millis(25),
+            });
+        }
+    }
+
     fn expire_due_season_resets(&mut self) {
         use realmhound_core::season::reset_to_datetime;
 
@@ -10993,6 +11126,7 @@ impl eframe::App for RealmHoundApp {
         );
 
         // Update checker (runs on startup and every 2 hours)
+        self.poll_compat_sweep();
         self.update_checker.update();
 
         // Clear season/battlepass end dates once their reset instant passes.

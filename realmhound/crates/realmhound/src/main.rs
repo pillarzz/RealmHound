@@ -533,9 +533,9 @@ fn into_launch(resolution: StartupResolution) -> StartupLaunch {
         StartupResolution::Recovery(recovery) => {
             StartupLaunch::Recovery(recovery.into_error().to_string())
         }
-        StartupResolution::NeedsBridge { found_epoch } => StartupLaunch::Recovery(format!(
-            "Existing RealmHound data (epoch {found_epoch}) requires a bridge release before upgrading."
-        )),
+        StartupResolution::NeedsBridge { found_epoch } => {
+            StartupLaunch::NeedsBridge { found_epoch }
+        }
     }
 }
 
@@ -611,6 +611,10 @@ impl RootApp {
             StartupLaunch::Recovery(message) => {
                 info!("[STARTUP] Recovery: {message}");
                 Box::new(BoundedApp::recovery(message))
+            }
+            StartupLaunch::NeedsBridge { found_epoch } => {
+                info!("[STARTUP] Existing data at compat epoch {found_epoch} requires bridge release");
+                Box::new(BoundedApp::needs_bridge(found_epoch, None))
             }
         };
         Self {
@@ -895,6 +899,9 @@ enum StartupLaunch {
     Discovery(DiscoveryStartup),
     /// A recoverable startup error, shown to the user.
     Recovery(String),
+    /// Existing data requires an intermediate bridge release before this build
+    /// may open it.
+    NeedsBridge { found_epoch: u32 },
 }
 
 /// Parse the `--wait-pid <pid>` argument a relaunch replacement carries, if any.
@@ -949,12 +956,22 @@ fn make_credential_store() -> Arc<dyn CredentialStore> {
     }
 }
 
-/// Bounded startup window for discovery and recovery. Opens no account-scoped
-/// resource.
+/// State for `BoundedApp::needs_bridge`: upfront self-updater blocker check and
+/// optional automatic step-down to the bridge release.
+struct BridgeState {
+    found_epoch: u32,
+    artifact: Option<realmhound_core::update::PlatformArtifact>,
+    updater: realmhound_core::update::SelfUpdater,
+    blocker: Option<String>,
+}
+
+/// Bounded startup window for discovery, recovery, and bridge-release gating.
+/// Opens no account-scoped resource.
 struct BoundedApp {
     heading: &'static str,
     message: String,
     discovery: Option<DiscoveryStartup>,
+    bridge: Option<BridgeState>,
     capture_handle: Option<discovery::DiscoveryCaptureHandle>,
     candidate_rx: Option<std::sync::mpsc::Receiver<discovery::DiscoveredCandidate>>,
     candidates: Vec<discovery::DiscoveredCandidate>,
@@ -970,6 +987,37 @@ impl BoundedApp {
             heading: "Startup recovery",
             message,
             discovery: None,
+            bridge: None,
+            capture_handle: None,
+            candidate_rx: None,
+            candidates: Vec::new(),
+            selected_idx: None,
+            action_error: None,
+            committed: false,
+        }
+    }
+
+    fn needs_bridge(
+        found_epoch: u32,
+        artifact: Option<realmhound_core::update::PlatformArtifact>,
+    ) -> Self {
+        let install_kind = realmhound_core::install::detect_install_kind();
+        let updater = realmhound_core::update::SelfUpdater::new(install_kind);
+        let blocker = updater.evaluate_blocker(artifact.as_ref());
+        Self {
+            heading: "Bridge release required",
+            message: format!(
+                "Your existing RealmHound data (compat epoch {found_epoch}) must be upgraded by a \
+                 bridge release before this version of RealmHound can open it. Your files have not \
+                 been modified."
+            ),
+            discovery: None,
+            bridge: Some(BridgeState {
+                found_epoch,
+                artifact,
+                updater,
+                blocker,
+            }),
             capture_handle: None,
             candidate_rx: None,
             candidates: Vec::new(),
@@ -1014,6 +1062,7 @@ impl BoundedApp {
                       Access tokens are kept in memory only."
                 .to_string(),
             discovery: Some(discovery),
+            bridge: None,
             capture_handle,
             candidate_rx,
             candidates: Vec::new(),
@@ -1191,6 +1240,87 @@ impl eframe::App for BoundedApp {
                     if ui.button("Cancel").clicked() {
                         self.cancel_discovery(ctx);
                     }
+                } else if let Some(bridge) = &self.bridge {
+                    ui.label(&self.message);
+                    ui.add_space(12.0);
+                    if let Some(blocker) = &bridge.blocker {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Automatic upgrade is unavailable for this installation: {blocker}"
+                            ))
+                            .weak(),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(format!(
+                            "Download and run the bridge release once to upgrade your epoch {} data, \
+                             then relaunch this version:",
+                            bridge.found_epoch
+                        ));
+                        ui.add_space(6.0);
+                        ui.hyperlink_to(
+                            "Download from GitHub Releases",
+                            "https://github.com/pillarzz/RealmHound/releases",
+                        );
+                    } else {
+                        use realmhound_core::update::SelfUpdateState;
+                        match bridge.updater.state() {
+                            SelfUpdateState::Idle => {
+                                if ui.button("Upgrade automatically").clicked() {
+                                    bridge.updater.start_download(bridge.artifact.clone());
+                                }
+                            }
+                            SelfUpdateState::Downloading(progress) => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    if let Some(total) = progress.total {
+                                        let pct = (progress.downloaded as f32 / total as f32
+                                            * 100.0)
+                                            as u32;
+                                        ui.label(format!("Downloading bridge release... {pct}%"));
+                                    } else {
+                                        ui.label("Downloading bridge release...");
+                                    }
+                                });
+                            }
+                            SelfUpdateState::ReadyToApply => {
+                                if ui.button("Restart to run bridge release").clicked() {
+                                    match bridge.updater.stage_swap() {
+                                        Ok(staged) => {
+                                            if let Err(err) =
+                                                realmhound_core::relaunch::spawn_replacement(
+                                                    staged.exe_path(),
+                                                    std::process::id(),
+                                                )
+                                            {
+                                                realmhound_core::update::rollback_executable_swap(
+                                                    &staged,
+                                                );
+                                                self.action_error =
+                                                    Some(format!("Relaunch failed: {err}"));
+                                            } else {
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Close,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.action_error =
+                                                Some(format!("Failed to apply update: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                            SelfUpdateState::Failed(msg) => {
+                                ui.label(
+                                    egui::RichText::new(format!("Upgrade failed: {msg}"))
+                                        .color(egui::Color32::from_rgb(255, 100, 100)),
+                                );
+                                if ui.button("Retry").clicked() {
+                                    bridge.updater.reset();
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // Recovery mode: static message only.
                     ui.label(&self.message);
@@ -1198,8 +1328,13 @@ impl eframe::App for BoundedApp {
             });
         });
 
-        // Keep repainting while discovery is active (polling candidates).
-        if self.discovery.is_some() {
+        // Keep repainting while discovery or bridge download is active.
+        if self.discovery.is_some()
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.updater.is_busy())
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

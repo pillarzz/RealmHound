@@ -4,7 +4,7 @@
 //! Runs on startup and periodically (every 2 hours) while the app is running.
 //! Supports in-place self-update: download, swap exe, and relaunch.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -13,9 +13,13 @@ use tracing::{debug, info, warn};
 
 use crate::install::InstallKind;
 
-/// URL to the version manifest gist
+/// URL to the legacy version manifest gist (read by pre-epoch clients).
 const VERSION_MANIFEST_URL: &str =
     "https://gist.githubusercontent.com/pillarzz/4f50870a65c14d179eb2c361b5915946/raw/version.json";
+
+/// URL to the epoch-aware v2 update manifest gist.
+const MANIFEST_V2_URL: &str =
+    "https://gist.githubusercontent.com/pillarzz/4f50870a65c14d179eb2c361b5915946/raw/manifest.v2.json";
 
 /// Timeout for HTTP requests
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,11 +124,166 @@ impl VersionManifest {
 }
 
 /// A single release entry in the manifest
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Release {
     pub version: String,
     pub date: String,
     pub changes: Vec<String>,
+}
+
+/// Platform artifact URLs and checksums shared by `ManifestV2` targets and steps.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ManifestArtifacts {
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub macos_download_url: Option<String>,
+    #[serde(default)]
+    pub macos_sha256: Option<String>,
+    #[serde(default)]
+    pub linux_x86_64_download_url: Option<String>,
+    #[serde(default)]
+    pub linux_x86_64_sha256: Option<String>,
+    #[serde(default)]
+    pub linux_aarch64_download_url: Option<String>,
+    #[serde(default)]
+    pub linux_aarch64_sha256: Option<String>,
+    #[serde(default)]
+    pub linux_helper_sha256: Option<String>,
+    #[serde(default)]
+    pub linux_min_helper_version: Option<u32>,
+}
+
+/// Latest release entry in [`ManifestV2`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManifestTarget {
+    pub version: String,
+    #[serde(default)]
+    pub requires_epoch: u32,
+    #[serde(flatten)]
+    pub artifacts: ManifestArtifacts,
+}
+
+/// Bridge step entry in [`ManifestV2`] mapping `from_epoch` -> `to_epoch`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StepEntry {
+    pub from_epoch: u32,
+    pub to_epoch: u32,
+    pub version: String,
+    #[serde(flatten)]
+    pub artifacts: ManifestArtifacts,
+}
+
+/// Epoch-aware v2 update manifest fetched from `manifest.v2.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManifestV2 {
+    pub schema: u32,
+    pub latest: ManifestTarget,
+    #[serde(default)]
+    pub steps: Vec<StepEntry>,
+    #[serde(default)]
+    pub releases: Vec<Release>,
+}
+
+impl ManifestV2 {
+    /// Convert a legacy [`VersionManifest`] into an equivalent v2 manifest with
+    /// `requires_epoch = 0` and no intermediate bridge steps.
+    pub fn from_legacy(legacy: VersionManifest) -> Self {
+        Self {
+            schema: 2,
+            latest: ManifestTarget {
+                version: legacy.latest_version,
+                requires_epoch: 0,
+                artifacts: ManifestArtifacts {
+                    download_url: legacy.download_url,
+                    sha256: legacy.sha256,
+                    macos_download_url: legacy.macos_download_url,
+                    macos_sha256: legacy.macos_sha256,
+                    linux_x86_64_download_url: legacy.linux_x86_64_download_url,
+                    linux_x86_64_sha256: legacy.linux_x86_64_sha256,
+                    linux_aarch64_download_url: legacy.linux_aarch64_download_url,
+                    linux_aarch64_sha256: legacy.linux_aarch64_sha256,
+                    linux_helper_sha256: legacy.linux_helper_sha256,
+                    linux_min_helper_version: legacy.linux_min_helper_version,
+                },
+            },
+            steps: Vec::new(),
+            releases: legacy.releases,
+        }
+    }
+
+    /// Build a [`VersionManifest`] view targeting `version` with `artifacts`.
+    pub fn to_version_manifest_for(
+        &self,
+        version: &str,
+        artifacts: &ManifestArtifacts,
+    ) -> VersionManifest {
+        VersionManifest {
+            latest_version: version.to_string(),
+            download_url: artifacts.download_url.clone(),
+            sha256: artifacts.sha256.clone(),
+            macos_download_url: artifacts.macos_download_url.clone(),
+            macos_sha256: artifacts.macos_sha256.clone(),
+            linux_x86_64_download_url: artifacts.linux_x86_64_download_url.clone(),
+            linux_x86_64_sha256: artifacts.linux_x86_64_sha256.clone(),
+            linux_aarch64_download_url: artifacts.linux_aarch64_download_url.clone(),
+            linux_aarch64_sha256: artifacts.linux_aarch64_sha256.clone(),
+            linux_helper_sha256: artifacts.linux_helper_sha256.clone(),
+            linux_min_helper_version: artifacts.linux_min_helper_version,
+            releases: self.releases.clone(),
+        }
+    }
+}
+
+/// Pure epoch-aware routing over [`ManifestV2`].
+///
+/// 1. If `local_epoch >= latest.requires_epoch` and `latest.version > current`
+///    -> offer `latest`.
+/// 2. Else if a step matches `from_epoch == local_epoch` and `step.version > current`
+///    -> offer `step`.
+/// 3. Else if `latest.version > current`
+///    -> [`UpdateState::BlockedByUpgrade`] so the user can finish the local
+///    one-time data upgrade before updating to `latest`.
+/// 4. Else -> [`UpdateState::UpToDate`].
+pub fn route_manifest_v2(
+    manifest: &ManifestV2,
+    current_version: &str,
+    local_epoch: u32,
+    upgrade_progress: Option<u8>,
+) -> UpdateState {
+    let latest_is_newer =
+        compare_versions(current_version, &manifest.latest.version) == Ordering::Less;
+
+    if local_epoch >= manifest.latest.requires_epoch && latest_is_newer {
+        let vm = manifest.to_version_manifest_for(&manifest.latest.version, &manifest.latest.artifacts);
+        let new_releases = get_releases_since(&vm, current_version);
+        return UpdateState::UpdateAvailable {
+            manifest: vm,
+            new_releases,
+        };
+    }
+
+    if let Some(step) = manifest.steps.iter().find(|step| {
+        step.from_epoch == local_epoch
+            && compare_versions(current_version, &step.version) == Ordering::Less
+    }) {
+        let vm = manifest.to_version_manifest_for(&step.version, &step.artifacts);
+        let new_releases = get_releases_since(&vm, current_version);
+        return UpdateState::UpdateAvailable {
+            manifest: vm,
+            new_releases,
+        };
+    }
+
+    if latest_is_newer {
+        return UpdateState::BlockedByUpgrade {
+            target_version: manifest.latest.version.clone(),
+            progress: upgrade_progress,
+        };
+    }
+
+    UpdateState::UpToDate
 }
 
 /// Error information for failed update checks
@@ -171,6 +330,12 @@ pub enum UpdateState {
         /// Releases between current version and latest
         new_releases: Vec<Release>,
     },
+    /// A newer version requires a higher compat epoch; the local one-time data
+    /// upgrade must finish before updating.
+    BlockedByUpgrade {
+        target_version: String,
+        progress: Option<u8>,
+    },
     /// Failed to check (network error, parse error, etc.)
     Error(UpdateError),
 }
@@ -192,9 +357,15 @@ pub struct UpdateChecker {
     /// Whether a check is currently in progress
     check_in_progress: bool,
     /// Receiver for async check results
-    result_receiver: Option<mpsc::Receiver<Result<VersionManifest, String>>>,
+    result_receiver: Option<mpsc::Receiver<Result<ManifestV2, String>>>,
     /// Current app version
     current_version: String,
+    /// Local installation compat epoch (from `compat.json`).
+    local_epoch: u32,
+    /// Optional percentage (0..=100) reported by the local compat sweep.
+    upgrade_progress: Option<u8>,
+    /// Last fetched v2 manifest (kept so progress updates can refresh state).
+    last_manifest: Option<ManifestV2>,
     /// All releases from the manifest (kept after any successful fetch)
     all_releases: Vec<Release>,
 }
@@ -209,8 +380,38 @@ impl UpdateChecker {
             check_in_progress: false,
             result_receiver: None,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
+            local_epoch: 0,
+            upgrade_progress: None,
+            last_manifest: None,
             all_releases: Vec::new(),
         }
+    }
+
+    /// Update the local compat epoch used for epoch-aware manifest routing.
+    pub fn set_local_epoch(&mut self, epoch: u32) {
+        self.local_epoch = epoch;
+    }
+
+    /// Update the displayed upgrade progress percentage while blocked on a
+    /// local one-time data upgrade.
+    pub fn set_upgrade_progress(&mut self, progress: Option<u8>) {
+        self.upgrade_progress = progress;
+        if let UpdateState::BlockedByUpgrade {
+            progress: ref mut p,
+            ..
+        } = self.state
+        {
+            *p = progress;
+        }
+    }
+
+    /// Notify the updater that the local installation just stamped `new_epoch`,
+    /// immediately triggering a manifest re-check so `vR -> vB -> vR` proceeds
+    /// without waiting for the periodic interval.
+    pub fn on_compat_stamped(&mut self, new_epoch: u32) {
+        self.local_epoch = new_epoch;
+        self.upgrade_progress = Some(100);
+        self.force_check();
     }
 
     /// Create with a custom check interval (useful for testing)
@@ -276,7 +477,7 @@ impl UpdateChecker {
 
         // Spawn a thread to do the HTTP request (non-blocking)
         std::thread::spawn(move || {
-            let result = fetch_manifest_blocking();
+            let result = fetch_manifest_v2_blocking();
             let _ = tx.send(result);
         });
     }
@@ -318,32 +519,40 @@ impl UpdateChecker {
         }
     }
 
-    /// Process a successfully fetched manifest
-    fn process_manifest(&mut self, manifest: VersionManifest) {
+    /// Process a successfully fetched v2 manifest
+    fn process_manifest(&mut self, manifest: ManifestV2) {
         self.all_releases = manifest.releases.clone();
-
-        let comparison = compare_versions(&self.current_version, &manifest.latest_version);
-
-        match comparison {
-            Ordering::Less => {
-                // Current version is older, update available
-                let new_releases = get_releases_since(&manifest, &self.current_version);
+        let routed = route_manifest_v2(
+            &manifest,
+            &self.current_version,
+            self.local_epoch,
+            self.upgrade_progress,
+        );
+        match &routed {
+            UpdateState::UpdateAvailable {
+                manifest: vm,
+                new_releases,
+            } => {
                 info!(
                     "[UPDATE] Update available: {} -> {} ({} new releases)",
                     self.current_version,
-                    manifest.latest_version,
+                    vm.latest_version,
                     new_releases.len()
                 );
-                self.state = UpdateState::UpdateAvailable {
-                    manifest,
-                    new_releases,
-                };
             }
-            Ordering::Equal | Ordering::Greater => {
+            UpdateState::BlockedByUpgrade { target_version, .. } => {
+                info!(
+                    "[UPDATE] Update to {} gated on local compat epoch {} upgrade",
+                    target_version, self.local_epoch
+                );
+            }
+            UpdateState::UpToDate => {
                 debug!("[UPDATE] App is up to date (v{})", self.current_version);
-                self.state = UpdateState::UpToDate;
             }
+            _ => {}
         }
+        self.last_manifest = Some(manifest);
+        self.state = routed;
     }
 
     /// Force a check regardless of timing
@@ -359,13 +568,38 @@ impl Default for UpdateChecker {
     }
 }
 
-/// Fetch the version manifest (blocking, for use in a thread)
-fn fetch_manifest_blocking() -> Result<VersionManifest, String> {
+/// Fetch `manifest.v2.json`, falling back to legacy `version.json` if v2 is
+/// not yet published (404).
+fn fetch_manifest_v2_blocking() -> Result<ManifestV2, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
+    let v2_response = client
+        .get(MANIFEST_V2_URL)
+        .send()
+        .map_err(|e| format!("Failed to fetch version manifest: {}", e))?;
+
+    if v2_response.status().is_success() {
+        let manifest: ManifestV2 = v2_response
+            .json()
+            .map_err(|e| format!("Failed to parse version manifest: {}", e))?;
+        debug!(
+            "[UPDATE] Fetched manifest.v2.json: latest = {} (requires_epoch = {})",
+            manifest.latest.version, manifest.latest.requires_epoch
+        );
+        return Ok(manifest);
+    }
+
+    if v2_response.status() != reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Version manifest request failed with status: {}",
+            v2_response.status()
+        ));
+    }
+
+    // Fallback to legacy version.json until manifest.v2.json is published.
     let response = client
         .get(VERSION_MANIFEST_URL)
         .send()
@@ -378,15 +612,14 @@ fn fetch_manifest_blocking() -> Result<VersionManifest, String> {
         ));
     }
 
-    let manifest: VersionManifest = response
+    let legacy: VersionManifest = response
         .json()
         .map_err(|e| format!("Failed to parse version manifest: {}", e))?;
-
     debug!(
-        "[UPDATE] Fetched version manifest: latest = {}",
-        manifest.latest_version
+        "[UPDATE] Fetched fallback version.json: latest = {}",
+        legacy.latest_version
     );
-    Ok(manifest)
+    Ok(ManifestV2::from_legacy(legacy))
 }
 
 /// Compare two version strings using semver
@@ -485,6 +718,52 @@ impl SelfUpdater {
         )
     }
 
+    /// Evaluate all platform and manifest blockers upfront before offering an
+    /// automatic self-update. Returns `None` when self-update is permitted.
+    pub fn evaluate_blocker(&self, artifact: Option<&PlatformArtifact>) -> Option<String> {
+        let Some(artifact) = artifact else {
+            return Some(missing_artifact_message());
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Some(hint) = self.install_kind.update_hint() {
+            return Some(hint.to_string());
+        }
+
+        match &artifact.sha256 {
+            Some(value)
+                if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+            Some(_) => return Some("Update manifest has an invalid SHA-256".to_string()),
+            None => return Some("Update manifest is missing SHA-256".to_string()),
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(required) = artifact.min_helper_version {
+            let installed = crate::capture::linux_helper::installed_helper_version();
+            if let Err(message) =
+                crate::capture::linux_helper::require_helper_version(required, installed)
+            {
+                let message = match &artifact.helper_sha256 {
+                    Some(hash) => format!("{message}\n\nOfficial helper SHA-256: {hash}"),
+                    None => message,
+                };
+                return Some(message);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(blocker) = bundle_update_blocker() {
+            return Some(blocker);
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(blocker) = linux_gui_update_blocker() {
+            return Some(blocker);
+        }
+
+        None
+    }
+
     /// Start downloading the update in a background thread.
     ///
     /// The manifest is vetted on every platform so a malformed or unsigned
@@ -497,76 +776,18 @@ impl SelfUpdater {
     /// and refuses a GUI that requires a newer capture helper until that helper
     /// has been upgraded and rechecked.
     pub fn start_download(&self, artifact: Option<PlatformArtifact>) {
-        let Some(artifact) = artifact else {
-            *self.state.lock().unwrap() = SelfUpdateState::Failed(missing_artifact_message());
-            return;
-        };
-
-        // Linux: a package-managed or unrecognized install must never replace
-        // itself from upstream. This is a policy gate, not a privilege check.
-        #[cfg(target_os = "linux")]
-        if let Some(hint) = self.install_kind.update_hint() {
-            *self.state.lock().unwrap() = SelfUpdateState::Failed(hint.to_string());
+        if let Some(blocker) = self.evaluate_blocker(artifact.as_ref()) {
+            *self.state.lock().unwrap() = SelfUpdateState::Failed(blocker);
             return;
         }
-
-        #[cfg(target_os = "linux")]
-        let helper_sha256 = artifact.helper_sha256.clone();
+        let artifact = artifact.expect("evaluate_blocker guarantees artifact is Some");
         let download_url = artifact.download_url;
-        let expected_sha256 = match artifact.sha256 {
-            Some(value)
-                if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-            {
-                value
-            }
-            Some(_) => {
-                *self.state.lock().unwrap() =
-                    SelfUpdateState::Failed("Update manifest has an invalid SHA-256".to_string());
-                return;
-            }
-            None => {
-                *self.state.lock().unwrap() =
-                    SelfUpdateState::Failed("Update manifest is missing SHA-256".to_string());
-                return;
-            }
-        };
-
-        // Linux: never replace the GUI with one that needs a newer capture
-        // helper. The user must upgrade the helper first and retry; silently
-        // landing in incompatible capture is not an option.
-        #[cfg(target_os = "linux")]
-        if let Some(required) = artifact.min_helper_version {
-            let installed = crate::capture::linux_helper::installed_helper_version();
-            if let Err(message) =
-                crate::capture::linux_helper::require_helper_version(required, installed)
-            {
-                let message = match helper_sha256 {
-                    Some(hash) => format!("{message}\n\nOfficial helper SHA-256: {hash}"),
-                    None => message,
-                };
-                *self.state.lock().unwrap() = SelfUpdateState::Failed(message);
-                return;
-            }
-        }
+        let expected_sha256 = artifact
+            .sha256
+            .expect("evaluate_blocker guarantees sha256 is Some");
 
         let state = Arc::clone(&self.state);
         let new_exe_path = Arc::clone(&self.new_exe_path);
-
-        // macOS ships only the .app bundle, so a loose or unwritable install
-        // has nothing it can swap itself into. Checked after the manifest so a
-        // malformed entry is still reported the same way everywhere, but before
-        // the download.
-        #[cfg(target_os = "macos")]
-        if let Some(blocker) = bundle_update_blocker() {
-            *state.lock().unwrap() = SelfUpdateState::Failed(blocker);
-            return;
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(blocker) = linux_gui_update_blocker() {
-            *state.lock().unwrap() = SelfUpdateState::Failed(blocker);
-            return;
-        }
 
         *state.lock().unwrap() = SelfUpdateState::Downloading(DownloadProgress {
             downloaded: 0,
@@ -1929,5 +2150,107 @@ mod tests {
         cleanup_linux_exe(&current);
 
         assert!(old.exists(), "another version's success is not this one's");
+    }
+
+    fn sample_manifest_v2() -> ManifestV2 {
+        ManifestV2 {
+            schema: 2,
+            latest: ManifestTarget {
+                version: "0.24.0".to_string(),
+                requires_epoch: 1,
+                artifacts: ManifestArtifacts {
+                    download_url: "https://example.com/v0.24.0/RealmHound.exe".to_string(),
+                    sha256: Some("a".repeat(64)),
+                    ..Default::default()
+                },
+            },
+            steps: vec![StepEntry {
+                from_epoch: 0,
+                to_epoch: 1,
+                version: "0.23.1".to_string(),
+                artifacts: ManifestArtifacts {
+                    download_url: "https://example.com/v0.23.1/RealmHound.exe".to_string(),
+                    sha256: Some("b".repeat(64)),
+                    ..Default::default()
+                },
+            }],
+            releases: vec![
+                Release {
+                    version: "0.24.0".to_string(),
+                    date: "2026-09-01".to_string(),
+                    changes: vec!["Retirement release".to_string()],
+                },
+                Release {
+                    version: "0.23.1".to_string(),
+                    date: "2026-06-15".to_string(),
+                    changes: vec!["Bridge patch".to_string()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn route_manifest_v2_offers_latest_when_local_epoch_sufficient() {
+        let manifest = sample_manifest_v2();
+        let state = route_manifest_v2(&manifest, "0.23.0", 1, None);
+        match state {
+            UpdateState::UpdateAvailable { manifest, .. } => {
+                assert_eq!(manifest.latest_version, "0.24.0");
+            }
+            other => panic!("expected UpdateAvailable(0.24.0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn route_manifest_v2_offers_bridge_step_when_step_version_is_newer() {
+        let manifest = sample_manifest_v2();
+        let state = route_manifest_v2(&manifest, "0.23.0", 0, Some(40));
+        match state {
+            UpdateState::UpdateAvailable { manifest, .. } => {
+                assert_eq!(manifest.latest_version, "0.23.1");
+            }
+            other => panic!("expected UpdateAvailable(0.23.1), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn route_manifest_v2_blocks_instead_of_looping_when_already_on_bridge_version() {
+        let manifest = sample_manifest_v2();
+        // Already running 0.23.1 (same as step.version) with local_epoch 0:
+        // step.version > current is false, so it must NOT re-offer 0.23.1;
+        // it must expose BlockedByUpgrade for 0.24.0.
+        let state = route_manifest_v2(&manifest, "0.23.1", 0, Some(65));
+        match state {
+            UpdateState::BlockedByUpgrade {
+                target_version,
+                progress,
+            } => {
+                assert_eq!(target_version, "0.24.0");
+                assert_eq!(progress, Some(65));
+            }
+            other => panic!("expected BlockedByUpgrade(0.24.0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn route_manifest_v2_up_to_date_when_on_latest() {
+        let manifest = sample_manifest_v2();
+        assert!(matches!(
+            route_manifest_v2(&manifest, "0.24.0", 1, None),
+            UpdateState::UpToDate
+        ));
+    }
+
+    #[test]
+    fn evaluate_blocker_reports_missing_artifact_and_invalid_sha() {
+        let updater = SelfUpdater::new(InstallKind::OfficialUser);
+        assert!(updater.evaluate_blocker(None).is_some());
+        let bad_sha = PlatformArtifact {
+            download_url: "https://example.com/app".to_string(),
+            sha256: Some("not-a-sha".to_string()),
+            min_helper_version: None,
+            helper_sha256: None,
+        };
+        assert!(updater.evaluate_blocker(Some(&bad_sha)).is_some());
     }
 }

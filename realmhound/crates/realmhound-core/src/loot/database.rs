@@ -449,7 +449,10 @@ impl LootDatabase {
 
     /// Stamp `rh_meta.compat_epoch` after verifying `user_version == SCHEMA_VERSION`
     /// and zero pending historical repairs, then run `PRAGMA wal_checkpoint(TRUNCATE)`.
-    pub fn stamp_compat_epoch(&mut self, epoch: u32) -> Result<(), crate::compat::CompatStampError> {
+    pub fn stamp_compat_epoch(
+        &mut self,
+        epoch: u32,
+    ) -> Result<(), crate::compat::CompatStampError> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let tx_result = (|| -> Result<(), crate::compat::CompatStampError> {
             self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;

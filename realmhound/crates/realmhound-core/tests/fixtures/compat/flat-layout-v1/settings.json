@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "account": {
+    "account_id": "FIXTURE_ACC_001",
+    "account_name": "FixtureHero",
+    "last_client_seen_unix": 1700000100,
+    "last_client_launch_unix": 1700000200
+  }
+}

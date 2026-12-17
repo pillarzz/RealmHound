@@ -115,7 +115,9 @@ pub fn run_all_account_sweep(
     }
 
     // Prerequisite 1: no pending flat-layout migration.
-    if FlatLayoutMigration::new(local.clone(), roaming.cloned(), credentials.clone()).pending() {
+    if FlatLayoutMigration::new(local.clone(), roaming.cloned(), credentials.clone())
+        .has_pending_flat_sources()
+    {
         return SweepOutcome::Incomplete {
             reason: "flat-layout migration is still pending".to_string(),
             pending_repairs: 0,
@@ -261,11 +263,18 @@ fn verify_active_account_stamped(
     let mut abandoned = 0usize;
 
     if combat_path.exists() {
-        let combat = CombatDatabase::open_reader_at(&combat_path)
-            .map_err(|err| (format!("failed to read active combat DB for {key}: {err}"), 0))?;
-        let pending = combat
-            .pending_work()
-            .map_err(|err| (format!("failed to query active combat pending work: {err}"), 0))?;
+        let combat = CombatDatabase::open_reader_at(&combat_path).map_err(|err| {
+            (
+                format!("failed to read active combat DB for {key}: {err}"),
+                0,
+            )
+        })?;
+        let pending = combat.pending_work().map_err(|err| {
+            (
+                format!("failed to query active combat pending work: {err}"),
+                0,
+            )
+        })?;
         abandoned += pending.abandoned_repairs;
         let epoch = combat
             .read_compat_epoch()
@@ -281,9 +290,12 @@ fn verify_active_account_stamped(
     if loot_path.exists() {
         let loot = LootDatabase::open_reader_at(&loot_path)
             .map_err(|err| (format!("failed to read active loot DB for {key}: {err}"), 0))?;
-        let pending = loot
-            .pending_work()
-            .map_err(|err| (format!("failed to query active loot pending work: {err}"), 0))?;
+        let pending = loot.pending_work().map_err(|err| {
+            (
+                format!("failed to query active loot pending work: {err}"),
+                0,
+            )
+        })?;
         abandoned += pending.abandoned_repairs;
         let epoch = loot
             .read_compat_epoch()
@@ -324,11 +336,8 @@ fn sweep_single_account(
 
     let mut combat_db = if combat_exists {
         Some(
-            CombatDatabase::open_writer_with_loot(
-                combat_path,
-                loot_exists.then_some(loot_path),
-            )
-            .map_err(|err| (format!("failed to open combat DB for {key}: {err}"), 0))?,
+            CombatDatabase::open_writer_with_loot(combat_path, loot_exists.then_some(loot_path))
+                .map_err(|err| (format!("failed to open combat DB for {key}: {err}"), 0))?,
         )
     } else {
         None
@@ -525,20 +534,41 @@ mod tests {
     use chrono::Utc;
     use tempfile::TempDir;
 
-    fn load_minimal_assets() {
-        let manager = crate::assets::get_asset_manager();
-        if manager.is_loaded() {
-            return;
+    struct TestAssetsGuard {
+        _dir: TempDir,
+        previous_dir: Option<std::path::PathBuf>,
+    }
+
+    impl TestAssetsGuard {
+        fn load_if_needed() -> Option<Self> {
+            let manager = crate::assets::get_asset_manager();
+            if manager.is_loaded() {
+                return None;
+            }
+            let dir = TempDir::new().unwrap();
+            let previous_dir = manager.assets_dir();
+            std::fs::write(
+                dir.path().join("ObjectID.list"),
+                "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
+            )
+            .unwrap();
+            manager.set_assets_dir(dir.path());
+            assert!(manager.try_load());
+            Some(Self {
+                _dir: dir,
+                previous_dir,
+            })
         }
-        let dir = TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("ObjectID.list"),
-            "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
-        )
-        .unwrap();
-        manager.set_assets_dir(dir.path());
-        assert!(manager.try_load());
-        // Leak TempDir path? No, try_load already parsed ObjectID.list into memory.
+    }
+
+    impl Drop for TestAssetsGuard {
+        fn drop(&mut self) {
+            crate::assets::get_asset_manager().set_assets_dir(
+                self.previous_dir
+                    .clone()
+                    .unwrap_or_else(|| self._dir.path().join("unloaded")),
+            );
+        }
     }
 
     #[test]
@@ -586,7 +616,7 @@ mod tests {
 
     #[test]
     fn poison_row_is_abandoned_after_retry_cap_and_sweep_stamps_all_accounts() {
-        load_minimal_assets();
+        let _assets = TestAssetsGuard::load_if_needed();
         let dir = TempDir::new().unwrap();
         let local = StorageRoot::from_path(dir.path()).unwrap();
         let creds = Arc::new(InMemoryCredentialStore::default());

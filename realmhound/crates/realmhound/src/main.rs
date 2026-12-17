@@ -613,7 +613,9 @@ impl RootApp {
                 Box::new(BoundedApp::recovery(message))
             }
             StartupLaunch::NeedsBridge { found_epoch } => {
-                info!("[STARTUP] Existing data at compat epoch {found_epoch} requires bridge release");
+                info!(
+                    "[STARTUP] Existing data at compat epoch {found_epoch} requires bridge release"
+                );
                 Box::new(BoundedApp::needs_bridge(found_epoch, None))
             }
         };
@@ -1329,12 +1331,7 @@ impl eframe::App for BoundedApp {
         });
 
         // Keep repainting while discovery or bridge download is active.
-        if self.discovery.is_some()
-            || self
-                .bridge
-                .as_ref()
-                .is_some_and(|b| b.updater.is_busy())
-        {
+        if self.discovery.is_some() || self.bridge.as_ref().is_some_and(|b| b.updater.is_busy()) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

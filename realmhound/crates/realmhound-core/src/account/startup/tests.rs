@@ -739,7 +739,10 @@ fn fresh_install_with_logs_and_quarantine_does_not_trigger_needs_bridge() {
     let outcome = StartupResolver::new(root.clone(), None, credentials)
         .with_min_supported_epoch(1)
         .resolve_startup();
-    assert!(matches!(outcome.resolution, StartupResolution::Discovery(_)));
+    assert!(matches!(
+        outcome.resolution,
+        StartupResolution::Discovery(_)
+    ));
 }
 
 /// Source guard: this test file never resolves a real local data directory or a

@@ -4200,7 +4200,10 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), v1);
 
         // Future version is rejected cleanly instead of silently downgrading.
-        let future = format!(r#"{{"version": {}, "compat_epoch": 2}}"#, SETTINGS_VERSION + 1);
+        let future = format!(
+            r#"{{"version": {}, "compat_epoch": 2}}"#,
+            SETTINGS_VERSION + 1
+        );
         std::fs::write(&path, &future).unwrap();
         assert!(matches!(
             Settings::load_explicit(&path),

@@ -111,8 +111,7 @@ pub fn check_db_compat_epoch(
 ) -> Result<Option<u32>, CompatDbError> {
     conn.execute_batch("BEGIN DEFERRED")?;
     let result = (|| {
-        let user_version: i32 =
-            conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let has_tables: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
             [],
@@ -147,11 +146,9 @@ pub fn read_rh_meta_epoch(conn: &rusqlite::Connection) -> rusqlite::Result<u32> 
         return Ok(0);
     }
     let epoch: Option<i64> = conn
-        .query_row(
-            "SELECT compat_epoch FROM rh_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT compat_epoch FROM rh_meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
         .ok();
     Ok(epoch.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
 }
@@ -389,7 +386,9 @@ mod tests {
         fs::write(local.path().join("logs/realmhound.log"), "started").unwrap();
         fs::create_dir_all(local.path().join("quarantine/legacy-unassigned")).unwrap();
         fs::write(
-            local.path().join("quarantine/legacy-unassigned/loot_history.db"),
+            local
+                .path()
+                .join("quarantine/legacy-unassigned/loot_history.db"),
             "old",
         )
         .unwrap();
@@ -414,10 +413,7 @@ mod tests {
             DataState::NeedsBridge { found: 0 }
         );
         // At MIN_SUPPORTED_EPOCH = 0, still Supported(0).
-        assert_eq!(
-            classify(&local, Some(&roaming)),
-            DataState::Supported(0)
-        );
+        assert_eq!(classify(&local, Some(&roaming)), DataState::Supported(0));
     }
 
     #[test]

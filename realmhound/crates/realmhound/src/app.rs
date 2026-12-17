@@ -8686,8 +8686,9 @@ impl RealmHoundApp {
             return;
         }
 
-        let already_stamped = realmhound_core::compat::read_local_epoch(self.account.storage_root())
-            >= realmhound_core::compat::CURRENT_EPOCH;
+        let already_stamped =
+            realmhound_core::compat::read_local_epoch(self.account.storage_root())
+                >= realmhound_core::compat::CURRENT_EPOCH;
         if !already_stamped
             && self.compat_sweep_done_rx.is_none()
             && realmhound_core::assets::get_asset_manager().is_loaded()

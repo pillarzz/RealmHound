@@ -256,7 +256,8 @@ pub fn route_manifest_v2(
         compare_versions(current_version, &manifest.latest.version) == Ordering::Less;
 
     if local_epoch >= manifest.latest.requires_epoch && latest_is_newer {
-        let vm = manifest.to_version_manifest_for(&manifest.latest.version, &manifest.latest.artifacts);
+        let vm =
+            manifest.to_version_manifest_for(&manifest.latest.version, &manifest.latest.artifacts);
         let new_releases = get_releases_since(&vm, current_version);
         return UpdateState::UpdateAvailable {
             manifest: vm,

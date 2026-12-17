@@ -310,6 +310,10 @@ mod tests {
             reg.dungeon_from_key_name("Cursed Snake Pit Key"),
             Some("Snake Pit".to_string())
         );
+        assert_eq!(
+            reg.dungeon_from_key_name("Primordial Cavern Key"),
+            Some("Primordial Cavern".to_string())
+        );
     }
 
     #[test]

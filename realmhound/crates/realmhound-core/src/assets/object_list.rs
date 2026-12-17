@@ -1095,6 +1095,11 @@ pub struct AbilityEffects {
     pub normal_bursts: Vec<ProjectileBurstEffect>,
     /// Additional typed effects (damage/heal/buff/mobility) for the readout.
     pub effects: Vec<AbilityEffect>,
+    /// External object types referenced by this item's `BulletCreate`
+    /// activations (`<Activate type="0x...">BulletCreate</Activate>`). Shots
+    /// whose packet names one of these containers (Midnight Star's afterimage
+    /// proc items, for example) still belong to this ability item.
+    pub bullet_create_children: Vec<i32>,
 }
 
 impl AbilityEffects {
@@ -2937,6 +2942,19 @@ impl ObjectList {
                             in_switch_ability_block,
                         ));
                     } else if in_activate && text.as_ref() == "BulletCreate" {
+                        // Record the external container item this activation
+                        // creates even when the entry is hidden from the
+                        // tooltip (Midnight Star's afterimages), so hits from
+                        // it can still be attributed to this ability.
+                        if !in_switch_ability_block {
+                            if let Some(ext) =
+                                pending_attrs.get("type").and_then(|t| parse_hex_type(t))
+                            {
+                                if !current_ability.bullet_create_children.contains(&ext) {
+                                    current_ability.bullet_create_children.push(ext);
+                                }
+                            }
+                        }
                         // `ignoreOnTooltip` hides the line from the in-game
                         // tooltip, not the effect: sigils mark their real
                         // damage bursts with it, so only skip it for items
@@ -3227,7 +3245,10 @@ impl ObjectList {
                                 if let Some(skin) = current_pet_skin_unlock.take() {
                                     pet_skin_map.insert(type_id, skin);
                                 }
-                                if current_ability.has_readout() || current_ability.applies_hex {
+                                if current_ability.has_readout()
+                                    || current_ability.applies_hex
+                                    || !current_ability.bullet_create_children.is_empty()
+                                {
                                     ability_map
                                         .insert(type_id, std::mem::take(&mut current_ability));
                                 }
@@ -5677,6 +5698,72 @@ mod tests {
         // The switch's LethalStrike is also exposed on the object, which is what
         // the tracker snapshots at shoot time.
         assert!(list.get(0x7b73).and_then(|o| o.lethal_strike).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_bullet_create_children_are_recorded_for_attribution() {
+        let mut list = ObjectList::new();
+        let projectile = |min_damage, max_damage| Projectile {
+            min_damage,
+            max_damage,
+            armor_piercing: false,
+            slot_type: 7,
+            display_id: None,
+            ignore_on_tooltip: false,
+        };
+        let mut star = weapon_shell(0x900, "Midnight Test Star");
+        star.projectiles = vec![projectile(400, 500)];
+        let mut main_proj = weapon_shell(0x901, "Midnight Test Star Main");
+        main_proj.projectiles = vec![projectile(400, 500)];
+        let mut afterimage = weapon_shell(0x902, "Midnight Test Star Afterimage");
+        afterimage.projectiles = vec![projectile(400, 500)];
+        list.insert_asset(0x900, star);
+        list.insert_asset(0x901, main_proj);
+        list.insert_asset(0x902, afterimage);
+
+        let xml = r#"<Objects>
+  <Object type="0x900" id="Midnight Test Star">
+    <Class>Equipment</Class>
+    <Projectile>
+      <MinDamage>400</MinDamage>
+      <MaxDamage>500</MaxDamage>
+    </Projectile>
+    <Ability name="Normal Ability">
+      <Activate numShots="1" type="0x901" scalingStat="SPD" statModScalingMin="65" statModDamage="12">BulletCreate</Activate>
+      <Activate ignoreOnTooltip="true" numShots="1" type="0x902" scalingStat="SPD" statModScalingMin="65" statModDamage="12">BulletCreate</Activate>
+    </Ability>
+  </Object>
+  <Object type="0x901" id="Midnight Test Star Main">
+    <Class>Equipment</Class>
+    <Projectile>
+      <MinDamage>400</MinDamage>
+      <MaxDamage>500</MaxDamage>
+    </Projectile>
+  </Object>
+  <Object type="0x902" id="Midnight Test Star Afterimage">
+    <Class>Equipment</Class>
+    <Projectile>
+      <MinDamage>400</MinDamage>
+      <MaxDamage>500</MaxDamage>
+    </Projectile>
+  </Object>
+</Objects>"#;
+        let dir = std::env::temp_dir().join(format!("rh_star_children_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("equip.xml");
+        std::fs::write(&path, xml).unwrap();
+        list.merge_equipment_xml(&path).unwrap();
+
+        let eff = list.ability_effects(0x900).expect("ability effects");
+        assert_eq!(eff.bullet_create_children, vec![0x901, 0x902]);
+        assert_eq!(
+            eff.normal_bursts.len(),
+            1,
+            "the hidden afterimage stays out of the readout"
+        );
+        assert_eq!(eff.normal_bursts[0].min_damage as i32, 400);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

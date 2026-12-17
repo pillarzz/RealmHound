@@ -4052,6 +4052,19 @@ impl AssetManager {
             .and_then(|list| list.ability_effects(id).cloned())
     }
 
+    /// Whether `child_id` is an external `BulletCreate` container item created
+    /// by `ability_id`'s activations (Midnight Star's afterimage proc items,
+    /// for example). Checks under the read lock without cloning the effects.
+    pub fn is_bullet_create_child(&self, ability_id: i32, child_id: i32) -> bool {
+        self.try_load();
+        self.objects
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|list| list.ability_effects(ability_id))
+            .is_some_and(|fx| fx.bullet_create_children.contains(&child_id))
+    }
+
     /// How long after its activation an ability can still own a bulletless
     /// `DamagePacket`, from the effect it declares in equip.xml (`DamageNova`
     /// waves, a poison's tick duration, a hex detonation). `None` when the item

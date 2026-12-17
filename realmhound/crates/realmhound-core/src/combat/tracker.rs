@@ -983,6 +983,21 @@ fn activation_claims_packet(use_: &LocalAbilityUse, time_ms: i64) -> bool {
         .is_some_and(|window| time_ms >= use_.time_ms && time_ms <= use_.time_ms + window)
 }
 
+/// Resolve a shot's reported firing item to the equipped ability it belongs
+/// to. Most ability shots name the ability itself; some name an external
+/// `BulletCreate` container item (Midnight Star's afterimage proc items).
+fn ability_owner(ability_item: i32, fired_item: i32) -> Option<i32> {
+    if ability_item < 0 || fired_item < 0 {
+        return None;
+    }
+    if ability_item == fired_item {
+        return Some(ability_item);
+    }
+    get_asset_manager()
+        .is_bullet_create_child(ability_item, fired_item)
+        .then_some(ability_item)
+}
+
 /// What produced one bulletless `DamagePacket` the server credited to the local
 /// player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4284,8 +4299,11 @@ impl CombatTracker {
         // through here. Detecting it up front keeps the ability's damage out of
         // the weapon breakdown, which would otherwise read as a weapon row named
         // after the ability.
-        let ability_item = if weapon_id >= 0 && weapon_id == local_equipment[ABILITY_SLOT] {
-            Some(weapon_id)
+        let ability_item = if weapon_id >= 0
+            && !(weapon_id == local_equipment[WEAPON_SLOT]
+                && weapon_id != local_equipment[ABILITY_SLOT])
+        {
+            ability_owner(local_equipment[ABILITY_SLOT], weapon_id)
         } else {
             None
         };
@@ -4469,6 +4487,13 @@ impl CombatTracker {
         None
     }
 
+    /// The equipped ability item that owns `fired_item`: the ability itself or
+    /// one of the external `BulletCreate` containers it creates.
+    fn ability_item_for_shot(&self, fired_item: i32) -> Option<i32> {
+        let local = self.objects.get(&self.local_object_id)?;
+        ability_owner(local.equipment[ABILITY_SLOT], fired_item)
+    }
+
     /// Snapshot the local player's Lethal Strike state at shoot time: the
     /// equipped cloak's params + effective WIS. `None` unless the ability slot
     /// holds a cloak that grants Lethal Strike and a base Wisdom stat has been
@@ -4567,6 +4592,12 @@ impl CombatTracker {
         // can't be resolved we skip registration so the hit stays SelfPartial
         // rather than claim an exact (possibly wrong) value.
         if owner_id == self.local_object_id && self.local_object_id != 0 {
+            // A shot can name an external container item created by the equipped
+            // ability (Midnight Star's afterimages); attribute it to the ability
+            // itself so its hits still belong to that ability's activation.
+            let attributed_item = self
+                .ability_item_for_shot(container_type)
+                .unwrap_or(container_type);
             // This packet claims these bullet ids for a local server shot, so
             // enforce newest-wins: evict any stale entry for the same id from
             // both maps first, then register only when damage and the AP flag
@@ -4595,7 +4626,7 @@ impl CombatTracker {
                 match resolved {
                     Some(ap) => {
                         self.pending_server_shots
-                            .insert(bid, (damage as i32, ap, container_type));
+                            .insert(bid, (damage as i32, ap, attributed_item));
                         match ls {
                             Some(snapshot) => {
                                 self.pending_server_ls.insert(bid, snapshot);
@@ -11983,6 +12014,147 @@ mod tests {
             p.damage_by_equipment.is_empty(),
             "a spell volley is not the weapon's self-computed damage"
         );
+    }
+
+    #[test]
+    fn midnight_star_afterimage_volley_is_credited_to_the_ability() {
+        // Midnight Star's afterimages are server-fired bullets whose
+        // `ServerPlayerShoot` names the afterimage proc item, not the star
+        // itself. Their hits still belong to the star's activation, otherwise
+        // only the main projectile lands on the ability row.
+        use crate::assets::get_asset_manager;
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        let am = get_asset_manager();
+        if !am.try_load() {
+            eprintln!("skipping: game assets not available");
+            return;
+        }
+        let Some(effects) = am.ability_effects(2326) else {
+            eprintln!("skipping: Midnight Star not in assets");
+            return;
+        };
+        let Some(&afterimage) = effects.bullet_create_children.first() else {
+            panic!("Midnight Star should record its afterimage container items");
+        };
+        assert_eq!(afterimage, 55398, "Midnight Star Proc 80");
+        assert!(am.weapon_projectile(afterimage, 0).is_some());
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Sprite World", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 12_000),
+                    stat(StatType::HP, 12_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![name_stat("You"), stat(StatType::Inventory1, 2326)],
+            ),
+            10,
+        );
+        t.on_use_item(2326, 0.0, 0.0, 0, 100);
+        t.on_ally_shot(1000, 0, 10, 1, 450, afterimage, 0);
+        t.on_local_hit(500, 10, 1000, 1000, 150);
+
+        let acts = t.ability_activations_for(0, 1_000, FightDestination::Boss(500));
+        assert_eq!(acts.len(), 1);
+        assert_eq!(
+            (acts[0].item_id, acts[0].damage, acts[0].hits),
+            (2326, 450, 1),
+            "the afterimage hit belongs to Midnight Star's activation"
+        );
+        let p = &t.fights.get(&500).unwrap().attackers[&1000];
+        assert_eq!((p.damage, p.hits), (450, 1));
+        assert!(
+            p.damage_by_equipment.is_empty(),
+            "the afterimage is ability damage, not a weapon bucket"
+        );
+    }
+
+    #[test]
+    fn midnight_star_afterimage_client_shot_is_credited_to_the_ability() {
+        // The same child-item mapping applies when the client itself fires the
+        // afterimage projectile via PlayerShoot.
+        use crate::assets::get_asset_manager;
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        let am = get_asset_manager();
+        if !am.try_load() {
+            eprintln!("skipping: game assets not available");
+            return;
+        }
+        let Some(effects) = am.ability_effects(2326) else {
+            eprintln!("skipping: Midnight Star not in assets");
+            return;
+        };
+        let Some(&afterimage) = effects.bullet_create_children.first() else {
+            panic!("Midnight Star should record its afterimage container items");
+        };
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Sprite World", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 12_000),
+                    stat(StatType::HP, 12_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    name_stat("You"),
+                    stat(StatType::Attack, 65),
+                    stat(StatType::Speed, 70),
+                    stat(StatType::Inventory1, 2326),
+                ],
+            ),
+            10,
+        );
+        t.on_use_item(2326, 0.0, 0.0, 0, 100);
+        t.on_local_shot(afterimage, -1, 10, 100, 0.0, 0.0, 0.0, 110);
+        assert_eq!(
+            t.pending_shots
+                .get(&10)
+                .expect("shot recorded")
+                .ability_item,
+            Some(2326),
+            "the afterimage shot is attributed to Midnight Star"
+        );
+        t.on_local_hit(500, 10, 1000, 1000, 150);
+
+        let acts = t.ability_activations_for(0, 1_000, FightDestination::Boss(500));
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].item_id, 2326);
+        assert_eq!(acts[0].hits, 1);
+        assert!(acts[0].damage > 0);
+        let p = &t.fights.get(&500).unwrap().attackers[&1000];
+        assert_eq!(p.damage, acts[0].damage);
+        assert!(p.damage_by_equipment.is_empty());
+        assert!(p.damage_by_pattern.is_empty());
     }
 
     #[test]

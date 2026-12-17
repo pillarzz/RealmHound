@@ -1155,6 +1155,7 @@ pub const SEASONAL_NOTIFY_EXCLUDED_IDS: &[i32] = &[
     8813,  // Dimitus
     49743, // Black Blade Ozuchi
     38284, // Crackjaw Gregg
+    39828, // Ice Sculpture (Easy/Hard seasonal dungeon post-boss)
     49718, // Izel the Grand Shaman
     49730, // Nefret the Pharaoh
     49708, // Pirate Queen Ramm
@@ -1166,8 +1167,9 @@ pub const SEASONAL_NOTIFY_EXCLUDED_IDS: &[i32] = &[
 
 /// Curated seasonal/special bosses shown in the "Seasonal and Special bosses"
 /// filter tooltip. One representative sprite id per boss: multi-
-/// variant bosses (Prismimic, Dimitus, The Wanderer, Key Fairy) collapse to a
-/// single row so the catalog is not cluttered with difficulty duplicates.
+/// variant bosses (Prismimic, Dimitus, The Wanderer, Ice Sculpture, Key Fairy)
+/// collapse to a single row so the catalog is not cluttered with difficulty
+/// duplicates.
 const SPECIAL_BOSS_CATALOG: &[(i32, &str)] = &[
     (44020, "The Glitch"),
     (42371, "Jotunn"),
@@ -1175,6 +1177,7 @@ const SPECIAL_BOSS_CATALOG: &[(i32, &str)] = &[
     (38282, "Pitchfork Pete"),
     (38283, "Sticky Fudgefoot"),
     (38284, "Crackjaw Gregg"),
+    (39828, "Ice Sculpture"),
     (19247, "Prismimic"),
     (19233, "Keyper Towers"),
     (8813, "Dimitus"),
@@ -1394,6 +1397,23 @@ mod tests {
             Some("Oryx's Chamber")
         );
         assert_eq!(dungeon_for_mark_name("Concentrated Soul Fire"), None);
+    }
+
+    #[test]
+    fn ice_sculpture_classifies_as_seasonal_special_boss() {
+        // Easy Ice Sculpture spawns in Adept dungeons and Hard in Exaltation
+        // dungeons; both stay in the Seasonal and Special bosses category.
+        for (dungeon, boss_type) in [("Fungal Cavern", 0x9b94), ("The Shatters", 0x9bac)] {
+            assert_eq!(
+                boss_group(dungeon, boss_type, "Ice Sculpture"),
+                Some(BossGroup::SeasonalEncounter),
+                "{dungeon} Ice Sculpture"
+            );
+        }
+        assert_eq!(
+            boss_group("The Shatters", 29039, "The Forgotten King"),
+            Some(BossGroup::Exaltation)
+        );
     }
 
     #[test]

@@ -145,6 +145,7 @@ pub struct DungeonStats {
     pub parasite_chambers: i32,
     pub pirate_cave: i32,
     pub plagued_nest: i32,
+    pub primordial_cavern: i32,
     pub puppet_masters_encore: i32,
     pub puppet_masters_theatre: i32,
     pub queen_bunny_chamber: i32,
@@ -364,6 +365,7 @@ define_pcstats! {
         150 => dungeons.legacy_the_crawling_depths,
         151 => dungeons.legacy_woodland_labyrinth,
         159 => dungeons.ivory_wyvern_portal,
+        139 => dungeons.primordial_cavern,
         98 => dungeons.white_snake_invasion_i,
         99 => dungeons.white_snake_invasion_ii,
         100 => dungeons.white_snake_invasion_iii,
@@ -453,7 +455,10 @@ define_pcstats! {
         // to the stat enum after their low bit slots and are appended at the
         // end, Shaitan first. Reading them in numeric position shifts every
         // following legacy value by one, which mislabels the whole block.
-        136, 144, 145, 146, 147, 148, 149, 150, 151, 159, 137, 138,
+        // Newer stats appended to the enum since then follow at the very end;
+        // Primordial Cavern (139) uses an earlier unused bit slot and comes
+        // after both.
+        136, 144, 145, 146, 147, 148, 149, 150, 151, 159, 137, 138, 139,
     ]
 }
 
@@ -1021,5 +1026,34 @@ mod tests {
         assert_eq!(dungeons.ivory_wyvern_portal, 55);
         assert_eq!(dungeons.legacy_lair_of_shaitan, 21);
         assert_eq!(dungeons.legacy_the_shatters, 9);
+    }
+
+    #[test]
+    fn test_primordial_cavern_is_read_after_legacy_appended_block() {
+        let mut bytes = vec![1u8, 0, 0, 0];
+        let mut bitfield = vec![0u8; PCSTATS_BITFIELD_BYTES];
+        for bit in [136usize, 137, 138, 139, 144, 155, 156, 157, 158, 159] {
+            bitfield[bit / 8] |= 1 << (bit % 8);
+        }
+        bytes.extend_from_slice(&bitfield);
+        // READ_ORDER: neo wormholes (155..=158), legacy ascending block
+        // (136, 144, 159), appended legacy (137, 138), then Primordial (139).
+        for v in [2u32, 3, 4, 6, 5, 9, 55, 21, 9, 24] {
+            bytes.extend_from_slice(&compressed_2byte(v));
+        }
+
+        let s = encode_six_bit(&bytes);
+        let dungeons = decode_pcstats(&s).expect("should decode").dungeons;
+
+        assert_eq!(dungeons.neo_malogia, 2);
+        assert_eq!(dungeons.neo_untaris, 3);
+        assert_eq!(dungeons.neo_forax, 4);
+        assert_eq!(dungeons.neo_katalund, 6);
+        assert_eq!(dungeons.legacy_pirate_cave, 5);
+        assert_eq!(dungeons.legacy_forest_maze, 9);
+        assert_eq!(dungeons.ivory_wyvern_portal, 55);
+        assert_eq!(dungeons.legacy_lair_of_shaitan, 21);
+        assert_eq!(dungeons.legacy_the_shatters, 9);
+        assert_eq!(dungeons.primordial_cavern, 24);
     }
 }

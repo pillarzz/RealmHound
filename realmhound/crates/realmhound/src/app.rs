@@ -1932,6 +1932,8 @@ impl RealmHoundApp {
         if feed_new {
             self.live_feed_panel
                 .set_learned_mod_sets(snap.feed.learned_mod_sets.clone());
+            self.live_feed_panel
+                .set_learned_event_tags(snap.feed.learned_event_tags.clone());
         }
         if live_new || feed_new {
             // Replay both domains in observation order, so a recovered row sees

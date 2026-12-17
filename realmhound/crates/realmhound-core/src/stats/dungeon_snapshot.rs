@@ -275,6 +275,7 @@ fn add_dungeon_stats(target: &mut DungeonStats, source: &DungeonStats) {
     target.parasite_chambers += source.parasite_chambers;
     target.pirate_cave += source.pirate_cave;
     target.plagued_nest += source.plagued_nest;
+    target.primordial_cavern += source.primordial_cavern;
     target.puppet_masters_encore += source.puppet_masters_encore;
     target.puppet_masters_theatre += source.puppet_masters_theatre;
     target.queen_bunny_chamber += source.queen_bunny_chamber;

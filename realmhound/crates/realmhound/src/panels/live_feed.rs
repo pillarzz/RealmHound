@@ -696,6 +696,22 @@ pub(crate) const NEXUS_ORIGIN_WINDOW: std::time::Duration = std::time::Duration:
 /// mid-session is recognized a few runs in, so a handful of spawns is enough.
 const MAX_LEARN_EVENT_MOD_SETS: usize = 10;
 
+/// How long a learned event-mod tag stays removed from callouts without
+/// contradicting dungeon data (two weeks).
+pub const EVENT_MOD_TAG_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+/// A modifier identified as applied by an event to a dungeon, with the time it
+/// was removed from callouts (used for the two-week expiry).
+#[derive(Debug, Clone)]
+pub struct EventModTag {
+    pub token: String,
+    pub removed_at: std::time::Instant,
+}
+
+/// Active learned event-mod tags per dungeon.
+pub type EventModTagsByDungeon = std::collections::HashMap<String, Vec<EventModTag>>;
+
 /// Whether two modifier tokens name the same mod (wire ids vary by separators).
 fn same_modifier(a: &str, b: &str) -> bool {
     realmhound_core::dungeon_modifiers::canonical(a)
@@ -750,6 +766,86 @@ pub(crate) fn select_learned_mods(
             .any(|set| set.len() == 1 && same_modifier(&set[0], modifier))
     });
     candidates
+}
+
+/// Learn and expire the event-mod tags for one new dungeon instance.
+///
+/// Active tags are returned to normal callouts when this instance spawns
+/// without a previously identified guaranteed mod (the event ended), or once
+/// they are older than [`EVENT_MOD_TAG_MAX_AGE`]. On expiry the learning
+/// history is cleared too, so stale event runs cannot immediately re-tag the
+/// same mod.
+pub(crate) fn remember_dungeon_mods_tracked(
+    sets_by_dungeon: &mut std::collections::HashMap<String, Vec<Vec<String>>>,
+    tags_by_dungeon: &mut EventModTagsByDungeon,
+    dungeon: &str,
+    modifier_tokens: &[String],
+    now: std::time::Instant,
+    learn_enabled: bool,
+    runs: usize,
+) {
+    let skip_learning;
+    {
+        let tags = tags_by_dungeon.entry(dungeon.to_string()).or_default();
+        let before = tags.len();
+        tags.retain(|tag| now.saturating_duration_since(tag.removed_at) <= EVENT_MOD_TAG_MAX_AGE);
+        let expired = tags.len() != before;
+        if expired {
+            tags.clear();
+            if let Some(sets) = sets_by_dungeon.get_mut(dungeon) {
+                sets.clear();
+            }
+        }
+        let ended = tags.iter().any(|tag| {
+            !modifier_tokens
+                .iter()
+                .any(|token| same_modifier(token, &tag.token))
+        });
+        if ended {
+            tags.clear();
+            if let Some(sets) = sets_by_dungeon.get_mut(dungeon) {
+                sets.clear();
+            }
+        }
+        skip_learning = expired || ended;
+    }
+    remember_dungeon_mods(sets_by_dungeon, dungeon, modifier_tokens);
+    if learn_enabled && !skip_learning {
+        let learned = select_learned_mods(true, runs.max(1), sets_by_dungeon, dungeon);
+        if !learned.is_empty() {
+            let tags = tags_by_dungeon.entry(dungeon.to_string()).or_default();
+            for token in learned {
+                if !tags.iter().any(|tag| same_modifier(&tag.token, &token)) {
+                    tags.push(EventModTag {
+                        token,
+                        removed_at: now,
+                    });
+                }
+            }
+        }
+    }
+    if tags_by_dungeon.get(dungeon).is_some_and(Vec::is_empty) {
+        tags_by_dungeon.remove(dungeon);
+    }
+}
+
+/// Event-mod tags for `dungeon` that are still active at `now`.
+pub(crate) fn active_event_mods(
+    tags_by_dungeon: &EventModTagsByDungeon,
+    dungeon: &str,
+    now: std::time::Instant,
+) -> Vec<String> {
+    tags_by_dungeon
+        .get(dungeon)
+        .map(|tags| {
+            tags.iter()
+                .filter(|tag| {
+                    now.saturating_duration_since(tag.removed_at) <= EVENT_MOD_TAG_MAX_AGE
+                })
+                .map(|tag| tag.token.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a MapInfo map name is a hub space whose portals are Nexus portals:
@@ -1129,6 +1225,9 @@ pub struct LiveFeedPanel {
     /// applies to every instance of a dungeon during an event, which the game
     /// files cannot mark (see `EVENT_PRESET_MODS`).
     dungeon_mod_sets: HashMap<String, Vec<Vec<String>>>,
+    /// Learned event-mod tags currently removed from callouts, keyed by the
+    /// dungeon's display name with the time each was removed.
+    dungeon_event_tags: EventModTagsByDungeon,
     /// How the realm a dungeon was entered from is named. Mirrors
     /// `Settings.live_feed.realm_status`.
     realm_status: realmhound_core::settings::RealmStatusMode,
@@ -1288,6 +1387,7 @@ impl LiveFeedPanel {
             learn_event_mods: true,
             learn_event_mods_runs: realmhound_core::settings::LEARN_EVENT_MOD_RUNS_DEFAULT,
             dungeon_mod_sets: HashMap::new(),
+            dungeon_event_tags: HashMap::new(),
             realm_status: realmhound_core::settings::RealmStatusMode::default(),
             realm_status_threshold: 33,
             nexus_marker: realmhound_core::settings::NexusMarker::None,
@@ -1456,11 +1556,11 @@ impl LiveFeedPanel {
     /// [`LiveFeedSettings::learn_event_mods_runs`]: realmhound_core::settings::LiveFeedSettings::learn_event_mods_runs
     /// [`EVENT_PRESET_MODS`]: realmhound_core::dungeon_modifiers::EVENT_PRESET_MODS
     fn learned_event_mods(&self, dungeon: &str) -> Vec<String> {
-        let runs = self.learn_event_mods_runs.clamp(
-            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
-            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
-        ) as usize;
-        select_learned_mods(self.learn_event_mods, runs, &self.dungeon_mod_sets, dungeon)
+        if !self.learn_event_mods {
+            return Vec::new();
+        }
+        let now = self.event_instant.unwrap_or_else(std::time::Instant::now);
+        active_event_mods(&self.dungeon_event_tags, dungeon, now)
     }
 
     /// Adopt the worker-owned learned modifier sets.
@@ -1472,10 +1572,33 @@ impl LiveFeedPanel {
         self.learned_from_worker = true;
     }
 
+    /// Adopt the worker-owned active event-mod tags.
+    pub fn set_learned_event_tags(&mut self, tags: EventModTagsByDungeon) {
+        self.dungeon_event_tags = tags;
+        self.learned_from_worker = true;
+    }
+
     /// Record a dungeon entry's modifier set locally; the worker's published
     /// set replaces this on the next feed revision.
-    fn remember_dungeon_mods(&mut self, dungeon: &str, modifier_tokens: &[String]) {
-        remember_dungeon_mods(&mut self.dungeon_mod_sets, dungeon, modifier_tokens);
+    fn remember_dungeon_mods(
+        &mut self,
+        dungeon: &str,
+        modifier_tokens: &[String],
+        now: std::time::Instant,
+    ) {
+        let runs = self.learn_event_mods_runs.clamp(
+            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+        ) as usize;
+        remember_dungeon_mods_tracked(
+            &mut self.dungeon_mod_sets,
+            &mut self.dungeon_event_tags,
+            dungeon,
+            modifier_tokens,
+            now,
+            self.learn_event_mods,
+            runs,
+        );
     }
 
     /// Borrow the current dungeon-callout formatting parameters from the panel's
@@ -2848,7 +2971,7 @@ impl LiveFeedPanel {
         // Recognize (and remember) the mods this event applies to every instance
         // of this dungeon, so calls stop advertising a mod nobody rolled.
         if !self.learned_from_worker {
-            self.remember_dungeon_mods(&display_name, modifier_tokens);
+            self.remember_dungeon_mods(&display_name, modifier_tokens, now);
         }
         let learned_event_mods = self.learned_event_mods(&display_name);
         let params = self.dungeon_callout_params(origin_status.as_deref(), &learned_event_mods);
@@ -8177,6 +8300,66 @@ mod tests {
         for seed in [1, 2, 3, 4] {
             panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
         }
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+    }
+
+    #[test]
+    fn learned_event_mods_skip_the_first_natural_instance_then_clear() {
+        let _assets = crate::test_support::modifier_assets();
+        let mut panel = LiveFeedPanel::new();
+        panel.call_event_mods = false;
+
+        for seed in [1, 2, 3] {
+            panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
+        }
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+
+        // The event ends: the natural occurrence alongside a seasonal mod still
+        // omits the learned tag for this run.
+        panel.push_dungeon(
+            4,
+            "Snake Pit",
+            &["GENEROUS".to_string(), "KEYFAIRY".to_string()],
+            None,
+        );
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake keyf"));
+
+        // The next natural instance without the event mod resolves the tag.
+        panel.push_dungeon(5, "Snake Pit", &["KEYFAIRY".to_string()], None);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake keyf"));
+
+        // A later event-mod run is called normally while relearning.
+        panel.push_dungeon(6, "Snake Pit", &["GENEROUS".to_string()], None);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+    }
+
+    #[test]
+    fn learned_event_mods_expire_two_weeks_after_removal() {
+        let _assets = crate::test_support::modifier_assets();
+        let mut panel = LiveFeedPanel::new();
+        panel.call_event_mods = false;
+        let start = std::time::Instant::now();
+        panel.event_instant = Some(start);
+        for seed in [1, 2, 3] {
+            panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
+        }
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+
+        // No new dungeon data arrives for two weeks: the tag expires and the
+        // callout gets the mod back.
+        let later = start + EVENT_MOD_TAG_MAX_AGE + std::time::Duration::from_secs(1);
+        panel.event_instant = Some(later);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        panel.recompute_dungeon_callouts();
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+
+        // A run after expiry is called normally instead of re-learning from the
+        // stale event history.
+        panel.push_dungeon(4, "Snake Pit", &["GENEROUS".to_string()], None);
         assert!(panel.learned_event_mods("Snake Pit").is_empty());
         assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
     }

@@ -466,6 +466,7 @@ pub struct PacketProcessor {
     realm_close_pending: bool,
     portal_anchor: Option<std::time::Instant>,
     learned_mod_sets: std::collections::HashMap<String, Vec<Vec<String>>>,
+    learned_event_tags: crate::panels::live_feed::EventModTagsByDungeon,
     last_learned_fp: Option<i32>,
     portal_spawns: std::collections::HashMap<i32, std::time::Instant>,
     known_appearance: std::collections::HashMap<String, PartyAppearance>,
@@ -622,6 +623,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -741,6 +743,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -812,6 +815,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -1220,6 +1224,7 @@ impl PacketProcessor {
     pub fn feed_context(&self) -> FeedContext {
         let mut feed = self.feed.clone();
         feed.learned_mod_sets = self.learned_mod_sets.clone();
+        feed.learned_event_tags = self.learned_event_tags.clone();
         feed.current.discovery_scope = self.realm_discovery.scope();
         feed.current.discovery_reset_at = self.realm_discovery.reset_at();
         feed.current.discoveries = self.realm_discovery.state();
@@ -1284,10 +1289,39 @@ impl PacketProcessor {
 
     /// Record a dungeon entry's modifier set for learned event mods.
     pub(crate) fn remember_dungeon_mods(&mut self, dungeon: &str, tokens: &[String]) {
-        crate::panels::live_feed::remember_dungeon_mods(
+        self.remember_dungeon_mods_at(dungeon, tokens, std::time::Instant::now());
+    }
+
+    pub(crate) fn remember_dungeon_mods_at(
+        &mut self,
+        dungeon: &str,
+        tokens: &[String],
+        now: std::time::Instant,
+    ) {
+        let (enabled, runs) = self
+            .settings
+            .read()
+            .map(|s| {
+                (
+                    s.live_feed.learn_event_mods,
+                    s.live_feed.learn_event_mods_runs.clamp(
+                        *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+                        *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+                    ) as usize,
+                )
+            })
+            .unwrap_or((
+                false,
+                realmhound_core::settings::LEARN_EVENT_MOD_RUNS_DEFAULT as usize,
+            ));
+        crate::panels::live_feed::remember_dungeon_mods_tracked(
             &mut self.learned_mod_sets,
+            &mut self.learned_event_tags,
             dungeon,
             tokens,
+            now,
+            enabled,
+            runs,
         );
         self.feed.rev = self.feed.rev.wrapping_add(1);
     }
@@ -1303,8 +1337,19 @@ impl PacketProcessor {
         (current.left_from_realm, current.left_from_hub, score)
     }
 
-    /// Event-added modifier tokens learned for `dungeon`.
+    /// Event-added modifier tokens currently removed from callouts for `dungeon`.
     pub fn learned_event_mods(&self, dungeon: &str, enabled: bool, runs: usize) -> Vec<String> {
+        if !enabled {
+            return Vec::new();
+        }
+        let active = crate::panels::live_feed::active_event_mods(
+            &self.learned_event_tags,
+            dungeon,
+            std::time::Instant::now(),
+        );
+        if !active.is_empty() {
+            return active;
+        }
         crate::panels::live_feed::select_learned_mods(
             enabled,
             runs,
@@ -5595,6 +5640,44 @@ mod keyper_tests {
             vec!["m1".to_string()]
         );
         assert!(p.learned_event_mods("Snake Pit", false, 2).is_empty());
+    }
+
+    #[test]
+    fn learned_event_mods_clear_and_expire_worker_side() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            p.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        assert_eq!(
+            p.learned_event_mods("Snake Pit", true, 3),
+            vec!["m1".to_string()]
+        );
+        p.remember_dungeon_mods_at("Snake Pit", &[], start + std::time::Duration::from_secs(1));
+        assert!(p.learned_event_mods("Snake Pit", true, 3).is_empty());
+        p.remember_dungeon_mods_at(
+            "Snake Pit",
+            &["m1".to_string()],
+            start + std::time::Duration::from_secs(2),
+        );
+        assert!(p.learned_event_mods("Snake Pit", true, 3).is_empty());
+
+        let mut q = PacketProcessor::new_for_test(AccountData::new());
+        for _ in 0..3 {
+            q.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        assert_eq!(
+            q.learned_event_mods("Snake Pit", true, 3),
+            vec!["m1".to_string()]
+        );
+        q.remember_dungeon_mods_at(
+            "Snake Pit",
+            &["m1".to_string()],
+            start
+                + crate::panels::live_feed::EVENT_MOD_TAG_MAX_AGE
+                + std::time::Duration::from_secs(1),
+        );
+        assert!(q.learned_event_mods("Snake Pit", true, 3).is_empty());
     }
 
     #[test]

@@ -273,12 +273,9 @@ pub static ALL_DUNGEONS: &[Dungeon] = &[
         name: "Plagued Nest",
         get_count: |s| s.plagued_nest,
     },
-    // Primordial Cavern completions are not mapped in PCStats yet, so it always
-    // reports 0 and is shown untracked until a counter is mapped. See
-    // `dungeon_tracked`.
     Dungeon {
         name: "Primordial Cavern",
-        get_count: |_| 0,
+        get_count: |s| s.primordial_cavern,
     },
     Dungeon {
         name: "Puppet Master's Encore",
@@ -428,11 +425,10 @@ pub const UNTRACKED_DUNGEON_TOOLTIP: &str =
 
 /// Whether RealmHound can read completion counts for this dungeon from PCStats.
 ///
-/// Stromwell's Rift I/II/III and Primordial Cavern are not yet exposed by
-/// PCStats, so they always report 0 completions and are flagged untracked in
-/// the UI.
+/// Stromwell's Rift I/II/III are not yet exposed by PCStats, so they always
+/// report 0 completions and are flagged untracked in the UI.
 pub fn dungeon_tracked(name: &str) -> bool {
-    !name.starts_with("Stromwell's Rift") && name != "Primordial Cavern"
+    !name.starts_with("Stromwell's Rift")
 }
 
 // ============================================================================
@@ -1063,17 +1059,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn primordial_cavern_is_listed_and_untracked() {
+    fn primordial_cavern_is_listed_and_tracked() {
         let dungeon = ALL_DUNGEONS
             .iter()
             .find(|d| d.name == "Primordial Cavern")
             .expect("Primordial Cavern in ALL_DUNGEONS");
-        let stats = DungeonStats::default();
-        assert_eq!((dungeon.get_count)(&stats), 0);
-        assert!(!dungeon_tracked("Primordial Cavern"));
+        let mut stats = DungeonStats::default();
+        stats.primordial_cavern = 7;
+        assert_eq!((dungeon.get_count)(&stats), 7);
+        assert!(dungeon_tracked("Primordial Cavern"));
         assert!(dungeon_tracked("Fungal Cavern"));
         assert!(get_dungeon_list(&stats)
             .iter()
-            .any(|(name, _)| *name == "Primordial Cavern"));
+            .any(|(name, count)| *name == "Primordial Cavern" && *count == 7));
     }
 }

@@ -729,6 +729,9 @@ pub struct FeedContext {
     pub dropped_before_seq: u64,
     /// Modifier sets learned per dungeon (single owner: the worker).
     pub learned_mod_sets: std::collections::HashMap<String, Vec<Vec<String>>>,
+    /// Active learned event-mod tags per dungeon and when each was removed
+    /// from callouts (also worker-owned).
+    pub learned_event_tags: crate::panels::live_feed::EventModTagsByDungeon,
     /// Bumps on every append or learning change.
     pub rev: u64,
 }

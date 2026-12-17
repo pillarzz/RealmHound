@@ -533,6 +533,9 @@ fn into_launch(resolution: StartupResolution) -> StartupLaunch {
         StartupResolution::Recovery(recovery) => {
             StartupLaunch::Recovery(recovery.into_error().to_string())
         }
+        StartupResolution::NeedsBridge { found_epoch } => StartupLaunch::Recovery(format!(
+            "Existing RealmHound data (epoch {found_epoch}) requires a bridge release before upgrading."
+        )),
     }
 }
 

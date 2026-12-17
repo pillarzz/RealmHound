@@ -32,6 +32,7 @@ use super::{
     AccountRegistryEntry, AccountRegistryStore, CredentialStore, ProfileLock, ProfileLockError,
     ProfileManifest, ProfileSchemas, ReconciliationReport, RegistryMode,
 };
+use crate::compat::{classify_with_min_epoch, DataState, MIN_SUPPORTED_EPOCH};
 use crate::settings::{Settings, SettingsLoadError};
 use crate::storage::{load_json, LoadOutcome, StorageError, StorageRoot};
 use crate::vault::AccountData;
@@ -55,7 +56,7 @@ pub struct StartupOutcome {
     pub cleanup_warnings: Vec<String>,
 }
 
-/// The three mutually exclusive ways RealmHound can start.
+/// The mutually exclusive ways RealmHound can start.
 pub enum StartupResolution {
     /// One validated profile is selected and exclusively locked.
     Selected(Box<SelectedStartup>),
@@ -63,6 +64,9 @@ pub enum StartupResolution {
     Discovery(DiscoveryStartup),
     /// A recoverable error prevents opening a profile; the user may retry.
     Recovery(RecoveryStartup),
+    /// Existing data is below [`MIN_SUPPORTED_EPOCH`] and needs a bridge
+    /// release before this version may touch it.
+    NeedsBridge { found_epoch: u32 },
 }
 
 /// A resolved selected-profile startup.
@@ -362,6 +366,8 @@ pub struct StartupResolver {
     /// When set, selected-profile startup waits this long for a contended lock
     /// instead of failing to Recovery (used by a relaunch replacement).
     relaunch_lock_wait: Option<std::time::Duration>,
+    /// Minimum compat epoch required before opening existing data.
+    min_supported_epoch: u32,
 }
 
 impl StartupResolver {
@@ -378,7 +384,14 @@ impl StartupResolver {
             credentials,
             registry_store,
             relaunch_lock_wait: None,
+            min_supported_epoch: MIN_SUPPORTED_EPOCH,
         }
+    }
+
+    /// Override the minimum supported compat epoch (for tests).
+    pub fn with_min_supported_epoch(mut self, epoch: u32) -> Self {
+        self.min_supported_epoch = epoch;
+        self
     }
 
     /// Wait this long for a contended profile lock during selected startup
@@ -418,6 +431,15 @@ impl StartupResolver {
 
     /// [`Self::resolve_startup`] at an explicit time (for tests).
     pub fn resolve_startup_at(&self, now: DateTime<Utc>) -> StartupOutcome {
+        if let DataState::NeedsBridge { found } =
+            classify_with_min_epoch(&self.local, self.roaming.as_ref(), self.min_supported_epoch)
+        {
+            return StartupOutcome {
+                settings: Settings::default(),
+                resolution: StartupResolution::NeedsBridge { found_epoch: found },
+                cleanup_warnings: Vec::new(),
+            };
+        }
         let mut outcome = match self.load_settings() {
             Ok(settings) => StartupOutcome {
                 settings,
@@ -491,11 +513,18 @@ impl StartupResolver {
         Settings::load_explicit(&path).map_err(|error| match error {
             SettingsLoadError::Parse(_) => StartupError::DamagedSettings(error.to_string()),
             SettingsLoadError::Read(_) => StartupError::Storage(error.to_string()),
+            SettingsLoadError::UnsupportedVersion { .. } => StartupError::UnsupportedVersion,
         })
     }
 
     /// Resolve the startup mode at an explicit time (for tests).
     pub fn resolve_at(&self, now: DateTime<Utc>) -> StartupResolution {
+        if let DataState::NeedsBridge { found } =
+            classify_with_min_epoch(&self.local, self.roaming.as_ref(), self.min_supported_epoch)
+        {
+            return StartupResolution::NeedsBridge { found_epoch: found };
+        }
+
         // Reconcile the registry before any account resource opens.
         if let Err(error) = self.registry_store.reconcile() {
             return recovery(StartupError::from_account(error));

@@ -1288,9 +1288,24 @@ impl eframe::App for BoundedApp {
                                 if ui.button("Restart to run bridge release").clicked() {
                                     match bridge.updater.stage_swap() {
                                         Ok(staged) => {
+                                            let exe = staged.exe_path().to_path_buf();
+                                            let launcher = if bridge.updater.install_kind()
+                                                == realmhound_core::install::InstallKind::OfficialUser
+                                            {
+                                                realmhound_core::install::official_launcher_path()
+                                                    .filter(|path| path.is_file())
+                                            } else {
+                                                None
+                                            };
+                                            if launcher.is_none() {
+                                                realmhound_core::update::record_launch_attempt(
+                                                    &exe,
+                                                );
+                                            }
+                                            let launch_target = launcher.unwrap_or(exe);
                                             if let Err(err) =
                                                 realmhound_core::relaunch::spawn_replacement(
-                                                    staged.exe_path(),
+                                                    &launch_target,
                                                     std::process::id(),
                                                 )
                                             {

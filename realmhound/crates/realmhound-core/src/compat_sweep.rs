@@ -100,7 +100,7 @@ pub fn run_all_account_sweep(
             };
         }
     };
-    let mut settings = match Settings::load_explicit(&settings_path) {
+    let settings = match Settings::load_explicit(&settings_path) {
         Ok(settings) => settings,
         Err(err) => {
             return SweepOutcome::Incomplete {
@@ -224,10 +224,20 @@ pub fn run_all_account_sweep(
         emit_progress(&config.progress_tx, accounts_done, total_accounts, 0);
     }
 
-    // All prerequisites passed: persist settings.compat_epoch, then compat.json LAST.
-    settings.version = SETTINGS_VERSION;
-    settings.compat_epoch = CURRENT_EPOCH;
-    if let Err(err) = settings.save_to_root(local) {
+    // All prerequisites passed: reload settings fresh to avoid clobbering
+    // concurrent UI changes, persist settings.compat_epoch, then compat.json LAST.
+    let mut fresh_settings = match Settings::load_explicit(&settings_path) {
+        Ok(settings) => settings,
+        Err(err) => {
+            return SweepOutcome::Incomplete {
+                reason: format!("failed to reload settings before stamping: {err}"),
+                pending_repairs: 0,
+            };
+        }
+    };
+    fresh_settings.version = SETTINGS_VERSION;
+    fresh_settings.compat_epoch = fresh_settings.compat_epoch.max(CURRENT_EPOCH);
+    if let Err(err) = fresh_settings.save_to_root(local) {
         return SweepOutcome::Incomplete {
             reason: format!("failed to persist settings compat_epoch: {err}"),
             pending_repairs: 0,
@@ -379,6 +389,17 @@ fn sweep_single_account(
             .map_err(|err| (format!("loot pending_work failed for {key}: {err}"), 0))?
             .unwrap_or_default();
 
+        let before_combat_fp = combat_db
+            .as_ref()
+            .map(|db| db.repair_progress_fingerprint())
+            .transpose()
+            .map_err(|err| (format!("combat fingerprint failed for {key}: {err}"), 0))?;
+        let before_loot_fp = loot_db
+            .as_ref()
+            .map(|db| db.repair_progress_fingerprint())
+            .transpose()
+            .map_err(|err| (format!("loot fingerprint failed for {key}: {err}"), 0))?;
+
         let total_pending = before_combat.pending_repairs + before_loot.pending_repairs;
         emit_progress(progress_tx, accounts_done, accounts_total, total_pending);
 
@@ -387,15 +408,18 @@ fn sweep_single_account(
         }
 
         let mut made_step = false;
-        let mut saw_error = false;
 
-        // Run loot batch first unless loot is waiting on combat's loot-completion repairs.
+        // Run loot batch only after legacy combat repairs finish and unless loot
+        // is waiting on combat's loot-completion repairs (matching processor.rs).
+        let combat_has_legacy = combat_db
+            .as_ref()
+            .is_some_and(|c| c.has_legacy_repairs().unwrap_or(false));
         if let Some(loot) = loot_db.as_mut() {
             let loot_waiting_on_combat = loot.awaits_combat_completion().unwrap_or(false)
                 && combat_db
                     .as_ref()
                     .is_some_and(|c| !c.loot_completion_repairs_complete().unwrap_or(false));
-            if !loot_waiting_on_combat && !before_loot.is_complete() {
+            if !combat_has_legacy && !loot_waiting_on_combat && !before_loot.is_complete() {
                 match loot.historical_repair_batch_logged(&mut loot_log) {
                     Ok((changed, _pending)) => {
                         made_step |= changed;
@@ -406,7 +430,6 @@ fn sweep_single_account(
                             error = %err,
                             "[COMPAT] Loot repair batch failed during sweep; retry tracked"
                         );
-                        saw_error = true;
                     }
                 }
             }
@@ -430,7 +453,6 @@ fn sweep_single_account(
                             error = %err,
                             "[COMPAT] Combat repair batch failed during sweep; retry tracked"
                         );
-                        saw_error = true;
                     }
                 }
             }
@@ -448,20 +470,33 @@ fn sweep_single_account(
             .transpose()
             .map_err(|err| (format!("loot pending_work failed for {key}: {err}"), 0))?
             .unwrap_or_default();
+        let after_combat_fp = combat_db
+            .as_ref()
+            .map(|db| db.repair_progress_fingerprint())
+            .transpose()
+            .map_err(|err| (format!("combat fingerprint failed for {key}: {err}"), 0))?;
+        let after_loot_fp = loot_db
+            .as_ref()
+            .map(|db| db.repair_progress_fingerprint())
+            .transpose()
+            .map_err(|err| (format!("loot fingerprint failed for {key}: {err}"), 0))?;
 
         let after_pending = after_combat.pending_repairs + after_loot.pending_repairs;
         if combat_seeded && after_pending == 0 {
             break;
         }
 
-        let summary_changed =
-            after_combat != before_combat || after_loot != before_loot || made_step;
-        if !summary_changed && !saw_error {
+        let made_progress = after_combat != before_combat
+            || after_loot != before_loot
+            || after_combat_fp != before_combat_fp
+            || after_loot_fp != before_loot_fp
+            || made_step;
+        if !made_progress {
             stall_rounds += 1;
-            if stall_rounds >= 2 {
+            if stall_rounds >= 3 {
                 return Err((
                     format!(
-                        "repairs stalled for account {key} (game assets may not be loaded yet)"
+                        "repairs made no progress for account {key} (assets unloaded or persistent DB error)"
                     ),
                     after_pending,
                 ));
@@ -689,5 +724,85 @@ mod tests {
             assert_eq!(l.read_compat_epoch().unwrap(), CURRENT_EPOCH);
             assert!(l.pending_work().unwrap().is_complete());
         }
+    }
+
+    #[test]
+    fn multi_batch_clean_rows_advance_cursor_without_false_stall() {
+        let _assets = TestAssetsGuard::load_if_needed();
+        let dir = TempDir::new().unwrap();
+        let local = StorageRoot::from_path(dir.path()).unwrap();
+        let creds = Arc::new(InMemoryCredentialStore::default());
+        let store = AccountRegistryStore::new(local.clone());
+        let acc = store
+            .register_verified(
+                AccountId::new("ACC_MULTIBATCH").unwrap(),
+                Some("MultiBatch"),
+                Utc::now(),
+            )
+            .unwrap();
+        let paths = AccountPaths::new(local.clone(), acc.key());
+        let persistence = AccountPersistencePaths::for_profile(&paths).unwrap();
+
+        LootDatabase::open_writer(persistence.loot_database(), None)
+            .unwrap()
+            .close()
+            .unwrap();
+
+        // Insert 200 clean loot drops (> 3 batches of 64) and queue loot-024-names
+        // so multiple consecutive batches advance `cursor` with `changed == false`.
+        {
+            let conn = rusqlite::Connection::open(persistence.loot_database()).unwrap();
+            for i in 1..=200i64 {
+                conn.execute(
+                    "INSERT INTO loot_drops (id, timestamp, dungeon, map_seed, char_id, char_name, class_id, fame, bag_type, mob_type, mob_name)
+                     VALUES (?1, ?2, 'Realm', 1, 1, 'Hero', 782, 1000, 1280, 100, 'The Forgotten King')",
+                    rusqlite::params![i, 1_700_000_000 + i],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO legacy_loot_repairs (repair_id, ordinal, cutoff, complete)
+                 VALUES ('loot-024-names', 26, 200, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let outcome = run_all_account_sweep(
+            &local,
+            None,
+            creds,
+            SweepConfig {
+                mode: SweepMode::Foreground,
+                stamped_by: "0.23.0-test".to_string(),
+                active_account: None,
+                progress_tx: None,
+            },
+        );
+        assert_eq!(
+            outcome,
+            SweepOutcome::Stamped {
+                accounts_swept: 1,
+                abandoned_repairs: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn save_to_root_preserves_higher_on_disk_compat_epoch() {
+        let dir = TempDir::new().unwrap();
+        let local = StorageRoot::from_path(dir.path()).unwrap();
+
+        let mut stamped = Settings::default();
+        stamped.compat_epoch = CURRENT_EPOCH;
+        stamped.save_to_root(&local).unwrap();
+
+        // A stale in-memory Settings with compat_epoch = 0 must not downgrade the stamp.
+        let stale = Settings::default();
+        assert_eq!(stale.compat_epoch, 0);
+        stale.save_to_root(&local).unwrap();
+
+        let reloaded = Settings::load_explicit(&dir.path().join("settings.json")).unwrap();
+        assert_eq!(reloaded.compat_epoch, CURRENT_EPOCH);
     }
 }

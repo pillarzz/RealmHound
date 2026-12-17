@@ -662,6 +662,37 @@ impl CombatDatabase {
         )
     }
 
+    /// Snapshot of all historical repair cursors and retry counts for stall detection.
+    pub fn repair_progress_fingerprint(&self) -> SqlResult<Vec<(String, i64, i64, i64, i64, i64)>> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repair_id, complete, cursor, seed_cursor, time_cursor, retry_count
+             FROM historical_repairs
+             WHERE repair_id != 'live-loot-proofs-v1'
+             ORDER BY repair_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Stamp `rh_meta.compat_epoch` after verifying `user_version == SCHEMA_VERSION`
     /// and zero pending historical repairs, then run `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub fn stamp_compat_epoch(

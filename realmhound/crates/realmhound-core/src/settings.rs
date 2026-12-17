@@ -3107,7 +3107,15 @@ impl Settings {
             std::fs::create_dir_all(parent).map_err(SettingsSaveError::Io)?;
         }
 
-        let json = serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?;
+        // Preserve a higher compat_epoch stamped on disk by a background sweep.
+        let preserved_epoch = read_on_disk_compat_epoch(&path);
+        let json = if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            serde_json::to_string_pretty(&copy).map_err(SettingsSaveError::Serialize)?
+        } else {
+            serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?
+        };
         std::fs::write(&path, json).map_err(SettingsSaveError::Io)?;
         tracing::debug!(
             "[SETTINGS] Saved settings to {}",
@@ -3121,13 +3129,41 @@ impl Settings {
         &self,
         root: &crate::storage::StorageRoot,
     ) -> Result<(), crate::storage::StorageError> {
-        crate::storage::write_json_atomic(
-            root,
-            "settings.json",
-            self,
-            crate::storage::BackupPolicy::None,
-        )
+        let preserved_epoch = root
+            .ensure_no_links("settings.json")
+            .ok()
+            .map(|path| read_on_disk_compat_epoch(&path))
+            .unwrap_or(0);
+        if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                &copy,
+                crate::storage::BackupPolicy::None,
+            )
+        } else {
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                self,
+                crate::storage::BackupPolicy::None,
+            )
+        }
     }
+}
+
+fn read_on_disk_compat_epoch(path: &Path) -> u32 {
+    #[derive(Deserialize)]
+    struct EpochOnly {
+        #[serde(default)]
+        compat_epoch: u32,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<EpochOnly>(&s).ok())
+        .map_or(0, |e| e.compat_epoch)
 }
 
 /// Failure while persisting settings to disk.

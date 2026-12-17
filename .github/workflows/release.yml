@@ -426,6 +426,9 @@ jobs:
             const minHelperVersion = Number(
               fs.readFileSync('packaging/linux/min-helper-version', 'utf8').trim()
             );
+            const compatConfig = JSON.parse(
+              fs.readFileSync('packaging/compat-manifest.json', 'utf8')
+            );
             const notes = fs.readFileSync('realmhound/RELEASE_NOTES.txt', 'utf8');
             const downloadUrl =
               `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}` +
@@ -439,6 +442,9 @@ jobs:
 
             const gist = await github.rest.gists.get({ gist_id: gistId });
             const manifest = JSON.parse(gist.data.files['version.json'].content);
+            const manifestV2 = gist.data.files['manifest.v2.json']
+              ? JSON.parse(gist.data.files['manifest.v2.json'].content)
+              : { schema: 2, latest: {}, steps: [], releases: [] };
             const changes = notes
               .split('\n')
               .map(line => line.trim())
@@ -461,9 +467,14 @@ jobs:
               return 0;
             };
 
+            const frozenLegacyMax = compatConfig.frozen_legacy_max_version;
+            const legacyAllowed =
+              !frozenLegacyMax || compareVersions(version, frozenLegacyMax) <= 0;
+
             if (
-              !manifest.latest_version ||
-              compareVersions(version, manifest.latest_version) >= 0
+              legacyAllowed &&
+              (!manifest.latest_version ||
+                compareVersions(version, manifest.latest_version) >= 0)
             ) {
               manifest.latest_version = version;
               manifest.download_url = downloadUrl;
@@ -477,21 +488,50 @@ jobs:
               manifest.linux_min_helper_version = minHelperVersion;
             }
 
-            const existingIndex = manifest.releases.findIndex(
-              release => release.version === version
-            );
-            if (existingIndex >= 0) {
-              manifest.releases[existingIndex] = newRelease;
-            } else {
-              manifest.releases.unshift(newRelease);
+            const upsertRelease = (list) => {
+              const idx = list.findIndex(release => release.version === version);
+              if (idx >= 0) {
+                list[idx] = newRelease;
+              } else {
+                list.unshift(newRelease);
+              }
+              return list.slice(0, 20);
+            };
+
+            if (legacyAllowed) {
+              manifest.releases = upsertRelease(manifest.releases || []);
             }
-            manifest.releases = manifest.releases.slice(0, 20);
+
+            manifestV2.schema = 2;
+            if (
+              !manifestV2.latest ||
+              !manifestV2.latest.version ||
+              compareVersions(version, manifestV2.latest.version) >= 0
+            ) {
+              manifestV2.latest = {
+                version,
+                requires_epoch: Number(compatConfig.requires_epoch || 0),
+                download_url: downloadUrl,
+                sha256,
+                macos_download_url: macosDownloadUrl,
+                macos_sha256: macosSha256,
+                linux_x86_64_download_url: linuxDownloadUrl,
+                linux_x86_64_sha256: linuxSha256,
+                linux_helper_sha256: linuxHelperSha256,
+                linux_min_helper_version: minHelperVersion
+              };
+            }
+            manifestV2.steps = Array.isArray(compatConfig.steps) ? compatConfig.steps : [];
+            manifestV2.releases = upsertRelease(manifestV2.releases || []);
 
             await github.rest.gists.update({
               gist_id: gistId,
               files: {
                 'version.json': {
                   content: JSON.stringify(manifest, null, 2)
+                },
+                'manifest.v2.json': {
+                  content: JSON.stringify(manifestV2, null, 2)
                 }
               }
             });

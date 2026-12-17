@@ -2290,6 +2290,17 @@ impl PacketProcessor {
                         .historical_repair_batch_logged(&mut self.loot_maintenance_log)
                         .map_err(|error| error.to_string())?;
                     self.repaired_loot_dirty |= changed;
+                    if !pending
+                        && db.read_compat_epoch().unwrap_or(0)
+                            < realmhound_core::compat::CURRENT_EPOCH
+                        && db.pending_work().is_ok_and(|summary| summary.is_complete())
+                    {
+                        if let Err(err) =
+                            db.stamp_compat_epoch(realmhound_core::compat::CURRENT_EPOCH)
+                        {
+                            tracing::warn!("[COMPAT] Failed to stamp active loot DB: {err}");
+                        }
+                    }
                     if changed || pending {
                         return Ok((changed, true));
                     }

@@ -517,10 +517,27 @@ impl CombatDatabase {
     /// loot-history database. Recurring historical corrections run in deferred
     /// maintenance; schema-version migrations still run while opening.
     pub fn open_writer_with_loot(path: &Path, loot_path: Option<&Path>) -> SqlResult<Self> {
+        Self::open_writer_checked(path, loot_path, crate::compat::MIN_SUPPORTED_EPOCH).map_err(
+            |err| match err {
+                crate::compat::CompatDbError::Sqlite(e) => e,
+                other => rusqlite::Error::UserFunctionError(Box::new(other)),
+            },
+        )
+    }
+
+    /// Open or create the combat database after running the Layer 2 compat
+    /// epoch check against `min_supported_epoch` before any schema migration.
+    pub fn open_writer_checked(
+        path: &Path,
+        loot_path: Option<&Path>,
+        min_supported_epoch: u32,
+    ) -> Result<Self, crate::compat::CompatDbError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        crate::compat::check_db_compat_epoch(&conn, min_supported_epoch)?;
         Self::apply_concurrency_pragmas(&conn)?;
         let mut db = Self { conn };
         db.initialize(loot_path)?;
@@ -584,7 +601,144 @@ impl CombatDatabase {
         } else if version < SCHEMA_VERSION {
             self.migrate(version)?;
         }
+        self.ensure_compat_schema()?;
         Ok(())
+    }
+
+    fn ensure_compat_schema(&self) -> SqlResult<()> {
+        self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_repairs {
+            for (column, definition) in [
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT"),
+            ] {
+                if !self.column_exists("historical_repairs", column)? {
+                    self.conn.execute_batch(&format!(
+                        "ALTER TABLE historical_repairs ADD COLUMN {column} {definition};"
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the stamped compat epoch from `rh_meta` (`0` if unstamped).
+    pub fn read_compat_epoch(&self) -> SqlResult<u32> {
+        crate::compat::read_rh_meta_epoch(&self.conn)
+    }
+
+    /// Count remaining, completed, and abandoned historical repair rows.
+    ///
+    /// Excludes the permanent live watermark row `live-loot-proofs-v1`.
+    pub fn pending_work(&self) -> SqlResult<crate::compat::PendingSummary> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(crate::compat::PendingSummary::default());
+        }
+        self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 2 THEN 1 ELSE 0 END), 0)
+             FROM historical_repairs
+             WHERE repair_id != 'live-loot-proofs-v1'",
+            [],
+            |row| {
+                Ok(crate::compat::PendingSummary {
+                    pending_repairs: row.get::<_, i64>(0)? as usize,
+                    completed_repairs: row.get::<_, i64>(1)? as usize,
+                    abandoned_repairs: row.get::<_, i64>(2)? as usize,
+                })
+            },
+        )
+    }
+
+    /// Snapshot of all historical repair cursors and retry counts for stall detection.
+    pub fn repair_progress_fingerprint(&self) -> SqlResult<Vec<(String, i64, i64, i64, i64, i64)>> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repair_id, complete, cursor, seed_cursor, time_cursor, retry_count
+             FROM historical_repairs
+             WHERE repair_id != 'live-loot-proofs-v1'
+             ORDER BY repair_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stamp `rh_meta.compat_epoch` after verifying `user_version == SCHEMA_VERSION`
+    /// and zero pending historical repairs, then run `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub fn stamp_compat_epoch(
+        &mut self,
+        epoch: u32,
+    ) -> Result<(), crate::compat::CompatStampError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_result = (|| -> Result<(), crate::compat::CompatStampError> {
+            self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+            let version: i32 = self
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version != SCHEMA_VERSION {
+                return Err(crate::compat::CompatStampError::SchemaVersionMismatch {
+                    found: version,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+            let summary = self.pending_work()?;
+            if !summary.is_complete() {
+                return Err(crate::compat::CompatStampError::PendingRepairs {
+                    remaining: summary.pending_repairs,
+                });
+            }
+            self.conn.execute(
+                "INSERT INTO rh_meta(id, compat_epoch) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET compat_epoch = MAX(compat_epoch, excluded.compat_epoch)",
+                params![epoch as i64],
+            )?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                let _: (i64, i64, i64) =
+                    self.conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Clear a `nexused` local row on a fight the boss is now known to have died

@@ -20,7 +20,9 @@ pub(super) const PROGRESS_SCHEMA: &str = "
         seed_cursor INTEGER NOT NULL DEFAULT -2147483649,
         time_cursor INTEGER NOT NULL DEFAULT -9223372036854775808,
         complete INTEGER NOT NULL DEFAULT 0,
-        text_cursor TEXT NOT NULL DEFAULT ''
+        text_cursor TEXT NOT NULL DEFAULT '',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
     );
 ";
 
@@ -128,7 +130,7 @@ impl CombatDatabase {
         self.conn.query_row(
             "SELECT COUNT(*)=3 FROM historical_repairs
              WHERE repair_id IN ('curated-loot-completion-v1',
-                 'asset-loot-completion-v1','ivory-completion-v1') AND complete=1",
+                 'asset-loot-completion-v1','ivory-completion-v1') AND complete!=0",
             [],
             |r| r.get(0),
         )
@@ -147,15 +149,17 @@ impl CombatDatabase {
         log: &mut MaintenanceLog,
     ) -> SqlResult<RepairBatch> {
         log.begin_batch("combat-maintenance");
+        let mut active_repair: Option<String> = None;
         let result = (|| {
             self.conn.busy_timeout(std::time::Duration::ZERO)?;
             self.conn
                 .execute_batch("SAVEPOINT historical_repair_batch")?;
-            if let Some(batch) = self.legacy_combat_repair_batch(log)? {
+            if let Some(batch) = self.legacy_combat_repair_batch(log, &mut active_repair)? {
                 return Ok(batch);
             }
             log.task("combat-maintenance");
-            let mut batch = self.historical_repair_batch_inner(loot_path, log)?;
+            let mut batch =
+                self.historical_repair_batch_inner(loot_path, log, &mut active_repair)?;
             log.task("death-reconciliation");
             batch.history_changed |= self.repair_remote_deaths()? > 0;
             if crate::assets::get_asset_manager().is_loaded() {
@@ -185,6 +189,14 @@ impl CombatDatabase {
                 tracing::error!("[COMBAT] Historical repair rollback failed: {rollback}");
             }
         }
+        if let Err(ref err) = result {
+            if !crate::compat::is_transient_sqlite_error(err) {
+                if let Some(repair_id) = active_repair.as_deref() {
+                    let _ = self.conn.busy_timeout(std::time::Duration::from_secs(5));
+                    self.record_historical_repair_failure(repair_id, &err.to_string());
+                }
+            }
+        }
         log.finish(&result);
         let timeout = self.conn.busy_timeout(std::time::Duration::from_secs(5));
         match (result, timeout) {
@@ -194,10 +206,42 @@ impl CombatDatabase {
         }
     }
 
+    fn record_historical_repair_failure(&self, repair_id: &str, error_msg: &str) {
+        let updated = self.conn.query_row(
+            "UPDATE historical_repairs
+             SET retry_count = retry_count + 1,
+                 last_error = ?2,
+                 complete = CASE
+                     WHEN retry_count + 1 >= ?3 THEN ?4
+                     ELSE complete
+                 END
+             WHERE repair_id = ?1 AND complete = 0
+             RETURNING retry_count, complete",
+            params![
+                repair_id,
+                error_msg,
+                crate::compat::MAX_REPAIR_RETRIES,
+                crate::compat::REPAIR_STATUS_ABANDONED,
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        if let Ok((retries, status)) = updated {
+            if status == crate::compat::REPAIR_STATUS_ABANDONED {
+                tracing::warn!(
+                    repair_id,
+                    retries,
+                    error = error_msg,
+                    "[COMPAT] Abandoning poison combat historical repair row after retry cap"
+                );
+            }
+        }
+    }
+
     fn historical_repair_batch_inner(
         &mut self,
         loot_path: Option<&Path>,
         log: &mut MaintenanceLog,
+        active_repair: &mut Option<String>,
     ) -> SqlResult<RepairBatch> {
         let cutoff: i64 =
             self.conn
@@ -238,7 +282,7 @@ impl CombatDatabase {
         }
         let mut deferred = false;
         for job in JOBS {
-            let progress: Option<(i64, i64, i64, i64, bool)> = self
+            let progress: Option<(i64, i64, i64, i64, i64)> = self
                 .conn
                 .query_row(
                     "SELECT cutoff, cursor, seed_cursor, time_cursor, complete
@@ -247,7 +291,7 @@ impl CombatDatabase {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((cutoff, cursor, seed, time, false)) = progress else {
+            let Some((cutoff, cursor, seed, time, 0)) = progress else {
                 if progress.is_none() {
                     log.deferred(job, "waiting for the paired Loot database");
                     deferred = true;
@@ -276,6 +320,7 @@ impl CombatDatabase {
                 cutoff,
                 cursor != 0 || seed != -2147483649 || time != i64::MIN,
             );
+            *active_repair = Some((*job).to_string());
             let (next, complete) = match *job {
                 "encounter-grouping-v1" => {
                     let (next, complete, seed, time, changed) =
@@ -438,13 +483,30 @@ impl CombatDatabase {
             "DELETE FROM historical_repair_groups WHERE rowid IN
              (SELECT rowid FROM historical_repair_groups LIMIT ?1)
              AND EXISTS(SELECT 1 FROM historical_repairs
-                        WHERE repair_id='encounter-grouping-v1' AND complete=1)",
+                        WHERE repair_id='encounter-grouping-v1' AND complete!=0)",
             params![BATCH_SIZE],
         )?;
         if deleted > 0 {
             log.start("encounter-grouping-cleanup", 0, 0, false);
         } else {
             log.complete("encounter-grouping-cleanup", 0);
+        }
+        if !deferred {
+            let unknown: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT repair_id FROM historical_repairs
+                     WHERE complete = 0 AND repair_id != 'live-loot-proofs-v1'
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(unknown_id) = unknown {
+                tracing::error!("[COMBAT] Unrecognized historical repair: {unknown_id}");
+                *active_repair = Some(unknown_id);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
         Ok(RepairBatch {
             pending: deferred,

@@ -389,23 +389,39 @@ impl FlatLayoutMigration {
     pub fn pending(&self) -> bool {
         match load_journal(&self.local) {
             Ok(Some(journal)) => journal.phase != MigrationPhase::Complete,
-            Ok(None) => {
-                let settings_path = match self.local.ensure_no_links("settings.json") {
-                    Ok(path) => path,
-                    Err(_) => return true,
-                };
-                let settings = match read_legacy_account_settings(&settings_path) {
-                    Ok(settings) => settings,
-                    Err(_) => return true,
-                };
-                if settings.and_then(|settings| settings.account_id).is_some() {
-                    return true;
-                }
-                let items = flat_layout_inventory(self.roaming.is_some());
-                self.has_migratable_sources(&items).unwrap_or(true)
-            }
+            Ok(None) => self.has_unmigrated_flat_sources(),
             Err(_) => true,
         }
+    }
+
+    /// Whether flat-layout migration still has unmigrated legacy sources to
+    /// relocate (treats both [`MigrationPhase::Complete`] and terminal
+    /// [`MigrationPhase::AwaitingAttribution`] quarantine as finished).
+    pub fn has_pending_flat_sources(&self) -> bool {
+        match load_journal(&self.local) {
+            Ok(Some(journal)) => !matches!(
+                journal.phase,
+                MigrationPhase::Complete | MigrationPhase::AwaitingAttribution
+            ),
+            Ok(None) => self.has_unmigrated_flat_sources(),
+            Err(_) => true,
+        }
+    }
+
+    fn has_unmigrated_flat_sources(&self) -> bool {
+        let settings_path = match self.local.ensure_no_links("settings.json") {
+            Ok(path) => path,
+            Err(_) => return true,
+        };
+        let settings = match read_legacy_account_settings(&settings_path) {
+            Ok(settings) => settings,
+            Err(_) => return true,
+        };
+        if settings.and_then(|settings| settings.account_id).is_some() {
+            return true;
+        }
+        let items = flat_layout_inventory(self.roaming.is_some());
+        self.has_migratable_sources(&items).unwrap_or(true)
     }
 
     /// Run or resume the migration using the current time.

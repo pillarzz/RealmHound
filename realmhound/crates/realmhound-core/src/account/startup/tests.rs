@@ -707,6 +707,44 @@ fn corrupt_settings_resolve_to_recovery_and_stay_in_place() {
     assert_eq!(std::fs::read(&settings_path).unwrap(), malformed);
 }
 
+#[test]
+fn needs_bridge_short_circuits_without_mutating_unstamped_data() {
+    let (_temp, root) = root();
+    let credentials = Arc::new(InMemoryCredentialStore::default());
+    seed_known_flat_layout(&root, "ACC_BRIDGE");
+    write(&root, "access_token.txt", b"legacy-token");
+
+    let outcome = StartupResolver::new(root.clone(), None, credentials.clone())
+        .with_min_supported_epoch(1)
+        .resolve_startup();
+    assert!(matches!(
+        outcome.resolution,
+        StartupResolution::NeedsBridge { found_epoch: 0 }
+    ));
+    assert!(outcome.cleanup_warnings.is_empty());
+    // No migration, registry creation, or token deletion occurred.
+    assert!(!root.path().join("accounts").exists());
+    assert!(!root.path().join("accounts.json").exists());
+    assert!(root.path().join("access_token.txt").is_file());
+    assert!(root.path().join("account_data.json").is_file());
+}
+
+#[test]
+fn fresh_install_with_logs_and_quarantine_does_not_trigger_needs_bridge() {
+    let (_temp, root) = root();
+    let credentials = Arc::new(InMemoryCredentialStore::default());
+    write(&root, "logs/realmhound.log", b"boot");
+    write(&root, "quarantine/legacy-unassigned/old.json", b"{}");
+
+    let outcome = StartupResolver::new(root.clone(), None, credentials)
+        .with_min_supported_epoch(1)
+        .resolve_startup();
+    assert!(matches!(
+        outcome.resolution,
+        StartupResolution::Discovery(_)
+    ));
+}
+
 /// Source guard: this test file never resolves a real local data directory or a
 /// real credential backend. The forbidden names are assembled from fragments so
 /// they never appear verbatim in the scanned source.

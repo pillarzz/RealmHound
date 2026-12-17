@@ -15,6 +15,8 @@ pub struct UpdatePanel {
     show_details: bool,
     /// Set when the user clicks "Restart to apply update"; the app polls and clears it.
     relaunch_requested: bool,
+    /// Set when the user clicks "Finish now" on a compat-upgrade-gated update.
+    finish_upgrade_requested: bool,
 }
 
 impl UpdatePanel {
@@ -23,12 +25,18 @@ impl UpdatePanel {
         Self {
             show_details: false,
             relaunch_requested: false,
+            finish_upgrade_requested: false,
         }
     }
 
     /// Take a pending "apply update and relaunch" request, if any.
     pub fn take_relaunch_request(&mut self) -> bool {
         std::mem::take(&mut self.relaunch_requested)
+    }
+
+    /// Take a pending "Finish now" foreground compat sweep request, if any.
+    pub fn take_finish_upgrade_request(&mut self) -> bool {
+        std::mem::take(&mut self.finish_upgrade_requested)
     }
 
     /// Render the update notification indicator in the toolbar.
@@ -54,6 +62,26 @@ impl UpdatePanel {
                     self.show_details = !self.show_details;
                 }
 
+                true
+            }
+            UpdateState::BlockedByUpgrade {
+                target_version,
+                progress,
+            } => {
+                let pct = progress.map_or_else(String::new, |p| format!(" ({p}%)"));
+                if shadcn
+                    .btn(
+                        ui,
+                        RichText::new(format!("⏳ Upgrading data{pct}"))
+                            .color(Color32::from_rgb(255, 200, 100)),
+                    )
+                    .hover_tip(format!(
+                        "Finishing a one-time data upgrade before updating to v{target_version}"
+                    ))
+                    .clicked()
+                {
+                    self.show_details = !self.show_details;
+                }
                 true
             }
             UpdateState::Checking => {
@@ -82,6 +110,39 @@ impl UpdatePanel {
         shadcn: &Shadcn,
     ) {
         if !self.show_details {
+            return;
+        }
+
+        if let UpdateState::BlockedByUpgrade {
+            target_version,
+            progress,
+        } = update_checker.state()
+        {
+            let mut open = self.show_details;
+            let pct_label = progress.map_or_else(String::new, |p| format!(" ({p}%)"));
+            let target_version = target_version.clone();
+            egui::Area::new(egui::Id::new("update_details_dialog_host"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    shadcn.dialog(
+                        ui,
+                        "update_details_modal",
+                        &mut open,
+                        "Data Upgrade Required",
+                        420.0,
+                        240.0,
+                        |ui| {
+                            ui.label(format!(
+                                "Finishing a one-time data upgrade{pct_label} before updating to v{target_version}."
+                            ));
+                            ui.add_space(12.0);
+                            if shadcn.btn(ui, "Finish now").clicked() {
+                                self.finish_upgrade_requested = true;
+                            }
+                        },
+                    );
+                });
+            self.show_details = open;
             return;
         }
 

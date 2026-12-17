@@ -169,6 +169,13 @@ impl CombatManager {
         self.pending_stat_awards.extend(batch.stat_awards);
         self.pending_close_call_totals.extend(batch.close_calls);
         if !batch.pending {
+            if db.read_compat_epoch().unwrap_or(0) < crate::compat::CURRENT_EPOCH
+                && db.pending_work().is_ok_and(|summary| summary.is_complete())
+            {
+                if let Err(err) = db.stamp_compat_epoch(crate::compat::CURRENT_EPOCH) {
+                    tracing::warn!("[COMPAT] Failed to stamp active combat DB: {err}");
+                }
+            }
             if let Some(cursor) = self.totals_sync_cursor {
                 let mut ids: Vec<_> = char_ids.iter().copied().filter(|id| *id > cursor).collect();
                 ids.sort_unstable();

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Current settings file version for migration support.
-const SETTINGS_VERSION: u32 = 9;
+pub const SETTINGS_VERSION: u32 = 9;
 
 /// Rename an unparseable data file to a timestamped `.corrupt-<ts>.bak` sibling
 /// so a single bad field can't silently wipe the user's data on the next save.
@@ -47,6 +47,8 @@ pub enum SettingsLoadError {
     Read(std::io::Error),
     /// The settings file is present but not valid settings JSON.
     Parse(serde_json::Error),
+    /// The settings file was written by a newer version of RealmHound.
+    UnsupportedVersion { found: u32, max_supported: u32 },
 }
 
 impl std::fmt::Display for SettingsLoadError {
@@ -54,6 +56,13 @@ impl std::fmt::Display for SettingsLoadError {
         match self {
             SettingsLoadError::Read(source) => write!(f, "could not read settings: {source}"),
             SettingsLoadError::Parse(source) => write!(f, "settings are not valid: {source}"),
+            SettingsLoadError::UnsupportedVersion {
+                found,
+                max_supported,
+            } => write!(
+                f,
+                "settings version {found} is newer than supported ({max_supported})"
+            ),
         }
     }
 }
@@ -63,6 +72,7 @@ impl std::error::Error for SettingsLoadError {
         match self {
             SettingsLoadError::Read(source) => Some(source),
             SettingsLoadError::Parse(source) => Some(source),
+            SettingsLoadError::UnsupportedVersion { .. } => None,
         }
     }
 }
@@ -73,6 +83,10 @@ pub struct Settings {
     /// Settings file version for future migrations.
     #[serde(default = "default_version")]
     pub version: u32,
+
+    /// Compatibility epoch stamped once migrations and backfills complete.
+    #[serde(default)]
+    pub compat_epoch: u32,
 
     /// Window position and size settings.
     #[serde(default)]
@@ -2880,6 +2894,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            compat_epoch: 0,
             window: WindowSettings::default(),
             loot: LootSettings::default(),
             loot_tracking: LootTrackingSettings::default(),
@@ -2947,6 +2962,17 @@ impl Settings {
                     }
                     settings
                 }
+                Err(SettingsLoadError::UnsupportedVersion {
+                    found,
+                    max_supported,
+                }) => {
+                    tracing::warn!(
+                        "[SETTINGS] Settings version {} is newer than supported ({}); using defaults without modifying file",
+                        found,
+                        max_supported
+                    );
+                    Self::default()
+                }
                 Err(e) => {
                     tracing::warn!(
                         "[SETTINGS] Failed to parse settings file, backing up and using defaults: {}",
@@ -2976,7 +3002,7 @@ impl Settings {
     /// survives retries instead of being backed up before migration reads it.
     pub fn load_explicit(path: &Path) -> Result<Self, SettingsLoadError> {
         match std::fs::read_to_string(path) {
-            Ok(contents) => Self::from_json(&contents).map_err(SettingsLoadError::Parse),
+            Ok(contents) => Self::from_json(&contents),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(SettingsLoadError::Read(e)),
         }
@@ -2984,8 +3010,15 @@ impl Settings {
 
     /// Parse a settings document and apply forward migrations. Shared by
     /// [`Self::load`] and [`Self::load_explicit`]; neither relocates the source.
-    fn from_json(contents: &str) -> Result<Self, serde_json::Error> {
-        let mut settings: Settings = serde_json::from_str(contents)?;
+    fn from_json(contents: &str) -> Result<Self, SettingsLoadError> {
+        let mut settings: Settings =
+            serde_json::from_str(contents).map_err(SettingsLoadError::Parse)?;
+        if settings.version > SETTINGS_VERSION {
+            return Err(SettingsLoadError::UnsupportedVersion {
+                found: settings.version,
+                max_supported: SETTINGS_VERSION,
+            });
+        }
         settings.apply_load_migrations();
         Ok(settings)
     }
@@ -3074,7 +3107,15 @@ impl Settings {
             std::fs::create_dir_all(parent).map_err(SettingsSaveError::Io)?;
         }
 
-        let json = serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?;
+        // Preserve a higher compat_epoch stamped on disk by a background sweep.
+        let preserved_epoch = read_on_disk_compat_epoch(&path);
+        let json = if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            serde_json::to_string_pretty(&copy).map_err(SettingsSaveError::Serialize)?
+        } else {
+            serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?
+        };
         std::fs::write(&path, json).map_err(SettingsSaveError::Io)?;
         tracing::debug!(
             "[SETTINGS] Saved settings to {}",
@@ -3082,6 +3123,47 @@ impl Settings {
         );
         Ok(())
     }
+
+    /// Atomically save settings to `settings.json` under an explicit storage root.
+    pub fn save_to_root(
+        &self,
+        root: &crate::storage::StorageRoot,
+    ) -> Result<(), crate::storage::StorageError> {
+        let preserved_epoch = root
+            .ensure_no_links("settings.json")
+            .ok()
+            .map(|path| read_on_disk_compat_epoch(&path))
+            .unwrap_or(0);
+        if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                &copy,
+                crate::storage::BackupPolicy::None,
+            )
+        } else {
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                self,
+                crate::storage::BackupPolicy::None,
+            )
+        }
+    }
+}
+
+fn read_on_disk_compat_epoch(path: &Path) -> u32 {
+    #[derive(Deserialize)]
+    struct EpochOnly {
+        #[serde(default)]
+        compat_epoch: u32,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<EpochOnly>(&s).ok())
+        .map_or(0, |e| e.compat_epoch)
 }
 
 /// Failure while persisting settings to disk.
@@ -4133,5 +4215,51 @@ mod tests {
             Settings::load_explicit(&path),
             Err(SettingsLoadError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn load_explicit_is_read_only_and_handles_future_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+
+        // Missing file returns defaults without creating anything on disk.
+        let missing = Settings::load_explicit(&path).unwrap();
+        assert_eq!(missing.compat_epoch, 0);
+        assert!(!path.exists());
+
+        // Legacy v1 file is migrated in memory without writing to disk.
+        let v1 = br#"{"version": 1}"#;
+        std::fs::write(&path, v1).unwrap();
+        let loaded = Settings::load_explicit(&path).unwrap();
+        assert_eq!(loaded.version, SETTINGS_VERSION);
+        assert_eq!(loaded.compat_epoch, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), v1);
+
+        // Future version is rejected cleanly instead of silently downgrading.
+        let future = format!(
+            r#"{{"version": {}, "compat_epoch": 2}}"#,
+            SETTINGS_VERSION + 1
+        );
+        std::fs::write(&path, &future).unwrap();
+        assert!(matches!(
+            Settings::load_explicit(&path),
+            Err(SettingsLoadError::UnsupportedVersion {
+                found,
+                max_supported,
+            }) if found == SETTINGS_VERSION + 1 && max_supported == SETTINGS_VERSION
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn compat_epoch_round_trips_via_save_to_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::storage::StorageRoot::from_path(temp.path()).unwrap();
+        let mut settings = Settings::default();
+        settings.compat_epoch = crate::compat::CURRENT_EPOCH;
+        settings.save_to_root(&root).unwrap();
+
+        let loaded = Settings::load_explicit(&temp.path().join("settings.json")).unwrap();
+        assert_eq!(loaded.compat_epoch, crate::compat::CURRENT_EPOCH);
     }
 }

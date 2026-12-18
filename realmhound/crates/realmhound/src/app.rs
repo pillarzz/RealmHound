@@ -4087,6 +4087,11 @@ impl RealmHoundApp {
                      removes them from Live Feed, they still show up in Loot History.",
                     )
                     .changed();
+                ui.add_space(4.0);
+                settings_changed |= shadcn
+                    .switch(ui, &mut current.show_exaltations, "Exaltation gains")
+                    .hover_tip("Show a notification when a class gains exaltation progress.")
+                    .changed();
             });
 
             ui.add_space(12.0);
@@ -4196,12 +4201,6 @@ impl RealmHoundApp {
                     .hover_tip(
                         "Show a warning when enchanting dust of a certain type reaches its cap.",
                     )
-                    .changed();
-
-                ui.add_space(4.0);
-                settings_changed |= shadcn
-                    .switch(ui, &mut current.show_exaltations, "Exaltation gains")
-                    .hover_tip("Show a notification when a class gains exaltation progress.")
                     .changed();
 
                 ui.add_space(4.0);

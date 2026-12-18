@@ -1532,8 +1532,10 @@ fn party_alerts(
         return outcome;
     }
 
-    let check_member = |name: &str, tracker: &mut PartyAlertTracker, out: &mut PartyAlertOutcome| {
-        match watchlist.check_player(name) {
+    let check_member =
+        |name: &str, tracker: &mut PartyAlertTracker, out: &mut PartyAlertOutcome| match watchlist
+            .check_player(name)
+        {
             PlayerStatus::Banned => match party_settings.banlist_warning {
                 BanlistWarningMode::Off => {}
                 BanlistWarningMode::OnEveryPortalChange => {
@@ -1564,8 +1566,7 @@ fn party_alerts(
                 }
             },
             PlayerStatus::Normal => {}
-        }
-    };
+        };
 
     match event {
         GameEvent::PartyListReceived(info) => {

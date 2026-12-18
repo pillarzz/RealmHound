@@ -4524,12 +4524,7 @@ impl LiveFeedPanel {
     }
 
     /// Render a watchlist alert entry. Returns `true` if dismissed.
-    fn render_watch_alert(
-        &self,
-        ui: &mut Ui,
-        alert: &WatchAlertEntry,
-        shadcn: &Shadcn,
-    ) -> bool {
+    fn render_watch_alert(&self, ui: &mut Ui, alert: &WatchAlertEntry, shadcn: &Shadcn) -> bool {
         let mut dismiss = false;
 
         let alert_bg = Color32::from_rgb(75, 60, 18);

@@ -142,7 +142,8 @@ impl Sniffer {
     /// Returns an error if the interface cannot be opened, its packet format
     /// is unsupported, or the filter cannot be applied.
     pub fn new(interface: &NetworkInterface, config: SnifferConfig) -> Result<Self, CaptureError> {
-        let capture = Capture::from_device(interface.name.as_str())
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut capture = Capture::from_device(interface.name.as_str())
             .map_err(|e| CaptureError::InterfaceOpenFailed {
                 name: interface.name.clone(),
                 reason: e.to_string(),
@@ -153,6 +154,11 @@ impl Sniffer {
             .promisc(config.promiscuous)
             .open()
             .map_err(|e| classify_open_error(&interface.name, e))?;
+
+        #[cfg(target_os = "linux")]
+        if capture.get_datalink() == pcap::Linktype(113) {
+            let _ = capture.set_datalink(pcap::Linktype(276));
+        }
 
         let linktype = capture.get_datalink();
         let packet_format = PacketFormat::from_linktype(linktype)?;
@@ -508,9 +514,14 @@ impl CaptureHandle {
     }
 
     /// Most recently active interface name (updates dynamically when VPN/TUN
-    /// adapters take over traffic in non-exclusive multi-interface capture).
+    /// adapters take over traffic).
     pub fn active_interface(&self) -> Option<String> {
         self.active_interface.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_active_interface(&self, name: &str, format: PacketFormat) {
+        record_active_interface(&self.active_interface, name, format);
     }
 
     /// Stop the capture loop.
@@ -527,6 +538,41 @@ impl CaptureHandle {
     /// Check if stop has been requested.
     pub fn is_stopped(&self) -> bool {
         self.stop_flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Check whether a raw packet is an incoming non-RST RotMG server segment.
+///
+/// Used to detect which adapter is actually carrying live game traffic without
+/// flapping on outbound TCP retransmissions from a dying pre-VPN socket.
+pub(super) fn is_live_server_packet(packet: &RawPacket) -> bool {
+    crate::stream::parse_tcp_segment(packet)
+        .is_some_and(|seg| seg.src_port == ROTMG_PORT && !seg.flags.rst)
+}
+
+/// Update the active capture interface and log on initial detection or switch.
+pub(super) fn record_active_interface(
+    active_interface: &Mutex<Option<String>>,
+    name: &str,
+    format: PacketFormat,
+) {
+    if let Ok(mut active) = active_interface.lock() {
+        match active.as_deref() {
+            Some(prev) if prev == name => {}
+            Some(prev) => {
+                tracing::info!(
+                    "[CAPTURE] Active interface changed: {} -> {} ({:?})",
+                    prev,
+                    name,
+                    format
+                );
+                *active = Some(name.to_string());
+            }
+            None => {
+                tracing::info!("[CAPTURE] Active interface: {} ({:?})", name, format);
+                *active = Some(name.to_string());
+            }
+        }
     }
 }
 
@@ -742,7 +788,7 @@ pub fn start_capture_auto_detect(
         // Drop the template sender so only the per-thread + poller clones keep the queue open.
         drop(tx);
 
-        tracing::info!(
+        tracing::debug!(
             "[CAPTURE] Non-exclusive capture started on {} interfaces (with 5s hot-add polling)",
             count
         );
@@ -777,7 +823,11 @@ fn spawn_interface_thread(
     last_active_id: Arc<std::sync::atomic::AtomicU16>,
     open_interfaces: Arc<Mutex<std::collections::HashSet<String>>>,
 ) {
-    tracing::info!("Started sniffer on {} (id={})", display_name, iface_id);
+    tracing::debug!(
+        "[CAPTURE] Started sniffer on {} (id={})",
+        display_name,
+        iface_id
+    );
     std::thread::spawn(move || {
         capture_on_interface_non_exclusive(
             sniffer,
@@ -817,18 +867,14 @@ fn capture_on_interface_non_exclusive(
         match sniffer.next_packet() {
             Ok(Some(packet)) => {
                 if last_active_id.load(Ordering::Relaxed) != iface_id
-                    && crate::stream::parse_tcp_segment(&packet).is_some()
+                    && is_live_server_packet(&packet)
                 {
                     last_active_id.store(iface_id, Ordering::Relaxed);
-                    tracing::info!(
-                        "Active RotMG traffic on {} (id={}, {:?})",
-                        display_name,
-                        iface_id,
-                        packet.packet_format
+                    record_active_interface(
+                        &active_interface_name,
+                        &display_name,
+                        packet.packet_format,
                     );
-                    if let Ok(mut active) = active_interface_name.lock() {
-                        *active = Some(display_name.clone());
-                    }
                     if let Ok(mut guard) = detected_tx.lock() {
                         if let Some(ch) = guard.take() {
                             let _ = ch.send(display_name.clone());
@@ -838,7 +884,7 @@ fn capture_on_interface_non_exclusive(
 
                 if tx.send(packet).is_err() {
                     tracing::debug!(
-                        "Packet receiver dropped; stopping sniffer on {}",
+                        "[CAPTURE] Packet receiver dropped; stopping sniffer on {}",
                         display_name
                     );
                     return;
@@ -928,7 +974,7 @@ fn hot_add_interfaces_loop(
                     if let Ok(mut set) = open_interfaces.lock() {
                         set.insert(interface.name.clone());
                     }
-                    tracing::info!(
+                    tracing::debug!(
                         "[CAPTURE] Hot-added newly appeared interface {} (id={})",
                         interface.display_name(),
                         iface_id

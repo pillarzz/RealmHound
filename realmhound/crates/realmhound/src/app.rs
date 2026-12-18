@@ -11191,17 +11191,6 @@ impl RealmHoundApp {
                     .color(egui::Color32::from_rgb(255, 100, 100)),
                 );
             }
-            if self.view_state.main_account_status != MainAccountStatus::Connected
-                && health.capture != CaptureState::Closed
-                && ui
-                    .small_button("Re-detect")
-                    .on_hover_text("Re-scan network adapters (useful after toggling a VPN)")
-                    .clicked()
-            {
-                self.capture.mark_stopped();
-                self.capture.refresh_interfaces();
-                self.start_capture();
-            }
             if health.capture == CaptureState::Closed {
                 ui.separator();
                 ui.label(

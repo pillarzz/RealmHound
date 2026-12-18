@@ -116,7 +116,6 @@ impl CaptureManager {
             .and_then(|h| h.active_interface())
         {
             if self.detected_interface.as_deref() != Some(active.as_str()) {
-                tracing::info!("Active capture interface changed to: {}", active);
                 self.detected_interface = Some(active);
             }
         }

@@ -77,6 +77,8 @@ pub enum FeedEntry {
     Dungeon(DungeonEntry),
     /// A forge-dust type just reached capacity.
     DustFull(DustFullEntry),
+    /// Class exaltation progress increased.
+    Exaltation(ExaltationEntry),
     /// Direct message (whisper) received.
     DirectMessage(DmEntry),
     /// `/who` roster capture.
@@ -98,6 +100,7 @@ impl FeedEntry {
             FeedEntry::KickAlert(entry) => entry.timestamp = timestamp,
             FeedEntry::Dungeon(entry) => entry.timestamp = timestamp,
             FeedEntry::DustFull(entry) => entry.timestamp = timestamp,
+            FeedEntry::Exaltation(entry) => entry.timestamp = timestamp,
             FeedEntry::DirectMessage(entry) => entry.timestamp = timestamp,
             FeedEntry::WhoRoster(entry) => entry.timestamp = timestamp,
             FeedEntry::Warning(entry) => entry.timestamp = timestamp,
@@ -350,6 +353,82 @@ impl DustFullEntry {
         } else {
             "Regular"
         }
+    }
+}
+
+/// Exaltation progress gain notification entry.
+#[derive(Debug, Clone)]
+pub struct ExaltationEntry {
+    /// Timestamp when the exaltation update was observed.
+    pub timestamp: DateTime<Local>,
+    /// Class object type ID (e.g., 798 for Knight).
+    pub class_type: i32,
+    /// The stat that increased.
+    pub stat: realmhound_core::api::ExaltationStat,
+    /// Capped raw completions after the gain (0..=75).
+    pub current: u32,
+    /// Effective capped completions gained (>= 1).
+    pub delta: u32,
+    /// True when this gain crossed into a new exaltation tier (1/5..=5/5).
+    pub is_milestone: bool,
+}
+
+impl ExaltationEntry {
+    pub fn new(
+        class_type: i32,
+        stat: realmhound_core::api::ExaltationStat,
+        current: u32,
+        delta: u32,
+        is_milestone: bool,
+    ) -> Self {
+        Self {
+            timestamp: Local::now(),
+            class_type,
+            stat,
+            current,
+            delta,
+            is_milestone,
+        }
+    }
+
+    /// Sprite object ID: stat potion on a milestone, Exaltation Banner otherwise.
+    pub fn icon_item_id(&self) -> i32 {
+        if self.is_milestone {
+            self.stat.potion_item_id()
+        } else {
+            self.stat.banner_item_id()
+        }
+    }
+
+    /// Format the text segments: `(prefix, progress_text, delta_text, is_exalted)`.
+    /// Incremental: `"{Class}: {Stat} progress {level}/5"`, `"{num}/{total}"`, `"(+{delta})"`.
+    /// Milestone: `"{Class}: {Stat} increased! {level}/5"`, `"{num}/{total}"` or `"EXALTED"`, `"(+{delta})"`.
+    pub fn format_parts(&self) -> (String, String, String, bool) {
+        let class_name =
+            realmhound_core::api::CharacterClass::from_id(self.class_type as u16).name();
+        let (level, progress, max_progress) =
+            realmhound_core::stats::exalt_proficiency::stat_tier_progress(self.current);
+        let exalted = level >= 5;
+        let kind = if self.is_milestone {
+            "increased!"
+        } else {
+            "progress"
+        };
+        let prefix = format!("{class_name}: {} {kind} {level}/5", self.stat.label());
+        let progress_text = if exalted {
+            "EXALTED".to_string()
+        } else {
+            format!("{progress}/{max_progress}")
+        };
+        let delta_text = format!("(+{})", self.delta);
+        (prefix, progress_text, delta_text, exalted)
+    }
+
+    /// Plain-text summary of the entry.
+    #[cfg(test)]
+    pub fn format_summary(&self) -> String {
+        let (prefix, progress_text, delta_text, _) = self.format_parts();
+        format!("{prefix} {progress_text} {delta_text}")
     }
 }
 
@@ -1409,6 +1488,8 @@ pub struct LiveFeedPanel {
     show_realm_warnings: bool,
     /// Whether forge-dust cap warnings are shown (mirrors `LiveFeedSettings::show_dust_full`).
     show_dust_full: bool,
+    /// Whether exaltation gain notifications are shown (mirrors `LiveFeedSettings::show_exaltations`).
+    show_exaltations: bool,
     /// User-configurable quick-clipboard buttons (mirrors `LiveFeedSettings::custom_clip_buttons`).
     custom_clip_buttons: Vec<realmhound_core::settings::QuickClipButton>,
     /// Set when custom clip buttons are edited and need persisting.
@@ -1524,6 +1605,7 @@ impl LiveFeedPanel {
             show_loot_drops: true,
             show_realm_warnings: true,
             show_dust_full: true,
+            show_exaltations: true,
             custom_clip_buttons: Default::default(),
             pending_clip_buttons_save: false,
             season_warnings: realmhound_core::settings::SeasonWarningSettings::default(),
@@ -1615,6 +1697,7 @@ impl LiveFeedPanel {
         self.show_loot_drops = settings.show_loot_drops;
         self.show_realm_warnings = settings.show_realm_warnings;
         self.show_dust_full = settings.show_dust_full;
+        self.show_exaltations = settings.show_exaltations;
         self.custom_clip_buttons = settings.custom_clip_buttons.clone();
         self.season_warnings = settings.season_warnings.clone();
 
@@ -2681,6 +2764,7 @@ impl LiveFeedPanel {
             FeedEntry::BossCall(_) => self.show_boss_calls,
             FeedEntry::Warning(_) => self.show_realm_warnings,
             FeedEntry::DustFull(_) => self.show_dust_full,
+            FeedEntry::Exaltation(_) => self.show_exaltations,
             _ => true,
         }
     }
@@ -3321,6 +3405,21 @@ impl LiveFeedPanel {
                         *dust_type,
                     )));
                 }
+                LiveEventView::Exaltation {
+                    class_type,
+                    stat,
+                    current,
+                    delta,
+                    is_milestone,
+                } => {
+                    self.push_entry(FeedEntry::Exaltation(ExaltationEntry::new(
+                        *class_type,
+                        *stat,
+                        *current,
+                        *delta,
+                        *is_milestone,
+                    )));
+                }
                 LiveEventView::KickAlert { name } => {
                     self.push_kick_alert(name.clone());
                 }
@@ -3944,6 +4043,9 @@ impl LiveFeedPanel {
                     FeedEntry::DustFull(dust) => {
                         self.render_dust_full_entry(ui, dust, sprite_renderer);
                     }
+                    FeedEntry::Exaltation(exalt) => {
+                        self.render_exaltation_entry(ui, exalt, sprite_renderer);
+                    }
                     FeedEntry::DirectMessage(dm) => {
                         let action = self.render_dm_entry(ui, dm, sprite_renderer);
                         match action {
@@ -4442,6 +4544,109 @@ impl LiveFeedPanel {
             egui::FontId::proportional(14.0),
             red,
         );
+
+        ui.add_space(4.0);
+    }
+
+    /// Render an exaltation gain entry using the same icon/text sizing as
+    /// dungeon-entry rows: banner for incremental progress, stat potion +
+    /// highlighted card for tier milestones (1/5..=5/5).
+    fn render_exaltation_entry(
+        &self,
+        ui: &mut Ui,
+        entry: &ExaltationEntry,
+        sprite_renderer: &mut SpriteRenderer,
+    ) {
+        use super::exalt_view::exalt_colors;
+
+        let (prefix, progress_text, delta_text, exalted) = entry.format_parts();
+        let (bg, outline) = if exalted {
+            (Color32::from_rgb(26, 46, 28), exalt_colors::GREEN)
+        } else if entry.is_milestone {
+            (
+                Color32::from_rgb(52, 44, 20),
+                Color32::from_rgb(225, 185, 70),
+            )
+        } else {
+            (Color32::TRANSPARENT, exalt_colors::BLUE)
+        };
+        let row_height = 32.0;
+
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::hover(),
+        );
+
+        ui.painter().rect_filled(rect, 4.0, bg);
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            4.0,
+            egui::Stroke::new(1.5_f32, outline),
+            egui::StrokeKind::Outside,
+        );
+
+        let cy = rect.center().y;
+
+        let time_str = Self::format_timestamp(entry.timestamp);
+        ui.painter().text(
+            egui::pos2(rect.left() + 10.0, cy),
+            egui::Align2::LEFT_CENTER,
+            &time_str,
+            egui::FontId::monospace(12.0),
+            Color32::GRAY,
+        );
+
+        let icon_size = 28.0;
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 76.0, cy - icon_size / 2.0),
+            egui::vec2(icon_size, icon_size),
+        );
+        let mut text_left = rect.left() + 80.0;
+        if sprite_renderer.draw_outlined_sprite_in_rect_tinted(
+            ui,
+            entry.icon_item_id(),
+            icon_rect,
+            Color32::WHITE,
+        ) {
+            text_left = icon_rect.right() + 8.0;
+        }
+
+        let font = egui::FontId::proportional(18.0);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &format!("{prefix} "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: Color32::WHITE,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &format!("{progress_text} "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if exalted {
+                    exalt_colors::BLUE
+                } else {
+                    exalt_colors::GRAYTXT
+                },
+                ..Default::default()
+            },
+        );
+        job.append(
+            &delta_text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: exalt_colors::GREEN,
+                ..Default::default()
+            },
+        );
+        let galley = ui.painter().layout_job(job);
+        let text_pos = egui::pos2(text_left, cy - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, Color32::WHITE);
 
         ui.add_space(4.0);
     }
@@ -6629,6 +6834,50 @@ mod tests {
         dungeon_runs: i32,
     ) -> crate::panels::taskbar::CombinedVariant {
         combined_variant_marks(&[(mark_id, mark_count)], dungeon_runs)
+    }
+
+    #[test]
+    fn exaltation_entry_formats_progress_and_exalted_and_respects_filter() {
+        use realmhound_core::api::ExaltationStat;
+        use realmhound_core::loot::class_ids;
+
+        let in_progress =
+            ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 38, 1, false);
+        assert_eq!(
+            in_progress.format_summary(),
+            "Paladin: WIS progress 3/5 8/20 (+1)"
+        );
+        assert_eq!(
+            in_progress.icon_item_id(),
+            ExaltationStat::Wisdom.banner_item_id()
+        );
+
+        let milestone =
+            ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 50, 1, true);
+        assert_eq!(
+            milestone.format_summary(),
+            "Paladin: WIS increased! 4/5 0/25 (+1)"
+        );
+        assert_eq!(
+            milestone.icon_item_id(),
+            ExaltationStat::Wisdom.potion_item_id()
+        );
+
+        let maxed = ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 75, 1, true);
+        assert_eq!(
+            maxed.format_summary(),
+            "Paladin: WIS increased! 5/5 EXALTED (+1)"
+        );
+        assert_eq!(
+            maxed.icon_item_id(),
+            ExaltationStat::Wisdom.potion_item_id()
+        );
+
+        let mut panel = LiveFeedPanel::new();
+        let entry = FeedEntry::Exaltation(in_progress);
+        assert!(panel.entry_passes_filter(&entry));
+        panel.show_exaltations = false;
+        assert!(!panel.entry_passes_filter(&entry));
     }
 
     fn combined_variant_marks(

@@ -778,20 +778,17 @@ impl<'a> ExaltView<'a> {
         // Stat definitions: (name, raw_value, potion_id, portal_id)
         // Potion IDs: ATT=2591, DEF=2592, SPD=2593, DEX=2636, VIT=2612, WIS=2613, Life=2793, Mana=2794
         // Portal IDs: Spectral=23691, LostHalls=45092, Cultist=45155, Nest=4259, Kogbold=49433, Fungal=45679, O3=6218, Void=45075
-        let stats: [(&str, i32, i32, i32); 8] = [
-            ("ATT", exalt.attack as i32, 2591, 23691), // Spectral Penitentiary
-            ("DEF", exalt.defense as i32, 2592, 45092), // Lost Halls
-            ("SPD", exalt.speed as i32, 2593, 45155),  // Cultist Hideout
-            ("DEX", exalt.dexterity as i32, 2636, 4259), // The Nest
-            ("VIT", exalt.vitality as i32, 2612, 49433), // Kogbold Steamworks
-            ("WIS", exalt.wisdom as i32, 2613, 45679), // Fungal Cavern
-            ("HP", exalt.hp as i32, 2793, 6218),       // Oryx's Sanctuary
-            ("MP", exalt.mp as i32, 2794, 45075),      // The Void
+        use realmhound_core::api::ExaltationStat;
+        let stats: [(ExaltationStat, i32); 8] = [
+            (ExaltationStat::Attack, 23691),   // Spectral Penitentiary
+            (ExaltationStat::Defense, 45092),  // Lost Halls
+            (ExaltationStat::Speed, 45155),    // Cultist Hideout
+            (ExaltationStat::Dexterity, 4259), // The Nest
+            (ExaltationStat::Vitality, 49433), // Kogbold Steamworks
+            (ExaltationStat::Wisdom, 45679),   // Fungal Cavern
+            (ExaltationStat::Hp, 6218),        // Oryx's Sanctuary
+            (ExaltationStat::Mp, 45075),       // The Void
         ];
-
-        // Thresholds: 0, 5, 15, 30, 50, 75
-        let thresholds = [0, 5, 15, 30, 50, 75];
-        let needed_per_level = [5, 10, 15, 20, 25]; // Completions needed: 0->1, 1->2, 2->3, 3->4, 4->5
 
         let surf = ExaltSurfaces::from_visuals(ui.visuals());
         let row_bg = surf.fill;
@@ -801,28 +798,11 @@ impl<'a> ExaltView<'a> {
         let pad = 8.0;
         let icon = 18.0;
 
-        for (name, raw, potion_id, portal_id) in stats {
-            let level = if raw >= 75 {
-                5
-            } else if raw >= 50 {
-                4
-            } else if raw >= 30 {
-                3
-            } else if raw >= 15 {
-                2
-            } else if raw >= 5 {
-                1
-            } else {
-                0
-            };
-
-            let (progress, max_progress) = if level >= 5 {
-                (25, 25)
-            } else {
-                let threshold = thresholds[level as usize];
-                let needed = needed_per_level[level as usize];
-                ((raw - threshold) as i32, needed)
-            };
+        for (stat, portal_id) in stats {
+            let name = stat.label();
+            let raw = exalt.stat_raw(stat);
+            let potion_id = stat.potion_item_id();
+            let (level, progress, max_progress) = exalt_proficiency::stat_tier_progress(raw);
             let frac = if max_progress > 0 {
                 (progress as f32 / max_progress as f32).clamp(0.0, 1.0)
             } else {

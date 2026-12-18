@@ -17,8 +17,9 @@ pub use character::{
     accelerator_info, debug_order_alignment, decode_pcstats, decode_pcstats_debug,
     get_unmapped_pcstats, parse_accelerators, parse_account_data, parse_char_list,
     pet_ability_name, AcceleratorInfo, AccountAccelerator, AccountData, AccountVault, BiomeStats,
-    CharacterClass, CharacterStats, ClassExaltation, DungeonStats, GiftStorage, MaterialStorage,
-    Pet, PetAbility, PetInventoryItem, PotionStorage, RealmCharacter, StorageItem, VaultChest,
+    CharacterClass, CharacterStats, ClassExaltation, DungeonStats, ExaltationStat,
+    ExaltationStatChange, GiftStorage, MaterialStorage, Pet, PetAbility, PetInventoryItem,
+    PotionStorage, RealmCharacter, StorageItem, VaultChest,
 };
 pub use client::{ApiError, RotmgApiClient};
 pub use crucible::{parse_crucible_defs, CrucibleDef, CrucibleEffect, CrucibleStatMod};

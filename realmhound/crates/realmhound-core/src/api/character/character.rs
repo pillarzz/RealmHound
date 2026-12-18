@@ -82,6 +82,93 @@ impl CharacterClass {
     }
 }
 
+/// One of the 8 exaltation stats, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ExaltationStat {
+    Attack,
+    Defense,
+    Speed,
+    Dexterity,
+    Vitality,
+    Wisdom,
+    Hp,
+    Mp,
+}
+
+impl ExaltationStat {
+    pub const ALL: [Self; 8] = [
+        Self::Attack,
+        Self::Defense,
+        Self::Speed,
+        Self::Dexterity,
+        Self::Vitality,
+        Self::Wisdom,
+        Self::Hp,
+        Self::Mp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Attack => "ATT",
+            Self::Defense => "DEF",
+            Self::Speed => "SPD",
+            Self::Dexterity => "DEX",
+            Self::Vitality => "VIT",
+            Self::Wisdom => "WIS",
+            Self::Hp => "HP",
+            Self::Mp => "MP",
+        }
+    }
+
+    /// Object type ID of the corresponding Exaltation Banner item sprite.
+    pub fn banner_item_id(self) -> i32 {
+        match self {
+            Self::Attack => 27010,
+            Self::Defense => 27011,
+            Self::Dexterity => 27012,
+            Self::Speed => 27013,
+            Self::Vitality => 27014,
+            Self::Wisdom => 27015,
+            Self::Hp => 27016,
+            Self::Mp => 27017,
+        }
+    }
+
+    /// Object type ID of the corresponding stat potion sprite.
+    pub fn potion_item_id(self) -> i32 {
+        match self {
+            Self::Attack => 2591,
+            Self::Defense => 2592,
+            Self::Speed => 2593,
+            Self::Dexterity => 2636,
+            Self::Vitality => 2612,
+            Self::Wisdom => 2613,
+            Self::Hp => 2793,
+            Self::Mp => 2794,
+        }
+    }
+}
+
+/// A capped exaltation progress gain on a single stat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExaltationStatChange {
+    pub stat: ExaltationStat,
+    /// Raw completions before the change (capped at `ClassExaltation::MAX_RAW`).
+    pub previous: u32,
+    /// Raw completions after the change (capped at `ClassExaltation::MAX_RAW`).
+    pub current: u32,
+    /// Effective gain toward the cap (`current - previous`, always >= 1).
+    pub delta: u32,
+}
+
+impl ExaltationStatChange {
+    /// True when this gain crossed into a higher exaltation tier (1/5..=5/5).
+    pub fn is_milestone(&self) -> bool {
+        ClassExaltation::raw_to_exalt_level(self.current)
+            > ClassExaltation::raw_to_exalt_level(self.previous)
+    }
+}
+
 /// Exaltation progress for a single class.
 /// Raw values represent dungeon completion counts toward exaltations.
 /// Use `exalt_level()` to convert raw values to 0-5 exalt levels.
@@ -108,6 +195,9 @@ pub struct ClassExaltation {
 }
 
 impl ClassExaltation {
+    /// Raw completions required to reach exalt level 5 (maxed).
+    pub const MAX_RAW: u32 = 75;
+
     /// Convert a raw exaltation value to exalt level (0-5).
     /// Thresholds: 0-4=0, 5-14=1, 15-29=2, 30-49=3, 50-74=4, 75+=5
     pub fn raw_to_exalt_level(raw: u32) -> u8 {
@@ -119,6 +209,42 @@ impl ClassExaltation {
             50..=74 => 4,
             _ => 5,
         }
+    }
+
+    /// Raw completion count for a given stat.
+    pub fn stat_raw(&self, stat: ExaltationStat) -> u32 {
+        match stat {
+            ExaltationStat::Attack => self.attack,
+            ExaltationStat::Defense => self.defense,
+            ExaltationStat::Speed => self.speed,
+            ExaltationStat::Dexterity => self.dexterity,
+            ExaltationStat::Vitality => self.vitality,
+            ExaltationStat::Wisdom => self.wisdom,
+            ExaltationStat::Hp => self.hp,
+            ExaltationStat::Mp => self.mp,
+        }
+    }
+
+    /// Return all stats that increased between `self` and `next`, capping both
+    /// sides at [`Self::MAX_RAW`] so gains past 5/5 are ignored.
+    pub fn diff_capped_gains(&self, next: &Self) -> Vec<ExaltationStatChange> {
+        ExaltationStat::ALL
+            .into_iter()
+            .filter_map(|stat| {
+                let previous = self.stat_raw(stat).min(Self::MAX_RAW);
+                let current = next.stat_raw(stat).min(Self::MAX_RAW);
+                if current > previous {
+                    Some(ExaltationStatChange {
+                        stat,
+                        previous,
+                        current,
+                        delta: current - previous,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Get attack exalt level (0-5).

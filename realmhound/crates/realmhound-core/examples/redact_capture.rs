@@ -154,6 +154,7 @@ mod tests {
         RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,

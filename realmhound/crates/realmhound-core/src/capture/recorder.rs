@@ -6,11 +6,12 @@
 //! feasibility spike and as a fixture format for combat-reconstruction tests.
 //!
 //! File format (`.rhcap`), little-endian:
-//! - Magic: `b"RHCAP\x02"` (6 bytes)
-//! - Repeated frames: `[ts_nanos: i64][format: u8][len: u32][data: len bytes]`
-//! - Format identifiers: 0 = Ethernet, 1 = raw IP, 2 = DLT_NULL, 3 = DLT_LOOP.
+//! - Magic: `b"RHCAP\x03"` (6 bytes)
+//! - Repeated frames: `[ts_nanos: i64][format: u8][interface_id: u16][len: u32][data: len bytes]`
+//! - Format identifiers: 0 = Ethernet, 1 = raw IP, 2 = DLT_NULL, 3 = DLT_LOOP, 4 = Linux SLL, 5 = Linux SLL2.
 //!
-//! Version 1 (`b"RHCAP\x01"`) has no format byte and is read as Ethernet.
+//! Version 1 (`b"RHCAP\x01"`) has no format or interface_id bytes (read as Ethernet, id 0).
+//! Version 2 (`b"RHCAP\x02"`) has no interface_id bytes (read as id 0).
 //!
 //! `ts_nanos` is nanoseconds since the Unix epoch. `data` is the raw captured
 //! bytes (link-layer through TCP payload), identical to what capture delivers.
@@ -26,7 +27,7 @@ use chrono::{DateTime, Utc};
 use super::{PacketFormat, RawPacket};
 use crate::protocol::{Packet, PacketType};
 
-const MAGIC: &[u8; 6] = b"RHCAP\x02";
+const MAGIC: &[u8; 6] = b"RHCAP\x03";
 
 /// Directory where session captures are written: `captures/` under the
 /// per-user local data directory (see [`crate::storage::StorageRoot`]).
@@ -218,6 +219,7 @@ impl CaptureWriter {
         let ts_nanos = packet.timestamp.timestamp_nanos_opt().unwrap_or(0);
         self.inner.write_all(&ts_nanos.to_le_bytes())?;
         self.inner.write_all(&[packet.packet_format.code()])?;
+        self.inner.write_all(&packet.interface_id.to_le_bytes())?;
         let len = packet.data.len() as u32;
         self.inner.write_all(&len.to_le_bytes())?;
         self.inner.write_all(&packet.data)?;
@@ -283,12 +285,13 @@ pub fn read_capture(path: &Path) -> io::Result<Vec<RawPacket>> {
 
     let mut magic = [0u8; 6];
     reader.read_exact(&mut magic)?;
-    if &magic[..5] != b"RHCAP" || !matches!(magic[5], 1 | 2) {
+    if &magic[..5] != b"RHCAP" || !matches!(magic[5], 1..=3) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a RealmHound capture file (bad magic)",
         ));
     }
+    let version = magic[5];
 
     let mut packets = Vec::new();
     loop {
@@ -299,7 +302,7 @@ pub fn read_capture(path: &Path) -> io::Result<Vec<RawPacket>> {
         reader.read_exact(&mut ts_buf[1..])?;
         let ts_nanos = i64::from_le_bytes(ts_buf);
 
-        let packet_format = if magic[5] == 1 {
+        let packet_format = if version == 1 {
             PacketFormat::Ethernet
         } else {
             let mut format = [0u8; 1];
@@ -310,6 +313,14 @@ pub fn read_capture(path: &Path) -> io::Result<Vec<RawPacket>> {
                     format!("unsupported capture packet format {}", format[0]),
                 )
             })?
+        };
+
+        let interface_id = if version >= 3 {
+            let mut iface_buf = [0u8; 2];
+            reader.read_exact(&mut iface_buf)?;
+            u16::from_le_bytes(iface_buf)
+        } else {
+            0
         };
 
         let mut len_buf = [0u8; 4];
@@ -323,6 +334,7 @@ pub fn read_capture(path: &Path) -> io::Result<Vec<RawPacket>> {
         packets.push(RawPacket {
             timestamp,
             packet_format,
+            interface_id,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,
@@ -349,6 +361,7 @@ mod tests {
         RawPacket {
             timestamp: Utc::now(),
             packet_format: PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,
@@ -394,6 +407,7 @@ mod tests {
         RawPacket {
             timestamp: Utc::now(),
             packet_format: PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,
@@ -614,6 +628,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::Ethernet,
+                interface_id: 1,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![1, 2, 3, 4],
@@ -621,6 +636,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::RawIp,
+                interface_id: 2,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![],
@@ -628,6 +644,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::Loopback,
+                interface_id: 3,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![9; 100],
@@ -635,6 +652,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::LoopbackNetwork,
+                interface_id: 4,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![0; 40],
@@ -642,6 +660,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::LinuxSll,
+                interface_id: 5,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![0; 16],
@@ -649,6 +668,7 @@ mod tests {
             RawPacket {
                 timestamp: Utc::now(),
                 packet_format: PacketFormat::LinuxSll2,
+                interface_id: 6,
                 #[cfg(feature = "latency-diagnostics")]
                 enqueued_at: None,
                 data: vec![0; 20],
@@ -670,6 +690,7 @@ mod tests {
             assert_eq!(a.data, b.data);
             assert_eq!(a.timestamp, b.timestamp);
             assert_eq!(a.packet_format, b.packet_format);
+            assert_eq!(a.interface_id, b.interface_id);
         }
     }
 
@@ -715,10 +736,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_version_two_with_default_interface_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.rhcap");
+        let ts_nanos = 1_700_000_000_123_456_789i64;
+        let data = [5, 6, 7, 8];
+        let mut file = b"RHCAP\x02".to_vec();
+        file.extend_from_slice(&ts_nanos.to_le_bytes());
+        file.push(PacketFormat::RawIp.code());
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&data);
+        fs::write(&path, file).unwrap();
+
+        let packets = read_capture(&path).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].packet_format, PacketFormat::RawIp);
+        assert_eq!(packets[0].interface_id, 0);
+        assert_eq!(packets[0].data, data);
+    }
+
+    #[test]
     fn rejects_unknown_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("unknown-version.rhcap");
-        fs::write(&path, b"RHCAP\x03").unwrap();
+        fs::write(&path, b"RHCAP\x04").unwrap();
         assert_eq!(
             read_capture(&path).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -732,6 +773,7 @@ mod tests {
         let mut file = MAGIC.to_vec();
         file.extend_from_slice(&0i64.to_le_bytes());
         file.push(PacketFormat::RawIp.code());
+        file.extend_from_slice(&0u16.to_le_bytes());
         file.extend_from_slice(&4u32.to_le_bytes());
         file.extend_from_slice(&[1, 2, 3, 4]);
         for length in MAGIC.len() + 1..file.len() {

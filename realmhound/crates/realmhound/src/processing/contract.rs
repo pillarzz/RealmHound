@@ -414,6 +414,14 @@ pub struct ViewState {
     pub capture_unsync_ms: u64,
     /// Queue overflow drops (capture thread faster than consumer).
     pub capture_queue_drops: u64,
+    /// Outbound decoy/fake segments dropped (SYN-TTL baseline or MD5 option).
+    pub capture_decoys_dropped: u64,
+    /// Competing first-segment candidates rejected during HELLO probing.
+    pub capture_hello_rejected: u64,
+    /// Overlapping TCP payload bytes trimmed during reassembly.
+    pub capture_overlap_trimmed: u64,
+    /// True if a SYN-started connection saw outbound data without decoding HELLO within 3s.
+    pub capture_hello_missing: bool,
     /// Generation of the mission tracker (bumps on any mission-state change).
     pub mission_view_gen: u64,
     /// Generation of the released access token (bumps on a changed token).
@@ -457,6 +465,10 @@ impl ViewState {
             capture_packets_dropped: 0,
             capture_unsync_ms: 0,
             capture_queue_drops: 0,
+            capture_decoys_dropped: 0,
+            capture_hello_rejected: 0,
+            capture_overlap_trimmed: 0,
+            capture_hello_missing: false,
             mission_view_gen: 0,
             token_gen: 0,
             party_rev: 0,

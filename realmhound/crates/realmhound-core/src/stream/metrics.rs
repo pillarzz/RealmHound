@@ -39,6 +39,14 @@ pub struct CaptureMetrics {
     pub kernel_drops: u32,
     /// Queue-level drops (bounded queue overflow).
     pub queue_drops: u64,
+    /// Outbound decoy/fake segments filtered (low TTL vs SYN baseline or TCP MD5 option).
+    pub decoy_segments_dropped: u64,
+    /// Competing first-segment candidates rejected during HELLO probing.
+    pub hello_candidates_rejected: u64,
+    /// Overlapping TCP payload bytes trimmed during stream reassembly (e.g. DPI seqovl).
+    pub overlap_bytes_trimmed: u64,
+    /// True if a SYN-started connection saw outbound payload for >3s without decoding a HELLO.
+    pub hello_missing_detected: bool,
     /// Last time a gap-skip or drop event occurred (for recent-window health).
     pub last_degraded_event: Option<Instant>,
     /// Previous health state (for transition logging).
@@ -67,6 +75,10 @@ impl CaptureMetrics {
             unsync_duration_ms: 0,
             kernel_drops: 0,
             queue_drops: 0,
+            decoy_segments_dropped: 0,
+            hello_candidates_rejected: 0,
+            overlap_bytes_trimmed: 0,
+            hello_missing_detected: false,
             last_degraded_event: None,
             prev_health: CaptureHealth::Healthy,
             last_log: None,
@@ -93,6 +105,26 @@ impl CaptureMetrics {
     /// Record a packet dropped because the cipher was not synced.
     pub fn record_unsynced_drop(&mut self) {
         self.packets_dropped_unsynced += 1;
+    }
+
+    /// Record a filtered outbound decoy/fake segment (TTL baseline or TCP MD5 option).
+    pub fn record_decoy_drop(&mut self) {
+        self.decoy_segments_dropped += 1;
+    }
+
+    /// Record rejected competing candidates during HELLO probing.
+    pub fn record_hello_candidates_rejected(&mut self, count: u64) {
+        self.hello_candidates_rejected += count;
+    }
+
+    /// Record overlapping TCP bytes trimmed during reassembly.
+    pub fn record_overlap_trimmed(&mut self, bytes: u64) {
+        self.overlap_bytes_trimmed += bytes;
+    }
+
+    /// Update whether a SYN-started connection is missing its HELLO packet.
+    pub fn set_hello_missing(&mut self, missing: bool) {
+        self.hello_missing_detected = missing;
     }
 
     /// Update the sync state of both directions and accumulate unsynced time.

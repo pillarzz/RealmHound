@@ -442,6 +442,12 @@ pub struct PacketProcessor {
     /// connection is verified so an unverified/foreign candidate never releases
     /// credentials. Cleared when the candidate is discarded.
     pending_credential: Option<PendingCredential>,
+    /// Capture timestamp of the most recent non-terminating **incoming**
+    /// (server → client, `src_port == 2050`) TCP segment seen on
+    /// `main_connection` (seeded on `HELLO`). Outbound retransmissions on a dead
+    /// VPN socket do NOT refresh this, so silent VPN drops without FIN/RST are
+    /// detected immediately.
+    last_main_incoming_ts: Option<chrono::DateTime<chrono::Utc>>,
     /// Last applied generation for Realm-API account-data completions.
     last_account_gen: u64,
     /// Last applied generation for seasonal-mission completions.
@@ -509,6 +515,12 @@ const PENDING_EVENT_CAP: usize = 4096;
 /// never identifies itself in this window is dropped so its buffered events are
 /// released and the main slot is freed for the next connection.
 const IDENTITY_TIMEOUT_MS: i64 = 60_000;
+
+/// How long `main_connection` must receive zero **incoming** server packets
+/// before a new `HELLO` on a different socket is treated as a reconnect after a
+/// silent network/VPN drop (no FIN/RST) rather than a simultaneous mule client.
+/// Live RotMG servers send `NewTick`/`Ping` every ~200 ms (10+ ticks in 2 s).
+const STALE_MAIN_CONNECTION_MS: i64 = 2_000;
 
 /// How long after an empty `BloodRitual` spawn snapshot the game has to report the
 /// active id before the ritual is treated as switched off. Captures show the id
@@ -605,6 +617,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -725,6 +738,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -797,6 +811,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -886,6 +901,10 @@ impl PacketProcessor {
             capture_packets_dropped: metrics.packets_dropped_unsynced,
             capture_unsync_ms: metrics.total_unsync_duration_ms(),
             capture_queue_drops: metrics.queue_drops,
+            capture_decoys_dropped: metrics.decoy_segments_dropped,
+            capture_hello_rejected: metrics.hello_candidates_rejected,
+            capture_overlap_trimmed: metrics.overlap_bytes_trimmed,
+            capture_hello_missing: metrics.hello_missing_detected,
             mission_view_gen: self.mission_tracker.generation(),
             token_gen: self.token_gen,
             party_rev: self.party.rev,
@@ -2408,6 +2427,25 @@ impl PacketProcessor {
         }
     }
 
+    /// Clear live-session state when the main connection closes (FIN/RST) or
+    /// is superseded after going silent (e.g. VPN tunnel teardown without FIN/RST).
+    fn handle_main_disconnect(&mut self) {
+        self.session.on_disconnect();
+        self.last_main_incoming_ts = None;
+        self.live_char_id = None;
+        self.live_stat_raw.clear();
+        self.live_blood_ritual_observed.clear();
+        self.blood_ritual_clear_at = None;
+        self.char_view_gen += 1;
+        self.combat.on_disconnect(now_ms());
+        self.forward_dungeon_freeze();
+        self.realm_entered_at = None;
+        let reset = self.realm_discovery.reset(false);
+        self.emit_realm_discovery(reset);
+        self.pending_events.clear();
+        self.pending_credential = None;
+    }
+
     /// Process a batch of raw captured packets, returning the ordered updates
     /// the UI should apply.
     pub fn process_available(&mut self, raw_packets: Vec<RawPacket>) -> Vec<UiUpdate> {
@@ -2458,10 +2496,8 @@ impl PacketProcessor {
                     }
                 }
 
-                // Multi-client isolation: detect main connection disconnect
-                if (segment.flags.fin || segment.flags.rst)
-                    && self.session.connection.main_connection.is_some()
-                {
+                // Multi-client isolation: track main connection liveness and detect disconnect
+                if let Some(main_key) = self.session.connection.main_connection {
                     let (seg_key, _) = ConnectionKey::from_packet(
                         segment.src_ip,
                         segment.src_port,
@@ -2469,25 +2505,20 @@ impl PacketProcessor {
                         segment.dst_port,
                         2050,
                     );
-                    if Some(seg_key) == self.session.connection.main_connection {
-                        if segment.flags.rst {
-                            tracing::warn!("[CAPTURE] Main connection reset (RST)");
-                        } else {
-                            tracing::debug!("[CAPTURE] Main connection closed (FIN)");
+                    if seg_key == main_key {
+                        if segment.flags.fin || segment.flags.rst {
+                            if segment.flags.rst {
+                                tracing::warn!("[CAPTURE] Main connection reset (RST)");
+                            } else {
+                                tracing::debug!("[CAPTURE] Main connection closed (FIN)");
+                            }
+                            self.handle_main_disconnect();
+                        } else if segment.src_port == 2050 {
+                            // Only incoming server traffic proves the socket is
+                            // still alive; outbound retransmissions on a dead
+                            // VPN tunnel must not refresh liveness.
+                            self.last_main_incoming_ts = Some(segment.timestamp);
                         }
-                        self.session.on_disconnect();
-                        self.live_char_id = None;
-                        self.live_stat_raw.clear();
-                        self.live_blood_ritual_observed.clear();
-                        self.blood_ritual_clear_at = None;
-                        self.char_view_gen += 1;
-                        self.combat.on_disconnect(now_ms());
-                        self.forward_dungeon_freeze();
-                        self.realm_entered_at = None;
-                        let reset = self.realm_discovery.reset(false);
-                        self.emit_realm_discovery(reset);
-                        self.pending_events.clear();
-                        self.pending_credential = None;
                     }
                 }
 
@@ -2516,8 +2547,33 @@ impl PacketProcessor {
                                 2050,
                             );
 
+                            // If the previous main connection vanished silently (e.g. VPN
+                            // tunnel teardown without FIN/RST), release it so the new
+                            // connection isn't permanently rejected as a mule/alt.
+                            if let Some(existing) = self.session.connection.main_connection {
+                                if existing != conn_key {
+                                    if let Some(last_ts) = self.last_main_incoming_ts {
+                                        let silent_ms = packet
+                                            .timestamp
+                                            .signed_duration_since(last_ts)
+                                            .num_milliseconds();
+                                        if silent_ms >= STALE_MAIN_CONNECTION_MS {
+                                            tracing::info!(
+                                                "[ACCOUNT] Previous main connection {} had no server traffic for {}ms \
+                                                 (VPN/network drop without FIN/RST); releasing for {}",
+                                                existing,
+                                                silent_ms,
+                                                conn_key
+                                            );
+                                            self.handle_main_disconnect();
+                                        }
+                                    }
+                                }
+                            }
+
                             match self.session.evaluate_hello(conn_key) {
                                 HelloAction::Accept { needs_verification } => {
+                                    self.last_main_incoming_ts = Some(packet.timestamp);
                                     tracing::debug!(
                                         "[ACCOUNT] Tentative main connection: {} (verification={})",
                                         conn_key,
@@ -2552,6 +2608,7 @@ impl PacketProcessor {
                                     continue;
                                 }
                                 HelloAction::Reconnect => {
+                                    self.last_main_incoming_ts = Some(packet.timestamp);
                                     // Same-socket re-HELLO: rebind the token and
                                     // release it only if this socket is verified.
                                     if !hello.access_token.is_empty() {
@@ -6604,6 +6661,7 @@ mod isolation_gate_tests {
         realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: realmhound_core::capture::PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,
@@ -6645,6 +6703,136 @@ mod isolation_gate_tests {
         assert_eq!(p.live_char_id(), Some(7));
         assert!(!p.view_state().map_pauses_boost_timers);
         assert_eq!(p.view_state().loot_boost_secs, Some(600));
+    }
+
+    /// Build a RawIp IPv4/TCP frame from `127.0.0.1:port -> 127.0.0.1:2050`.
+    fn tcp_frame_at(
+        port: u16,
+        seq: u32,
+        flags: u8,
+        payload: &[u8],
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> realmhound_core::capture::RawPacket {
+        let total_len = (40 + payload.len()) as u16;
+        let mut data = vec![0u8; total_len as usize];
+        data[0] = 0x45;
+        data[2..4].copy_from_slice(&total_len.to_be_bytes());
+        data[8] = 64; // TTL
+        data[9] = 6; // TCP
+        data[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        data[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        data[20..22].copy_from_slice(&port.to_be_bytes());
+        data[22..24].copy_from_slice(&2050u16.to_be_bytes());
+        data[24..28].copy_from_slice(&seq.to_be_bytes());
+        data[32] = 0x50;
+        data[33] = flags;
+        data[40..].copy_from_slice(payload);
+        realmhound_core::capture::RawPacket {
+            timestamp,
+            packet_format: realmhound_core::capture::PacketFormat::RawIp,
+            interface_id: 0,
+            #[cfg(feature = "latency-diagnostics")]
+            enqueued_at: None,
+            data,
+        }
+    }
+
+    /// Build a minimal valid encrypted RotMG HELLO wire packet.
+    fn encoded_hello_wire() -> Vec<u8> {
+        use realmhound_core::crypto::{RC4Cipher, RotmgKeys};
+        use realmhound_core::protocol::PacketType;
+        // Minimal HelloPacket body: build_version (len=0), game_id (i32=0),
+        // access_token (len=0), key_time (i32=0), key (len=0), game_net (len=0)...
+        // HelloPacket::deserialize reads strings/ints permissively; provide enough
+        // zeroed fields for build_version, game_id, access_token, key_time, key.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&0u16.to_be_bytes()); // build_version ""
+        plain.extend_from_slice(&0i32.to_be_bytes()); // game_id
+        plain.extend_from_slice(&0u16.to_be_bytes()); // access_token ""
+        plain.extend_from_slice(&0i32.to_be_bytes()); // key_time
+        plain.extend_from_slice(&0u16.to_be_bytes()); // key []
+        plain.extend_from_slice(&0u16.to_be_bytes()); // map_json ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // entry_tag ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // game_net ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // game_net_user_id ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // play_platform ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // platform_token ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // user_token ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // client_token ""
+
+        let total = (5 + plain.len()) as u32;
+        let mut wire = Vec::with_capacity(total as usize);
+        wire.extend_from_slice(&total.to_be_bytes());
+        wire.push(PacketType::Hello.id());
+        let mut cipher = RC4Cipher::new(RotmgKeys::OUTGOING);
+        cipher.apply(&mut plain);
+        wire.extend_from_slice(&plain);
+        wire
+    }
+
+    #[test]
+    fn stale_main_connection_releases_on_new_hello_after_silent_vpn_drop() {
+        let t0 = chrono::Utc::now();
+        let mut p = tentative_with_saved_main("MAIN123");
+        // Main connection (port 1000) last received server traffic at t0, then
+        // VPN dropped without FIN/RST.
+        p.last_main_incoming_ts = Some(t0);
+
+        // Outbound TCP retransmissions on the dead socket at t0+1.5s and t0+2.5s
+        // must NOT refresh liveness.
+        p.process_available(vec![
+            tcp_frame_at(
+                1000,
+                500,
+                0x18,
+                &[1, 2, 3],
+                t0 + chrono::Duration::milliseconds(1500),
+            ),
+            tcp_frame_at(
+                1000,
+                500,
+                0x18,
+                &[1, 2, 3],
+                t0 + chrono::Duration::milliseconds(2500),
+            ),
+        ]);
+
+        // At t0+3s, RotMG reconnects on a new socket (port 2000) and sends SYN + HELLO.
+        let t1 = t0 + chrono::Duration::seconds(3);
+        let hello = encoded_hello_wire();
+        p.process_available(vec![
+            tcp_frame_at(2000, 100, 0x02, &[], t1),
+            tcp_frame_at(2000, 101, 0x18, &hello, t1),
+        ]);
+
+        // New socket took over main_connection instead of being ignored as a mule.
+        assert_eq!(
+            p.session.connection.main_connection.map(|k| k.client_port),
+            Some(2000)
+        );
+        assert_eq!(p.reassembler.ignored_count(), 0);
+    }
+
+    #[test]
+    fn active_main_connection_still_rejects_secondary_hello() {
+        let t0 = chrono::Utc::now();
+        let mut p = tentative_with_saved_main("MAIN123");
+        // Main connection (port 1000) received server traffic just 500ms ago.
+        p.last_main_incoming_ts = Some(t0);
+
+        let t1 = t0 + chrono::Duration::milliseconds(500);
+        let hello = encoded_hello_wire();
+        p.process_available(vec![
+            tcp_frame_at(2001, 100, 0x02, &[], t1),
+            tcp_frame_at(2001, 101, 0x18, &hello, t1),
+        ]);
+
+        // Secondary socket is still rejected as a mule/alt while main is alive.
+        assert_eq!(
+            p.session.connection.main_connection.map(|k| k.client_port),
+            Some(1000)
+        );
+        assert_eq!(p.reassembler.ignored_count(), 1);
     }
 
     /// A tentative connection's location must be buffered, not leaked to the UI.

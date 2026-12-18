@@ -1,7 +1,7 @@
 //! Narrow Linux capture process protocol. Only this executable needs CAP_NET_RAW.
 //! Stdout contains framed packets; stdin carries no commands and closes with the parent.
 
-use super::sniffer::MAX_CAPTURE_FRAME;
+use super::sniffer::{is_live_server_packet, MAX_CAPTURE_FRAME};
 use super::{
     packet_channel, CaptureError, CaptureHandle, NetworkInterface, PacketFormat, PacketReceiver,
     RawPacket, Sniffer, SnifferConfig, DEFAULT_QUEUE_CAPACITY,
@@ -422,6 +422,30 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn sll2_ifindex(format: PacketFormat, data: &[u8]) -> Option<u32> {
+    if format != PacketFormat::LinuxSll2 || data.len() < 8 {
+        return None;
+    }
+    let idx = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    (idx != 0).then_some(idx)
+}
+
+fn ifindex_to_interface_id(ifindex: u32) -> u16 {
+    u16::try_from(ifindex).unwrap_or_else(|_| ((ifindex & 0xffff) as u16).max(1))
+}
+
+fn resolve_ifindex_name(ifindex: u32) -> Option<String> {
+    let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    let ptr = unsafe { libc::if_indextoname(ifindex, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 fn read_packet(input: &mut impl Read) -> std::io::Result<RawPacket> {
     let mut header = [0u8; 17];
     input.read_exact(&mut header)?;
@@ -442,9 +466,13 @@ fn read_packet(input: &mut impl Read) -> std::io::Result<RawPacket> {
     })?;
     let mut data = vec![0; len];
     input.read_exact(&mut data)?;
+    let interface_id = sll2_ifindex(format, &data)
+        .map(ifindex_to_interface_id)
+        .unwrap_or(0);
     Ok(RawPacket {
         timestamp,
         packet_format: format,
+        interface_id,
         #[cfg(feature = "latency-diagnostics")]
         enqueued_at: None,
         data,
@@ -489,12 +517,32 @@ pub fn start(
     let iface = capture_interface_name(std::env::var("REALMHOUND_CAPTURE_INTERFACE").ok());
     let _ = detected_tx.send(iface.clone());
     let ver = helper_ver.number().unwrap_or(0);
-    tracing::info!("[CAPTURE] Capture started (interface={iface}, helper_v={ver})");
+    tracing::debug!("[CAPTURE] Capture started (interface={iface}, helper_v={ver})");
     let reader_handle = handle.clone();
     std::thread::spawn(move || {
+        let mut last_ifindex: u32 = 0;
+        let mut logged_fallback = false;
+        let mut ifindex_names: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
         loop {
             match read_packet(&mut output) {
                 Ok(packet) => {
+                    if let Some(ifindex) = sll2_ifindex(packet.packet_format, &packet.data) {
+                        if ifindex != last_ifindex && is_live_server_packet(&packet) {
+                            last_ifindex = ifindex;
+                            let name = ifindex_names
+                                .entry(ifindex)
+                                .or_insert_with(|| {
+                                    resolve_ifindex_name(ifindex)
+                                        .unwrap_or_else(|| format!("ifindex:{ifindex}"))
+                                })
+                                .clone();
+                            reader_handle.set_active_interface(&name, packet.packet_format);
+                        }
+                    } else if !logged_fallback && is_live_server_packet(&packet) {
+                        logged_fallback = true;
+                        reader_handle.set_active_interface(&iface, packet.packet_format);
+                    }
                     if tx.send(packet).is_err() {
                         break;
                     }
@@ -676,6 +724,7 @@ mod tests {
         let packet = RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: PacketFormat::LinuxSll2,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data: vec![1, 2, 3],
@@ -742,6 +791,23 @@ mod tests {
             parse_config(std::iter::empty()).unwrap(),
             SnifferConfig::default()
         );
+    }
+
+    #[test]
+    fn extracts_interface_id_from_sll2_frame() {
+        let mut data = vec![0u8; 20];
+        data[4..8].copy_from_slice(&7u32.to_be_bytes());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        bytes.push(PacketFormat::LinuxSll2.code());
+        bytes.extend_from_slice(&0i64.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&data);
+
+        let decoded = read_packet(&mut bytes.as_slice()).unwrap();
+        assert_eq!(decoded.interface_id, 7);
+        assert_eq!(sll2_ifindex(PacketFormat::LinuxSll, &data), None);
+        assert_eq!(sll2_ifindex(PacketFormat::LinuxSll2, &data[..4]), None);
     }
 
     #[test]

@@ -58,6 +58,12 @@ impl CaptureManager {
         self.detected_interface.as_deref()
     }
 
+    /// Re-enumerate network interfaces from the OS (e.g. after toggling a VPN
+    /// or clicking "Re-detect network").
+    pub fn refresh_interfaces(&mut self) {
+        self.interfaces = NetworkInterface::list_all().map_err(|e| e.to_string());
+    }
+
     /// Start packet capture with auto-detection of the active interface.
     ///
     /// Returns `Ok(())` on success, `Err(msg)` if startup fails.
@@ -86,10 +92,10 @@ impl CaptureManager {
         }
     }
 
-    /// Poll for the auto-detected interface name.
+    /// Poll for the active interface name.
     ///
-    /// Call this each frame. Once the interface is detected, subsequent
-    /// calls are no-ops and `detected_interface()` returns the name.
+    /// Call this each frame. Updates dynamically when a different adapter (such
+    /// as a hot-added VPN/TUN interface) begins carrying RotMG traffic.
     pub fn poll_detected_interface(&mut self) {
         if let Some(rx) = &mut self.detected_interface_rx {
             match rx.try_recv() {
@@ -102,6 +108,15 @@ impl CaptureManager {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     self.detected_interface_rx = None;
                 }
+            }
+        }
+        if let Some(active) = self
+            .capture_handle
+            .as_ref()
+            .and_then(|h| h.active_interface())
+        {
+            if self.detected_interface.as_deref() != Some(active.as_str()) {
+                self.detected_interface = Some(active);
             }
         }
     }

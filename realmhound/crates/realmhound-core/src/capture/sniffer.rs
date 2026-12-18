@@ -94,9 +94,11 @@ impl Default for SnifferConfig {
     fn default() -> Self {
         Self {
             timeout_ms: 100,
-            // Large kernel capture buffer to absorb bursts (e.g. under VPN,
-            // where smaller MTUs mean higher packet rates) and avoid drops.
-            buffer_size: 16 * 1024 * 1024, // 16MB buffer
+            // 4MB per-adapter kernel capture buffer: holds tens of seconds of
+            // RotMG traffic (even under VPNs with smaller MTUs) while keeping
+            // non-exclusive multi-interface capture memory bounded on Windows
+            // hosts with many virtual adapters (Docker/WSL/Hyper-V/VPNs).
+            buffer_size: 4 * 1024 * 1024,
             promiscuous: false,
             filter: None,
         }
@@ -108,6 +110,7 @@ pub struct Sniffer {
     capture: Capture<Active>,
     interface_name: String,
     packet_format: PacketFormat,
+    interface_id: u16,
 }
 
 /// Map a failure to open a capture device.
@@ -139,7 +142,8 @@ impl Sniffer {
     /// Returns an error if the interface cannot be opened, its packet format
     /// is unsupported, or the filter cannot be applied.
     pub fn new(interface: &NetworkInterface, config: SnifferConfig) -> Result<Self, CaptureError> {
-        let capture = Capture::from_device(interface.name.as_str())
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut capture = Capture::from_device(interface.name.as_str())
             .map_err(|e| CaptureError::InterfaceOpenFailed {
                 name: interface.name.clone(),
                 reason: e.to_string(),
@@ -151,12 +155,18 @@ impl Sniffer {
             .open()
             .map_err(|e| classify_open_error(&interface.name, e))?;
 
+        #[cfg(target_os = "linux")]
+        if capture.get_datalink() == pcap::Linktype(113) {
+            let _ = capture.set_datalink(pcap::Linktype(276));
+        }
+
         let linktype = capture.get_datalink();
         let packet_format = PacketFormat::from_linktype(linktype)?;
         let mut sniffer = Self {
             capture,
             interface_name: interface.name.clone(),
             packet_format,
+            interface_id: 0,
         };
 
         // Apply BPF filter for RotMG traffic
@@ -172,6 +182,14 @@ impl Sniffer {
             linktype.0
         );
         Ok(sniffer)
+    }
+
+    /// Tag captured packets with a non-zero interface identifier for
+    /// per-connection deduplication in multi-interface capture.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn with_interface_id(mut self, id: u16) -> Self {
+        self.interface_id = id;
+        self
     }
 
     /// Set a BPF filter on the capture.
@@ -194,6 +212,7 @@ impl Sniffer {
                 Ok(Some(RawPacket {
                     timestamp,
                     packet_format: self.packet_format,
+                    interface_id: self.interface_id,
                     #[cfg(feature = "latency-diagnostics")]
                     enqueued_at: None,
                     data: packet.data.to_vec(),
@@ -260,6 +279,9 @@ pub struct RawPacket {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     /// Framing of `data`, reported by the capture interface.
     pub packet_format: PacketFormat,
+    /// Stable identifier for the capture interface that delivered this packet
+    /// (`0` for single-interface, Linux `any`, or legacy `.rhcap` v1/v2 files).
+    pub interface_id: u16,
     /// Monotonic timestamp recorded immediately before capture-queue insertion.
     #[cfg(feature = "latency-diagnostics")]
     pub enqueued_at: Option<std::time::Instant>,
@@ -465,6 +487,8 @@ pub fn packet_channel(capacity: usize) -> (PacketSender, PacketReceiver) {
 pub struct CaptureHandle {
     /// Flag to signal the capture loop to stop
     stop_flag: Arc<AtomicBool>,
+    /// Display name of the interface most recently delivering RotMG traffic.
+    active_interface: Arc<Mutex<Option<String>>>,
     #[cfg(target_os = "linux")]
     linux_child: Option<Arc<Mutex<std::process::Child>>>,
 }
@@ -474,6 +498,7 @@ impl CaptureHandle {
     fn new() -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
+            active_interface: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
             linux_child: None,
         }
@@ -483,8 +508,20 @@ impl CaptureHandle {
     pub(super) fn with_linux_child(child: Arc<Mutex<std::process::Child>>) -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
+            active_interface: Arc::new(Mutex::new(None)),
             linux_child: Some(child),
         }
+    }
+
+    /// Most recently active interface name (updates dynamically when VPN/TUN
+    /// adapters take over traffic).
+    pub fn active_interface(&self) -> Option<String> {
+        self.active_interface.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_active_interface(&self, name: &str, format: PacketFormat) {
+        record_active_interface(&self.active_interface, name, format);
     }
 
     /// Stop the capture loop.
@@ -501,6 +538,41 @@ impl CaptureHandle {
     /// Check if stop has been requested.
     pub fn is_stopped(&self) -> bool {
         self.stop_flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Check whether a raw packet is an incoming non-RST RotMG server segment.
+///
+/// Used to detect which adapter is actually carrying live game traffic without
+/// flapping on outbound TCP retransmissions from a dying pre-VPN socket.
+pub(super) fn is_live_server_packet(packet: &RawPacket) -> bool {
+    crate::stream::parse_tcp_segment(packet)
+        .is_some_and(|seg| seg.src_port == ROTMG_PORT && !seg.flags.rst)
+}
+
+/// Update the active capture interface and log on initial detection or switch.
+pub(super) fn record_active_interface(
+    active_interface: &Mutex<Option<String>>,
+    name: &str,
+    format: PacketFormat,
+) {
+    if let Ok(mut active) = active_interface.lock() {
+        match active.as_deref() {
+            Some(prev) if prev == name => {}
+            Some(prev) => {
+                tracing::info!(
+                    "[CAPTURE] Active interface changed: {} -> {} ({:?})",
+                    prev,
+                    name,
+                    format
+                );
+                *active = Some(name.to_string());
+            }
+            None => {
+                tracing::info!("[CAPTURE] Active interface: {} ({:?})", name, format);
+                *active = Some(name.to_string());
+            }
+        }
     }
 }
 
@@ -568,11 +640,15 @@ pub fn start_capture(
     Ok((handle, rx))
 }
 
-/// Start capturing packets with auto-detection of the correct interface.
+/// Start capturing packets across all interfaces (non-exclusive) with
+/// background hot-add for newly appearing VPN/TUN adapters.
 ///
-/// Captures on all `interfaces` simultaneously, detects which one receives
-/// RotMG traffic, then closes the rest. Returns the capture handle, the packet
-/// receiver, and a oneshot receiver for the detected interface name.
+/// On Windows/macOS, all interfaces remain open into the shared queue (each
+/// packet is tagged with a unique `interface_id` so the reassembler can bind
+/// each TCP connection to its first-seen interface without losing traffic when
+/// a VPN/TUN adapter toggles). A background thread polls
+/// [`NetworkInterface::list_all`] every 5 seconds to hot-add new adapters
+/// without restarting capture.
 pub fn start_capture_auto_detect(
     interfaces: &[NetworkInterface],
     config: SnifferConfig,
@@ -593,7 +669,8 @@ pub fn start_capture_auto_detect(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        use std::sync::Mutex;
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicU16;
 
         if interfaces.is_empty() {
             return Err(CaptureError::NoInterfaces);
@@ -601,6 +678,7 @@ pub fn start_capture_auto_detect(
 
         let handle = CaptureHandle::new();
         let stop_flag = handle.stop_flag.clone();
+        let active_interface_name = handle.active_interface.clone();
 
         // Bounded, drop-oldest queue (see start_capture). The template `tx` keeps the
         // producer count >= 1 while threads are being spawned; each thread gets a clone
@@ -608,14 +686,16 @@ pub fn start_capture_auto_detect(
         // surviving capture thread has exited.
         let (tx, rx) = packet_channel(DEFAULT_QUEUE_CAPACITY);
 
-        // Channel to report which interface was detected
+        // Channel to report the first active interface detected (kept for callers
+        // that await the initial detection; `handle.active_interface()` tracks
+        // subsequent interface switches dynamically).
         let (detected_tx, detected_rx) = tokio::sync::oneshot::channel();
         let detected_tx = Arc::new(Mutex::new(Some(detected_tx)));
+        let last_active_id = Arc::new(AtomicU16::new(0));
+        let next_iface_id = Arc::new(AtomicU16::new(1));
+        let open_interfaces: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        // Flag to indicate when we've found the active interface
-        let found_interface = Arc::new(AtomicBool::new(false));
-
-        // Validate every interface's format before any thread can select a winner.
+        // Validate every interface's format before spawning capture threads.
         let mut sniffers = Vec::new();
         // Remembered so a machine that simply isn't set up for capture reports the
         // fix instead of a bare "no interfaces found".
@@ -633,7 +713,18 @@ pub fn start_capture_auto_detect(
 
             match Sniffer::new(interface, config.clone()) {
                 Ok(sniffer) => {
-                    sniffers.push((sniffer, interface.display_name().to_string()));
+                    let iface_id = alloc_interface_id(&next_iface_id);
+                    let sniffer = sniffer.with_interface_id(iface_id);
+                    open_interfaces
+                        .lock()
+                        .unwrap()
+                        .insert(interface.name.clone());
+                    sniffers.push((
+                        sniffer,
+                        iface_id,
+                        interface.name.clone(),
+                        interface.display_name().to_string(),
+                    ));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -653,102 +744,149 @@ pub fn start_capture_auto_detect(
         }
 
         let count = sniffers.len();
-        for (sniffer, iface_name) in sniffers {
+        for (sniffer, iface_id, sys_name, display_name) in sniffers {
+            spawn_interface_thread(
+                sniffer,
+                iface_id,
+                sys_name,
+                display_name,
+                stop_flag.clone(),
+                tx.clone(),
+                detected_tx.clone(),
+                active_interface_name.clone(),
+                last_active_id.clone(),
+                open_interfaces.clone(),
+            );
+        }
+
+        // Background interface hot-add poller (runs off the UI thread): checks
+        // `NetworkInterface::list_all()` every 5s and opens any newly appeared
+        // VPN/TUN adapters without restarting existing sniffers.
+        {
             let stop_flag = stop_flag.clone();
-            let found = found_interface.clone();
             let tx = tx.clone();
             let detected_tx = detected_tx.clone();
-            tracing::debug!("[CAPTURE] Started sniffer on {}", iface_name);
+            let active_interface_name = active_interface_name.clone();
+            let last_active_id = last_active_id.clone();
+            let next_iface_id = next_iface_id.clone();
+            let open_interfaces = open_interfaces.clone();
+            let poll_config = config.clone();
             std::thread::spawn(move || {
-                capture_on_interface(sniffer, iface_name, stop_flag, found, tx, detected_tx);
+                hot_add_interfaces_loop(
+                    poll_config,
+                    stop_flag,
+                    tx,
+                    detected_tx,
+                    active_interface_name,
+                    last_active_id,
+                    next_iface_id,
+                    open_interfaces,
+                );
             });
         }
 
-        // Drop the template sender so only the per-thread clones keep the queue open.
+        // Drop the template sender so only the per-thread + poller clones keep the queue open.
         drop(tx);
 
-        tracing::debug!("[CAPTURE] Auto-detect started on {} interfaces", count);
+        tracing::debug!(
+            "[CAPTURE] Non-exclusive capture started on {} interfaces (with 5s hot-add polling)",
+            count
+        );
 
         Ok((handle, rx, detected_rx))
     }
 }
 
-/// Capture loop for a single interface during auto-detection.
+/// Allocate a non-zero `u16` interface identifier (0 is reserved for legacy/single-interface).
 #[cfg(not(target_os = "linux"))]
-fn capture_on_interface(
-    mut sniffer: Sniffer,
-    interface_name: String,
-    stop_flag: Arc<AtomicBool>,
-    found_interface: Arc<AtomicBool>,
-    tx: PacketSender,
-    detected_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
-) {
-    while !stop_flag.load(Ordering::SeqCst) {
-        // If another interface was found, exit this thread
-        if found_interface.load(Ordering::SeqCst) {
-            tracing::debug!(
-                "[CAPTURE] Interface {} stopping (another interface found)",
-                interface_name
-            );
-            return;
-        }
-
-        match sniffer.next_packet() {
-            Ok(Some(packet)) => {
-                if crate::stream::parse_tcp_segment(&packet).is_none() {
-                    continue;
-                }
-                if found_interface.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                tracing::info!(
-                    "[CAPTURE] Active interface: {} ({:?})",
-                    interface_name,
-                    packet.packet_format
-                );
-
-                if let Ok(mut guard) = detected_tx.lock() {
-                    if let Some(tx) = guard.take() {
-                        let _ = tx.send(interface_name.clone());
-                    }
-                }
-
-                // Send the packet
-                if tx.send(packet).is_err() {
-                    tracing::warn!("[CAPTURE] Packet receiver dropped");
-                    return;
-                }
-
-                // Continue capturing on this interface only
-                capture_remaining(sniffer, stop_flag, tx);
-                return;
-            }
-            Ok(None) => {
-                // Timeout, continue
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[CAPTURE] Interface {} capture error: {}",
-                    interface_name,
-                    e
-                );
-                return;
-            }
+fn alloc_interface_id(counter: &std::sync::atomic::AtomicU16) -> u16 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
         }
     }
 }
 
-/// Continue capturing on the detected interface after auto-detection.
+/// Spawn a non-exclusive capture thread for a single interface.
 #[cfg(not(target_os = "linux"))]
-fn capture_remaining(mut sniffer: Sniffer, stop_flag: Arc<AtomicBool>, tx: PacketSender) {
+#[allow(clippy::too_many_arguments)]
+fn spawn_interface_thread(
+    sniffer: Sniffer,
+    iface_id: u16,
+    sys_name: String,
+    display_name: String,
+    stop_flag: Arc<AtomicBool>,
+    tx: PacketSender,
+    detected_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    active_interface_name: Arc<Mutex<Option<String>>>,
+    last_active_id: Arc<std::sync::atomic::AtomicU16>,
+    open_interfaces: Arc<Mutex<std::collections::HashSet<String>>>,
+) {
+    tracing::debug!(
+        "[CAPTURE] Started sniffer on {} (id={})",
+        display_name,
+        iface_id
+    );
+    std::thread::spawn(move || {
+        capture_on_interface_non_exclusive(
+            sniffer,
+            iface_id,
+            display_name,
+            stop_flag,
+            tx,
+            detected_tx,
+            active_interface_name,
+            last_active_id,
+        );
+        if let Ok(mut set) = open_interfaces.lock() {
+            set.remove(&sys_name);
+        }
+    });
+}
+
+/// Non-exclusive capture loop for a single interface.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn capture_on_interface_non_exclusive(
+    mut sniffer: Sniffer,
+    iface_id: u16,
+    display_name: String,
+    stop_flag: Arc<AtomicBool>,
+    tx: PacketSender,
+    detected_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    active_interface_name: Arc<Mutex<Option<String>>>,
+    last_active_id: Arc<std::sync::atomic::AtomicU16>,
+) {
     let mut last_dropped = 0u32;
     let mut last_if_dropped = 0u32;
     let mut last_queue_dropped = 0u64;
     let mut packet_count = 0u64;
+
     while !stop_flag.load(Ordering::SeqCst) {
         match sniffer.next_packet() {
             Ok(Some(packet)) => {
+                if last_active_id.load(Ordering::Relaxed) != iface_id
+                    && is_live_server_packet(&packet)
+                {
+                    last_active_id.store(iface_id, Ordering::Relaxed);
+                    record_active_interface(
+                        &active_interface_name,
+                        &display_name,
+                        packet.packet_format,
+                    );
+                    if let Ok(mut guard) = detected_tx.lock() {
+                        if let Some(ch) = guard.take() {
+                            let _ = ch.send(display_name.clone());
+                        }
+                    }
+                }
+
                 if tx.send(packet).is_err() {
+                    tracing::debug!(
+                        "[CAPTURE] Packet receiver dropped; stopping sniffer on {}",
+                        display_name
+                    );
                     return;
                 }
                 packet_count += 1;
@@ -764,12 +902,106 @@ fn capture_remaining(mut sniffer: Sniffer, stop_flag: Arc<AtomicBool>, tx: Packe
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::error!("[CAPTURE] Capture error: {}", e);
+                tracing::warn!(
+                    "[CAPTURE] Interface {} (id={}) capture ended: {}",
+                    display_name,
+                    iface_id,
+                    e
+                );
                 return;
             }
         }
     }
-    tracing::debug!("[CAPTURE] Capture stopped");
+    tracing::debug!(
+        "[CAPTURE] Capture stopped on {} (id={})",
+        display_name,
+        iface_id
+    );
+}
+
+/// Periodically poll for newly appeared network interfaces (e.g. VPN/TUN
+/// adapters created after launch) and attach sniffers without restarting.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn hot_add_interfaces_loop(
+    config: SnifferConfig,
+    stop_flag: Arc<AtomicBool>,
+    tx: PacketSender,
+    detected_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    active_interface_name: Arc<Mutex<Option<String>>>,
+    last_active_id: Arc<std::sync::atomic::AtomicU16>,
+    next_iface_id: Arc<std::sync::atomic::AtomicU16>,
+    open_interfaces: Arc<Mutex<std::collections::HashSet<String>>>,
+) {
+    const POLL_INTERVAL_MS: u64 = 5000;
+    const SLEEP_SLICE_MS: u64 = 250;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let mut waited = 0;
+        while waited < POLL_INTERVAL_MS {
+            if stop_flag.load(Ordering::SeqCst) || !tx.queue.consumer_alive.load(Ordering::Acquire)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(SLEEP_SLICE_MS));
+            waited += SLEEP_SLICE_MS;
+        }
+        if stop_flag.load(Ordering::SeqCst) || !tx.queue.consumer_alive.load(Ordering::Acquire) {
+            return;
+        }
+
+        let Ok(interfaces) = NetworkInterface::list_all() else {
+            continue;
+        };
+        for interface in interfaces {
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            if !cfg!(windows) && !interface.is_likely_active() {
+                continue;
+            }
+            let already_open = open_interfaces
+                .lock()
+                .map(|set| set.contains(&interface.name))
+                .unwrap_or(true);
+            if already_open {
+                continue;
+            }
+            match Sniffer::new(&interface, config.clone()) {
+                Ok(sniffer) => {
+                    let iface_id = alloc_interface_id(&next_iface_id);
+                    let sniffer = sniffer.with_interface_id(iface_id);
+                    if let Ok(mut set) = open_interfaces.lock() {
+                        set.insert(interface.name.clone());
+                    }
+                    tracing::debug!(
+                        "[CAPTURE] Hot-added newly appeared interface {} (id={})",
+                        interface.display_name(),
+                        iface_id
+                    );
+                    spawn_interface_thread(
+                        sniffer,
+                        iface_id,
+                        interface.name.clone(),
+                        interface.display_name().to_string(),
+                        stop_flag.clone(),
+                        tx.clone(),
+                        detected_tx.clone(),
+                        active_interface_name.clone(),
+                        last_active_id.clone(),
+                        open_interfaces.clone(),
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "[CAPTURE] Hot-add skipped {} ({})",
+                        interface.display_name(),
+                        e
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -820,6 +1052,7 @@ mod tests {
         RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: PacketFormat::Ethernet,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data: vec![byte],

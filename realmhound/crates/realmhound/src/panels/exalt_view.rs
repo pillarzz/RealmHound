@@ -780,14 +780,14 @@ impl<'a> ExaltView<'a> {
         // Portal IDs: Spectral=23691, LostHalls=45092, Cultist=45155, Nest=4259, Kogbold=49433, Fungal=45679, O3=6218, Void=45075
         use realmhound_core::api::ExaltationStat;
         let stats: [(ExaltationStat, i32); 8] = [
-            (ExaltationStat::Attack, 23691),    // Spectral Penitentiary
-            (ExaltationStat::Defense, 45092),   // Lost Halls
-            (ExaltationStat::Speed, 45155),     // Cultist Hideout
-            (ExaltationStat::Dexterity, 4259),  // The Nest
-            (ExaltationStat::Vitality, 49433),  // Kogbold Steamworks
-            (ExaltationStat::Wisdom, 45679),    // Fungal Cavern
-            (ExaltationStat::Hp, 6218),         // Oryx's Sanctuary
-            (ExaltationStat::Mp, 45075),        // The Void
+            (ExaltationStat::Attack, 23691),   // Spectral Penitentiary
+            (ExaltationStat::Defense, 45092),  // Lost Halls
+            (ExaltationStat::Speed, 45155),    // Cultist Hideout
+            (ExaltationStat::Dexterity, 4259), // The Nest
+            (ExaltationStat::Vitality, 49433), // Kogbold Steamworks
+            (ExaltationStat::Wisdom, 45679),   // Fungal Cavern
+            (ExaltationStat::Hp, 6218),        // Oryx's Sanctuary
+            (ExaltationStat::Mp, 45075),       // The Void
         ];
 
         let surf = ExaltSurfaces::from_visuals(ui.visuals());

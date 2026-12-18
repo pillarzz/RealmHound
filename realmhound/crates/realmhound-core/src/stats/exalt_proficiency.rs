@@ -404,15 +404,13 @@ mod tests {
         assert!(changes[0].is_milestone()); // 4/5 -> 5/5
         assert!(changes[1].is_milestone()); // 0/5 -> 1/5
         assert!(changes[2].is_milestone()); // 0/5 -> 1/5
-        assert!(
-            !ExaltationStatChange {
-                stat: ExaltationStat::Wisdom,
-                previous: 37,
-                current: 38,
-                delta: 1,
-            }
-            .is_milestone()
-        );
+        assert!(!ExaltationStatChange {
+            stat: ExaltationStat::Wisdom,
+            previous: 37,
+            current: 38,
+            delta: 1,
+        }
+        .is_milestone());
 
         assert_eq!(ExaltationStat::Attack.banner_item_id(), 27010);
         assert_eq!(ExaltationStat::Defense.banner_item_id(), 27011);

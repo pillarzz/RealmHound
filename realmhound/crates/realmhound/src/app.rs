@@ -4199,9 +4199,7 @@ impl RealmHoundApp {
                 ui.add_space(4.0);
                 settings_changed |= shadcn
                     .switch(ui, &mut current.show_exaltations, "Exaltation gains")
-                    .hover_tip(
-                        "Show a notification when a class gains exaltation progress.",
-                    )
+                    .hover_tip("Show a notification when a class gains exaltation progress.")
                     .changed();
 
                 ui.add_space(4.0);

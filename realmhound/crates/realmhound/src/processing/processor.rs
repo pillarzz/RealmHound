@@ -1223,8 +1223,18 @@ impl PacketProcessor {
     /// The worker-owned Live Feed context.
     pub fn feed_context(&self) -> FeedContext {
         let mut feed = self.feed.clone();
-        feed.learned_mod_sets = self.learned_mod_sets.clone();
-        feed.learned_event_tags = self.learned_event_tags.clone();
+        let (enabled, runs) = self.event_mod_learning_settings();
+        let mut sets = self.learned_mod_sets.clone();
+        let mut tags = self.learned_event_tags.clone();
+        crate::panels::live_feed::reconcile_event_mod_tags(
+            &mut sets,
+            &mut tags,
+            std::time::SystemTime::now(),
+            enabled,
+            runs,
+        );
+        feed.learned_mod_sets = sets;
+        feed.learned_event_tags = tags;
         feed.current.discovery_scope = self.realm_discovery.scope();
         feed.current.discovery_reset_at = self.realm_discovery.reset_at();
         feed.current.discoveries = self.realm_discovery.state();
@@ -1287,19 +1297,8 @@ impl PacketProcessor {
         }
     }
 
-    /// Record a dungeon entry's modifier set for learned event mods.
-    pub(crate) fn remember_dungeon_mods(&mut self, dungeon: &str, tokens: &[String]) {
-        self.remember_dungeon_mods_at(dungeon, tokens, std::time::Instant::now());
-    }
-
-    pub(crate) fn remember_dungeon_mods_at(
-        &mut self,
-        dungeon: &str,
-        tokens: &[String],
-        now: std::time::Instant,
-    ) {
-        let (enabled, runs) = self
-            .settings
+    fn event_mod_learning_settings(&self) -> (bool, usize) {
+        self.settings
             .read()
             .map(|s| {
                 (
@@ -1313,12 +1312,33 @@ impl PacketProcessor {
             .unwrap_or((
                 false,
                 realmhound_core::settings::LEARN_EVENT_MOD_RUNS_DEFAULT as usize,
-            ));
+            ))
+    }
+
+    /// Record a dungeon entry's modifier set for learned event mods.
+    pub(crate) fn remember_dungeon_mods(&mut self, dungeon: &str, tokens: &[String]) {
+        self.remember_dungeon_mods_at(dungeon, tokens, std::time::SystemTime::now());
+    }
+
+    pub(crate) fn remember_dungeon_mods_at(
+        &mut self,
+        dungeon: &str,
+        tokens: &[String],
+        now: std::time::SystemTime,
+    ) {
+        let (enabled, runs) = self.event_mod_learning_settings();
         crate::panels::live_feed::remember_dungeon_mods_tracked(
             &mut self.learned_mod_sets,
             &mut self.learned_event_tags,
             dungeon,
             tokens,
+            now,
+            enabled,
+            runs,
+        );
+        crate::panels::live_feed::reconcile_event_mod_tags(
+            &mut self.learned_mod_sets,
+            &mut self.learned_event_tags,
             now,
             enabled,
             runs,
@@ -1339,22 +1359,23 @@ impl PacketProcessor {
 
     /// Event-added modifier tokens currently removed from callouts for `dungeon`.
     pub fn learned_event_mods(&self, dungeon: &str, enabled: bool, runs: usize) -> Vec<String> {
-        if !enabled {
-            return Vec::new();
-        }
-        let active = crate::panels::live_feed::active_event_mods(
+        self.learned_event_mods_at(dungeon, enabled, runs, std::time::SystemTime::now())
+    }
+
+    fn learned_event_mods_at(
+        &self,
+        dungeon: &str,
+        enabled: bool,
+        runs: usize,
+        now: std::time::SystemTime,
+    ) -> Vec<String> {
+        crate::panels::live_feed::effective_event_mods(
+            &self.learned_mod_sets,
             &self.learned_event_tags,
             dungeon,
-            std::time::Instant::now(),
-        );
-        if !active.is_empty() {
-            return active;
-        }
-        crate::panels::live_feed::select_learned_mods(
             enabled,
             runs,
-            &self.learned_mod_sets,
-            dungeon,
+            now,
         )
     }
 
@@ -5632,6 +5653,7 @@ mod keyper_tests {
     #[test]
     fn learned_event_mods_are_available_to_the_worker() {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 2;
         p.remember_dungeon_mods("Snake Pit", &["m1".to_string()]);
         assert!(p.learned_event_mods("Snake Pit", true, 2).is_empty());
         p.remember_dungeon_mods("Snake Pit", &["m1".to_string()]);
@@ -5639,45 +5661,98 @@ mod keyper_tests {
             p.learned_event_mods("Snake Pit", true, 2),
             vec!["m1".to_string()]
         );
+        assert!(p.learned_event_mods("Snake Pit", true, 4).is_empty());
         assert!(p.learned_event_mods("Snake Pit", false, 2).is_empty());
     }
 
     #[test]
     fn learned_event_mods_clear_and_expire_worker_side() {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
-        let start = std::time::Instant::now();
+        let start = std::time::SystemTime::now();
+        let expired = start
+            + crate::panels::live_feed::EVENT_MOD_TAG_MAX_AGE
+            + std::time::Duration::from_secs(1);
         for _ in 0..3 {
             p.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
         }
         assert_eq!(
-            p.learned_event_mods("Snake Pit", true, 3),
+            p.learned_event_mods_at("Snake Pit", true, 3, start),
             vec!["m1".to_string()]
         );
+        // Expiry is observed before any new dungeon entry clears the history.
+        assert!(p
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
         p.remember_dungeon_mods_at("Snake Pit", &[], start + std::time::Duration::from_secs(1));
-        assert!(p.learned_event_mods("Snake Pit", true, 3).is_empty());
+        assert!(p
+            .learned_event_mods_at(
+                "Snake Pit",
+                true,
+                3,
+                start + std::time::Duration::from_secs(1)
+            )
+            .is_empty());
         p.remember_dungeon_mods_at(
             "Snake Pit",
             &["m1".to_string()],
             start + std::time::Duration::from_secs(2),
         );
-        assert!(p.learned_event_mods("Snake Pit", true, 3).is_empty());
+        assert!(p
+            .learned_event_mods_at(
+                "Snake Pit",
+                true,
+                3,
+                start + std::time::Duration::from_secs(2)
+            )
+            .is_empty());
 
         let mut q = PacketProcessor::new_for_test(AccountData::new());
         for _ in 0..3 {
             q.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
         }
         assert_eq!(
-            q.learned_event_mods("Snake Pit", true, 3),
+            q.learned_event_mods_at("Snake Pit", true, 3, start),
             vec!["m1".to_string()]
         );
-        q.remember_dungeon_mods_at(
-            "Snake Pit",
-            &["m1".to_string()],
-            start
-                + crate::panels::live_feed::EVENT_MOD_TAG_MAX_AGE
-                + std::time::Duration::from_secs(1),
+        assert!(q
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
+        q.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], expired);
+        assert!(q
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
+    }
+
+    #[test]
+    fn feed_context_reconciles_event_mod_tags_with_current_settings() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        let start = std::time::SystemTime::now();
+        for _ in 0..3 {
+            p.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        let feed = p.feed_context();
+        assert_eq!(
+            feed.learned_event_tags
+                .get("Snake Pit")
+                .map(|tags| tags.iter().map(|tag| tag.token.clone()).collect::<Vec<_>>()),
+            Some(vec!["m1".to_string()])
         );
-        assert!(q.learned_event_mods("Snake Pit", true, 3).is_empty());
+
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 4;
+        let feed = p.feed_context();
+        assert!(feed
+            .learned_event_tags
+            .get("Snake Pit")
+            .is_none_or(Vec::is_empty));
+
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 2;
+        let feed = p.feed_context();
+        assert_eq!(
+            feed.learned_event_tags
+                .get("Snake Pit")
+                .map(|tags| tags.iter().map(|tag| tag.token.clone()).collect::<Vec<_>>()),
+            Some(vec!["m1".to_string()])
+        );
     }
 
     #[test]

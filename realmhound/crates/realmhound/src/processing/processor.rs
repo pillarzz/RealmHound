@@ -914,6 +914,10 @@ impl PacketProcessor {
         self.party.clone()
     }
 
+    pub fn party_rev(&self) -> u64 {
+        self.party.rev
+    }
+
     /// Shared settings handle for worker-side side effects.
     pub fn settings_handle(&self) -> Arc<std::sync::RwLock<Settings>> {
         self.settings.clone()

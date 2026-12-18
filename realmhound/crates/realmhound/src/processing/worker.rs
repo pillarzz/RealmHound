@@ -13,6 +13,7 @@
 //! - worker -> audio: an [`AudioSender`] (audio commands are routed here, never
 //!   forwarded to the UI).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,14 +23,17 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use realmhound_core::account::AccountContext;
 use realmhound_core::capture::PacketReceiver;
+use realmhound_core::settings::{BanlistWarningMode, PartySettings, WatchlistWarningMode};
 use realmhound_core::watchlist::{PlayerStatus, Watchlist};
 use realmhound_core::{GameEvent, Settings};
 
 use crate::audio::AudioSender;
+use crate::sound::SoundType;
 
 use super::chat_log::ChatLogWriter;
 use super::contract::{
-    ControlMsg, LiveEventView, ModelSnapshot, SelectedIdentity, ShutdownReport, UiPayload, UiUpdate,
+    AudioCommand, ControlMsg, LiveEventView, ModelSnapshot, PartyView, SelectedIdentity,
+    ShutdownReport, UiPayload, UiUpdate,
 };
 use super::health::{CaptureState, HealthCounters};
 use super::processor::PacketProcessor;
@@ -278,6 +282,7 @@ pub fn spawn(
         chat_log,
         settings,
         watchlist,
+        party_alert_tracker: PartyAlertTracker::default(),
         auto_callout: None,
         exalts_fetched: false,
         wake: WakeThrottle::default(),
@@ -336,6 +341,8 @@ struct Worker {
     settings: Arc<RwLock<Settings>>,
     /// Watchlist snapshot for worker-side kick/join alerts.
     watchlist: Watchlist,
+    /// Per-party-stay dedup state for banlist/watchlist Live Feed alerts.
+    party_alert_tracker: PartyAlertTracker,
     /// Automatic dungeon callout currently on the clipboard.
     auto_callout: Option<AutoCallout>,
     /// One-shot exalt stats fetch, triggered by the first released token.
@@ -685,9 +692,54 @@ impl Worker {
                                 self.fetch_exalts_once(token);
                             }
                             if let UiPayload::Broadcast(event) = &payload {
-                                let local_leader = self.processor.party_view().is_local_leader;
-                                for alert in party_alerts(&self.watchlist, event, local_leader) {
-                                    self.processor.record_live_event(alert);
+                                if let GameEvent::PartyActionReceived {
+                                    player_id,
+                                    action_id: 2 | 6,
+                                } = event
+                                {
+                                    self.party_alert_tracker.on_member_left_by_id(*player_id);
+                                }
+                                let party_rev = self.processor.party_rev();
+                                if party_rev != self.party_alert_tracker.last_party_rev {
+                                    let party_view = self.processor.party_view();
+                                    self.party_alert_tracker.sync_party(&party_view);
+                                }
+                                if matches!(
+                                    event,
+                                    GameEvent::PartyListReceived(_)
+                                        | GameEvent::PartyMemberJoined(_)
+                                        | GameEvent::PartyJoinRequestResponse(_)
+                                ) {
+                                    let local_leader = self.processor.party_view().is_local_leader;
+                                    let (party_settings, banlist_sound, watchlist_sound) = self
+                                        .settings
+                                        .read()
+                                        .map(|s| {
+                                            (
+                                                s.party.clone(),
+                                                s.sound.banlist_check,
+                                                s.sound.watchlist_check,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    let outcome = party_alerts(
+                                        &self.watchlist,
+                                        &party_settings,
+                                        &mut self.party_alert_tracker,
+                                        event,
+                                        local_leader,
+                                    );
+                                    for alert in outcome.alerts {
+                                        self.processor.record_live_event(alert);
+                                    }
+                                    if outcome.banlist_alerted && banlist_sound {
+                                        self.audio_tx
+                                            .send(AudioCommand::Play(SoundType::BanlistCheck));
+                                    }
+                                    if outcome.watchlist_alerted && watchlist_sound {
+                                        self.audio_tx
+                                            .send(AudioCommand::Play(SoundType::WatchlistCheck));
+                                    }
                                 }
                             }
                             had_ui_updates = true;
@@ -1412,37 +1464,159 @@ impl Worker {
     }
 }
 
-/// Watchlist alerts carried by a party event.
+/// Tracks players already warned in the current party stay for "Only once" mode.
+#[derive(Default)]
+struct PartyAlertTracker {
+    last_party_rev: u64,
+    party_id: Option<i32>,
+    member_names: HashMap<i16, String>,
+    alerted_banned: HashSet<String>,
+    alerted_watched: HashSet<String>,
+}
+
+impl PartyAlertTracker {
+    fn clear(&mut self) {
+        self.party_id = None;
+        self.member_names.clear();
+        self.alerted_banned.clear();
+        self.alerted_watched.clear();
+    }
+
+    fn on_member_left_by_id(&mut self, player_id: i16) {
+        if let Some(name) = self.member_names.remove(&player_id) {
+            self.alerted_banned.remove(&name);
+            self.alerted_watched.remove(&name);
+        }
+    }
+
+    fn sync_party(&mut self, party: &PartyView) {
+        self.last_party_rev = party.rev;
+        if party.members.is_empty() && party.party_id == 0 {
+            self.clear();
+            return;
+        }
+        if party.party_id != 0 && self.party_id != Some(party.party_id) {
+            self.party_id = Some(party.party_id);
+            self.member_names.clear();
+            self.alerted_banned.clear();
+            self.alerted_watched.clear();
+        }
+        self.member_names.clear();
+        for m in &party.members {
+            self.member_names.insert(m.player_id, m.name.clone());
+        }
+        let current: HashSet<&str> = party.members.iter().map(|m| m.name.as_str()).collect();
+        self.alerted_banned.retain(|n| current.contains(n.as_str()));
+        self.alerted_watched
+            .retain(|n| current.contains(n.as_str()));
+    }
+}
+
+#[derive(Default)]
+struct PartyAlertOutcome {
+    alerts: Vec<LiveEventView>,
+    banlist_alerted: bool,
+    watchlist_alerted: bool,
+}
+
+/// Banlist and watchlist alerts carried by a party event.
 fn party_alerts(
     watchlist: &Watchlist,
+    party_settings: &PartySettings,
+    tracker: &mut PartyAlertTracker,
     event: &GameEvent,
     local_leader: bool,
-) -> Vec<LiveEventView> {
-    let mut alerts = Vec::new();
-    let mut kick_if_banned = |name: &str| {
-        if watchlist.check_player(name) == PlayerStatus::Banned {
-            alerts.push(LiveEventView::KickAlert {
-                name: name.to_string(),
-            });
+) -> PartyAlertOutcome {
+    let mut outcome = PartyAlertOutcome::default();
+    if !party_settings.mod_tools {
+        return outcome;
+    }
+
+    let check_member = |name: &str, tracker: &mut PartyAlertTracker, out: &mut PartyAlertOutcome| {
+        match watchlist.check_player(name) {
+            PlayerStatus::Banned => match party_settings.banlist_warning {
+                BanlistWarningMode::Off => {}
+                BanlistWarningMode::OnEveryPortalChange => {
+                    tracker.alerted_banned.insert(name.to_string());
+                    out.alerts.push(LiveEventView::KickAlert {
+                        name: name.to_string(),
+                    });
+                    out.banlist_alerted = true;
+                }
+                BanlistWarningMode::OnlyOnce => {
+                    if tracker.alerted_banned.insert(name.to_string()) {
+                        out.alerts.push(LiveEventView::KickAlert {
+                            name: name.to_string(),
+                        });
+                        out.banlist_alerted = true;
+                    }
+                }
+            },
+            PlayerStatus::Watched => match party_settings.watchlist_warning {
+                WatchlistWarningMode::Off => {}
+                WatchlistWarningMode::OnlyOnce => {
+                    if tracker.alerted_watched.insert(name.to_string()) {
+                        out.alerts.push(LiveEventView::WatchAlert {
+                            name: name.to_string(),
+                        });
+                        out.watchlist_alerted = true;
+                    }
+                }
+            },
+            PlayerStatus::Normal => {}
         }
     };
+
     match event {
         GameEvent::PartyListReceived(info) => {
+            if info.party_id != 0 && tracker.party_id != Some(info.party_id) {
+                tracker.party_id = Some(info.party_id);
+                tracker.member_names.clear();
+                tracker.alerted_banned.clear();
+                tracker.alerted_watched.clear();
+            }
+            tracker.member_names.clear();
+            for p in &info.party_players {
+                tracker.member_names.insert(p.id, p.name.clone());
+            }
+            let current: HashSet<&str> =
+                info.party_players.iter().map(|p| p.name.as_str()).collect();
+            tracker
+                .alerted_banned
+                .retain(|n| current.contains(n.as_str()));
+            tracker
+                .alerted_watched
+                .retain(|n| current.contains(n.as_str()));
             for player in &info.party_players {
-                kick_if_banned(&player.name);
+                check_member(&player.name, tracker, &mut outcome);
             }
         }
-        GameEvent::PartyMemberJoined(member) => kick_if_banned(&member.name),
+        GameEvent::PartyMemberJoined(member) => {
+            tracker
+                .member_names
+                .insert(member.player_id, member.name.clone());
+            check_member(&member.name, tracker, &mut outcome);
+        }
         GameEvent::PartyJoinRequestResponse(response) if local_leader && response.state == 1 => {
-            if watchlist.check_player(&response.player_name) == PlayerStatus::Banned {
-                alerts.push(LiveEventView::JoinRequestAlert {
-                    name: response.player_name.clone(),
-                });
+            match watchlist.check_player(&response.player_name) {
+                PlayerStatus::Banned if party_settings.banlist_warning.is_enabled() => {
+                    outcome.alerts.push(LiveEventView::JoinRequestAlert {
+                        name: response.player_name.clone(),
+                    });
+                    outcome.banlist_alerted = true;
+                }
+                PlayerStatus::Watched if party_settings.watchlist_warning.is_enabled() => {
+                    outcome.alerts.push(LiveEventView::WatchJoinRequestAlert {
+                        name: response.player_name.clone(),
+                    });
+                    outcome.watchlist_alerted = true;
+                }
+                _ => {}
             }
         }
         _ => {}
     }
-    alerts
+    outcome
 }
 
 /// Build the automatic dungeon callout, if one should be copied.
@@ -1529,14 +1703,26 @@ mod tests {
 
     #[test]
     fn party_alerts_follow_the_worker_watchlist() {
-        use realmhound_core::protocol::{PartyMemberAddedPacket, PartyRequestResponsePacket};
+        use realmhound_core::protocol::data::PartyPlayerData;
+        use realmhound_core::protocol::{
+            IncomingPartyMemberInfoPacket, PartyMemberAddedPacket, PartyRequestResponsePacket,
+        };
 
         let mut watchlist = Watchlist::new();
-        watchlist.replace_entries("Bad");
+        watchlist.replace_entries("Bad\nOn watchlist:\nSus");
         assert_eq!(watchlist.check_player("Bad"), PlayerStatus::Banned);
+        assert_eq!(watchlist.check_player("Sus"), PlayerStatus::Watched);
 
-        let joined = party_alerts(
+        let mut tracker = PartyAlertTracker::default();
+
+        // Off when mod_tools is disabled, even if warning modes are set.
+        let mut disabled = PartySettings::default();
+        disabled.banlist_warning = BanlistWarningMode::OnEveryPortalChange;
+        disabled.watchlist_warning = WatchlistWarningMode::OnlyOnce;
+        let none = party_alerts(
             &watchlist,
+            &disabled,
+            &mut tracker,
             &GameEvent::PartyMemberJoined(PartyMemberAddedPacket {
                 player_id: 1,
                 name: "Bad".to_string(),
@@ -1545,13 +1731,124 @@ mod tests {
             }),
             false,
         );
+        assert!(none.alerts.is_empty());
+        assert!(!none.banlist_alerted);
+        assert!(!none.watchlist_alerted);
+
+        // Enabled: banlist on every portal change, watchlist only once.
+        let mut settings = PartySettings {
+            mod_tools: true,
+            banlist_warning: BanlistWarningMode::OnEveryPortalChange,
+            watchlist_warning: WatchlistWarningMode::OnlyOnce,
+            ..PartySettings::default()
+        };
+
+        let party_list = |party_id: i32, names: &[&str]| {
+            GameEvent::PartyListReceived(IncomingPartyMemberInfoPacket {
+                party_id,
+                leader_id: 1,
+                party_players: names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| PartyPlayerData {
+                        id: (i + 1) as i16,
+                        name: (*n).to_string(),
+                        object_id: (i + 100) as i16,
+                        unknown: 0,
+                    })
+                    .collect(),
+                max_size: 8,
+                description: String::new(),
+                unknown_trailing: None,
+            })
+        };
+
+        let first = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &party_list(10, &["Bad", "Sus"]),
+            false,
+        );
         assert!(matches!(
-            joined.as_slice(),
+            first.alerts.as_slice(),
+            [
+                LiveEventView::KickAlert { name: a },
+                LiveEventView::WatchAlert { name: b },
+            ] if a == "Bad" && b == "Sus"
+        ));
+        assert!(first.banlist_alerted);
+        assert!(first.watchlist_alerted);
+
+        // Next portal change in the same party: banlist repeats, watchlist does not.
+        let second = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &party_list(10, &["Bad", "Sus"]),
+            false,
+        );
+        assert!(matches!(
+            second.alerts.as_slice(),
             [LiveEventView::KickAlert { name }] if name == "Bad"
         ));
+        assert!(second.banlist_alerted);
+        assert!(!second.watchlist_alerted);
 
-        let requested = party_alerts(
+        // Switching banlist to OnlyOnce suppresses duplicate on next portal change.
+        settings.banlist_warning = BanlistWarningMode::OnlyOnce;
+        let third = party_alerts(
             &watchlist,
+            &settings,
+            &mut tracker,
+            &party_list(10, &["Bad", "Sus"]),
+            false,
+        );
+        assert!(third.alerts.is_empty());
+
+        // If Sus leaves and rejoins, watchlist alerts again.
+        let after_leave = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &party_list(10, &["Bad"]),
+            false,
+        );
+        assert!(after_leave.alerts.is_empty());
+
+        let rejoined = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &GameEvent::PartyMemberJoined(PartyMemberAddedPacket {
+                player_id: 2,
+                name: "Sus".to_string(),
+                class_id: 0,
+                skin_id: 0,
+            }),
+            false,
+        );
+        assert!(matches!(
+            rejoined.alerts.as_slice(),
+            [LiveEventView::WatchAlert { name }] if name == "Sus"
+        ));
+        assert!(rejoined.watchlist_alerted);
+
+        // Changing to a different party resets "Only once" for everyone.
+        let new_party = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &party_list(20, &["Bad", "Sus"]),
+            false,
+        );
+        assert_eq!(new_party.alerts.len(), 2);
+
+        // Join requests alert for both banned and watched players when leader.
+        let req_ban = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
             &GameEvent::PartyJoinRequestResponse(PartyRequestResponsePacket {
                 player_name: "Bad".to_string(),
                 class_id: 0,
@@ -1561,9 +1858,28 @@ mod tests {
             true,
         );
         assert!(matches!(
-            requested.as_slice(),
+            req_ban.alerts.as_slice(),
             [LiveEventView::JoinRequestAlert { name }] if name == "Bad"
         ));
+        assert!(req_ban.banlist_alerted);
+
+        let req_watch = party_alerts(
+            &watchlist,
+            &settings,
+            &mut tracker,
+            &GameEvent::PartyJoinRequestResponse(PartyRequestResponsePacket {
+                player_name: "Sus".to_string(),
+                class_id: 0,
+                skin_id: 0,
+                state: 1,
+            }),
+            true,
+        );
+        assert!(matches!(
+            req_watch.alerts.as_slice(),
+            [LiveEventView::WatchJoinRequestAlert { name }] if name == "Sus"
+        ));
+        assert!(req_watch.watchlist_alerted);
     }
 
     #[test]
@@ -2035,6 +2351,7 @@ mod staging_tests {
             health: Arc::new(HealthCounters::new()),
             chat_log: ChatLogWriter::new(account.persistence().chat_logs().to_path_buf()),
             watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
             auto_callout: None,
             exalts_fetched: false,
             wake: WakeThrottle::default(),

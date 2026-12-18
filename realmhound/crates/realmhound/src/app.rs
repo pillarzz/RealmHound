@@ -3986,13 +3986,6 @@ impl RealmHoundApp {
             let s = self.settings.read().unwrap();
             s.live_feed.clone()
         };
-        // Party moderation is a mirror of the Party tab's Moderation Tools
-        // toggle; edits here sync back to it.
-        let mut mod_tools = {
-            let s = self.settings.read().unwrap();
-            s.party.mod_tools
-        };
-        let mut mod_tools_changed = false;
 
         if self.live_feed_sub_tab == LiveFeedSubTab::NotificationsWarnings {
             shadcn.card(ui, "lf_notifications", "Notifications", |ui| {
@@ -4202,18 +4195,6 @@ impl RealmHoundApp {
                         "Show a warning when enchanting dust of a certain type reaches its cap.",
                     )
                     .changed();
-
-                ui.add_space(4.0);
-                if shadcn
-                .switch(ui, &mut mod_tools, "Party moderation")
-                .hover_tip(
-                    "Show a warning when a person from a banlist is in the party or requests to \
-                     join. Synced with the Moderation Tools toggle in the Party tab.",
-                )
-                .changed()
-            {
-                mod_tools_changed = true;
-            }
 
                 ui.add_space(8.0);
                 ui.label(RichText::new("End-of-cycle warnings").strong());
@@ -4950,20 +4931,12 @@ impl RealmHoundApp {
             );
         }
 
-        if settings_changed || mod_tools_changed {
-            let mut party_after = None;
+        if settings_changed {
             if let Ok(mut s) = self.settings.write() {
                 s.live_feed = current.clone();
-                if mod_tools_changed {
-                    s.party.mod_tools = mod_tools;
-                    party_after = Some(s.party.clone());
-                }
                 s.save();
             }
             self.live_feed_panel.apply_live_feed_settings(&current);
-            if let Some(p) = party_after {
-                self.party_panel.apply_party_settings(&p);
-            }
         }
     }
 
@@ -5437,7 +5410,7 @@ impl RealmHoundApp {
 
     /// Render the Party settings panel.
     fn render_party_settings(&mut self, ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn) {
-        use realmhound_core::settings::PartyViewMode;
+        use realmhound_core::settings::{BanlistWarningMode, PartyViewMode, WatchlistWarningMode};
 
         ui.add_space(10.0);
         ui.heading("Party");
@@ -5446,6 +5419,8 @@ impl RealmHoundApp {
         ui.add_space(15.0);
 
         let mut settings_changed = false;
+        let mut sound_banlist_override: Option<bool> = None;
+        let mut sound_watchlist_override: Option<bool> = None;
         let mut current = {
             let s = self.settings.read().unwrap();
             s.party.clone()
@@ -5457,11 +5432,95 @@ impl RealmHoundApp {
                 .hover_tip(
                     "When on, shows Kick and Promote buttons next to each party \
                      member, the party status indicator in the bottom status bar, \
-                     and a Ban List button in the party header. Off by default.",
+                     a Ban List button in the party header, and Live Feed banlist/\
+                     watchlist warnings. Off by default.",
                 )
                 .changed()
             {
                 settings_changed = true;
+                if current.mod_tools {
+                    if current.banlist_warning == BanlistWarningMode::Off {
+                        current.banlist_warning = BanlistWarningMode::OnEveryPortalChange;
+                        sound_banlist_override = Some(true);
+                    }
+                    if current.watchlist_warning == WatchlistWarningMode::Off {
+                        current.watchlist_warning = WatchlistWarningMode::OnlyOnce;
+                        sound_watchlist_override = Some(true);
+                    }
+                }
+            }
+
+            if current.mod_tools {
+                ui.add_space(8.0);
+                ui.indent("party_mod_warnings", |ui| {
+                    shadcn.field_row(ui, |ui| {
+                        ui.label("Banlist check warning:");
+                        let cur = match current.banlist_warning {
+                            BanlistWarningMode::OnEveryPortalChange => "every_portal",
+                            BanlistWarningMode::OnlyOnce => "only_once",
+                            BanlistWarningMode::Off => "off",
+                        };
+                        let mut sel = Some(cur.to_string());
+                        if shadcn
+                            .select(
+                                ui,
+                                "party_banlist_warning",
+                                &mut sel,
+                                185.0,
+                                &[
+                                    ("every_portal", "On every portal change"),
+                                    ("only_once", "Only once"),
+                                    ("off", "Off"),
+                                ],
+                            )
+                            .hover_tip(
+                                "Posts a warning to Live Feed when a player from a banlist joins \
+                                 the party.",
+                            )
+                            .changed()
+                        {
+                            current.banlist_warning = match sel.as_deref() {
+                                Some("every_portal") => BanlistWarningMode::OnEveryPortalChange,
+                                Some("only_once") => BanlistWarningMode::OnlyOnce,
+                                _ => BanlistWarningMode::Off,
+                            };
+                            sound_banlist_override = Some(current.banlist_warning.is_enabled());
+                            settings_changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    shadcn.field_row(ui, |ui| {
+                        ui.label("Watchlist check warning:");
+                        let cur = match current.watchlist_warning {
+                            WatchlistWarningMode::OnlyOnce => "only_once",
+                            WatchlistWarningMode::Off => "off",
+                        };
+                        let mut sel = Some(cur.to_string());
+                        if shadcn
+                            .select(
+                                ui,
+                                "party_watchlist_warning",
+                                &mut sel,
+                                185.0,
+                                &[("only_once", "Only once"), ("off", "Off")],
+                            )
+                            .hover_tip(
+                                "Posts a warning to Live Feed when a player from a watchlist joins \
+                                 the party.",
+                            )
+                            .changed()
+                        {
+                            current.watchlist_warning = match sel.as_deref() {
+                                Some("only_once") => WatchlistWarningMode::OnlyOnce,
+                                _ => WatchlistWarningMode::Off,
+                            };
+                            sound_watchlist_override = Some(current.watchlist_warning.is_enabled());
+                            settings_changed = true;
+                        }
+                    });
+                });
             }
         });
 
@@ -5506,6 +5565,12 @@ impl RealmHoundApp {
         if settings_changed {
             if let Ok(mut s) = self.settings.write() {
                 s.party = current.clone();
+                if let Some(on) = sound_banlist_override {
+                    s.sound.banlist_check = on;
+                }
+                if let Some(on) = sound_watchlist_override {
+                    s.sound.watchlist_check = on;
+                }
                 s.save();
             }
             self.party_panel.apply_party_settings(&current);
@@ -5922,6 +5987,67 @@ impl RealmHoundApp {
                         .hover_tip("Plays when another player sends you a trade request.")
                         .changed();
                     settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::Trade, current_settings);
+                    ui.end_row();
+
+                    let party_settings = self.settings.read().unwrap().party.clone();
+                    let banlist_available = party_settings.banlist_sound_available();
+                    let banlist_disabled_tip = if !party_settings.mod_tools {
+                        "Enable Moderation tools in Settings → Party to configure this sound."
+                    } else {
+                        "Enable Banlist check warning under Moderation tools in Settings → Party to configure this sound."
+                    };
+                    let mut banlist_on = banlist_available && current_settings.banlist_check;
+                    let banlist_resp = ui
+                        .add_enabled_ui(banlist_available, |ui| {
+                            shadcn.switch(ui, &mut banlist_on, "Banlist check")
+                        })
+                        .inner
+                        .hover_tip(
+                            "Plays a sound notification for Live Feed banlist check warning message",
+                        )
+                        .disabled_hover_tip(banlist_disabled_tip);
+                    if banlist_available && banlist_resp.changed() {
+                        current_settings.banlist_check = banlist_on;
+                        settings_changed = true;
+                    }
+                    settings_changed |= self.render_sound_row_controls_enabled(
+                        ui,
+                        shadcn,
+                        SoundType::BanlistCheck,
+                        current_settings,
+                        banlist_available,
+                        Some(banlist_disabled_tip),
+                    );
+                    ui.end_row();
+
+                    let watchlist_available = party_settings.watchlist_sound_available();
+                    let watchlist_disabled_tip = if !party_settings.mod_tools {
+                        "Enable Moderation tools in Settings → Party to configure this sound."
+                    } else {
+                        "Enable Watchlist check warning under Moderation tools in Settings → Party to configure this sound."
+                    };
+                    let mut watchlist_on = watchlist_available && current_settings.watchlist_check;
+                    let watchlist_resp = ui
+                        .add_enabled_ui(watchlist_available, |ui| {
+                            shadcn.switch(ui, &mut watchlist_on, "Watchlist check")
+                        })
+                        .inner
+                        .hover_tip(
+                            "Plays a sound notification for Live Feed watchlist check warning message",
+                        )
+                        .disabled_hover_tip(watchlist_disabled_tip);
+                    if watchlist_available && watchlist_resp.changed() {
+                        current_settings.watchlist_check = watchlist_on;
+                        settings_changed = true;
+                    }
+                    settings_changed |= self.render_sound_row_controls_enabled(
+                        ui,
+                        shadcn,
+                        SoundType::WatchlistCheck,
+                        current_settings,
+                        watchlist_available,
+                        Some(watchlist_disabled_tip),
+                    );
                     ui.end_row();
                 });
         });
@@ -7568,20 +7694,56 @@ impl RealmHoundApp {
         sound: SoundType,
         settings: &mut realmhound_core::settings::SoundSettings,
     ) -> bool {
+        self.render_sound_row_controls_enabled(ui, shadcn, sound, settings, true, None)
+    }
+
+    fn render_sound_row_controls_enabled(
+        &self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        sound: SoundType,
+        settings: &mut realmhound_core::settings::SoundSettings,
+        enabled: bool,
+        disabled_tip: Option<&str>,
+    ) -> bool {
         let mut changed = false;
         let key = sound.settings_key();
         let mut vol = settings.sound_volume(key);
-        if shadcn
-            .slider_value(ui, &format!("vol_{}", key), &mut vol, 0.0, 1.0)
-            .on_hover_cursor(egui::CursorIcon::Default)
-            .changed()
-        {
+        let slider_resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                shadcn
+                    .slider_value(ui, &format!("vol_{}", key), &mut vol, 0.0, 1.0)
+                    .on_hover_cursor(egui::CursorIcon::Default)
+            })
+            .inner;
+        if let Some(tip) = disabled_tip {
+            slider_resp.clone().disabled_hover_tip(tip);
+        }
+        if enabled && slider_resp.changed() {
             settings.set_sound_volume(key, vol);
             changed = true;
         }
-        ui.label(format!("{:.0}%", vol * 100.0));
-        changed |= self.render_custom_sound_button(ui, sound, settings);
-        if ui.small_button("🔊 Test").hover_tip("Test").clicked() {
+        let pct_resp = ui
+            .add_enabled_ui(enabled, |ui| ui.label(format!("{:.0}%", vol * 100.0)))
+            .inner;
+        if let Some(tip) = disabled_tip {
+            pct_resp.disabled_hover_tip(tip);
+        }
+        let custom_resp = ui.add_enabled_ui(enabled, |ui| {
+            self.render_custom_sound_button(ui, sound, settings)
+        });
+        if enabled {
+            changed |= custom_resp.inner;
+        } else if let Some(tip) = disabled_tip {
+            custom_resp.response.disabled_hover_tip(tip);
+        }
+        let test_resp = ui
+            .add_enabled_ui(enabled, |ui| ui.small_button("🔊 Test").hover_tip("Test"))
+            .inner;
+        if let Some(tip) = disabled_tip {
+            test_resp.clone().disabled_hover_tip(tip);
+        }
+        if enabled && test_resp.clicked() {
             self.audio_tx.send(AudioCommand::Play(sound));
         }
         changed

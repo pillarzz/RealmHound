@@ -21,7 +21,7 @@ mod maintenance;
 pub use maintenance::RepairBatch;
 
 /// Database schema version for migrations.
-pub const SCHEMA_VERSION: i32 = 71;
+pub const SCHEMA_VERSION: i32 = 72;
 
 /// Highest combat-history schema version this build can validate and open. Used
 /// by flat-layout migration to reject databases written by a newer build.
@@ -8092,11 +8092,9 @@ mod tests {
                         Vec::new()
                     },
                 );
-                assert_eq!(
-                    checkpoints(&db),
-                    saved,
-                    "v{version} repair checkpoints changed"
-                );
+                let mut current = checkpoints(&db);
+                current.retain(|row| row.0 != "legacy-combat-072-classify");
+                assert_eq!(current, saved, "v{version} repair checkpoints changed");
                 assert_eq!(
                     db.conn
                         .query_row("SELECT COUNT(*) FROM historical_repair_groups", [], |row| {
@@ -15772,6 +15770,71 @@ mod tests {
     }
 
     #[test]
+    fn ice_sculpture_restores_the_real_main_boss_and_reclassifies_old_rows() {
+        let mut db = CombatDatabase::open_in_memory().unwrap();
+        let mut run = |object_type: i32, name: &str, start: i64, end: i64| {
+            let mut f = flawless_fight("Fungal Cavern", object_type, vec![]);
+            f.boss_name = name.to_string();
+            f.started_at = start;
+            f.ended_at = end;
+            f.killed = true;
+            f.encounter_id = Some("dungeon_run".to_string());
+            f.encounter_run_id = Some("ice-run".to_string());
+            let id = db.insert_fight(&f).unwrap();
+            id
+        };
+        let main_id = run(45712, "Crystal Cavern Boss", 1_000, 10_000);
+        let easy_id = run(0x9b94, "Ice Sculpture", 15_000, 20_000);
+        // The active run anchors on the real dungeon boss, not on the later
+        // seasonal Ice Sculpture phase.
+        let detail = db.encounter_detail("ice-run").unwrap().unwrap();
+        assert_eq!(detail.anchor_object_type, 45712);
+        let card = db.list_fights(&FightQuery::default(), 50).unwrap();
+        assert_eq!(card[0].boss_object_type, 45712);
+
+        // Old builds stored the Ice Sculpture under its dungeon's difficulty
+        // band. Simulate a v71 database and verify the new repair reclassifies
+        // existing rows to Seasonal and Special bosses.
+        db.conn
+            .execute(
+                "UPDATE fights SET boss_group='adept' WHERE id=?1",
+                params![easy_id],
+            )
+            .unwrap();
+        let main_group: String = db
+            .conn
+            .query_row(
+                "SELECT boss_group FROM fights WHERE id=?1",
+                params![main_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(main_group, "seasonal_encounter");
+        db.conn.execute_batch("PRAGMA user_version=71").unwrap();
+        db.initialize(None).unwrap();
+        finish_recurring_repairs(&mut db, None);
+        let easy_group: String = db
+            .conn
+            .query_row(
+                "SELECT boss_group FROM fights WHERE id=?1",
+                params![easy_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(easy_group, "seasonal_encounter");
+        let seasonal = db
+            .list_fights(
+                &FightQuery {
+                    groups: Some(vec!["seasonal_encounter".to_string()]),
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert!(seasonal.iter().any(|c| c.dungeon == "Fungal Cavern"));
+    }
+
+    #[test]
     fn moonlight_village_main_boss_is_the_last_dancer_to_fight() {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         // Only one boss records damage at a time, so the dancer the party was
@@ -15823,6 +15886,19 @@ mod tests {
             .find(|c| c.encounter_run_id.as_deref() == Some("mv-no-umi"))
             .expect("dancer-only card");
         assert_eq!(no_umi.boss_object_type, 20451);
+    }
+
+    #[test]
+    fn pick_anchor_demotes_ice_sculpture_below_real_boss() {
+        // Easy (Adept) and Hard (Exaltation) Ice Sculptures spawn only after
+        // the dungeon's main boss is defeated, so they must never headline it.
+        for ice_sculpture in [0x9b94, 0x9bac] {
+            let phases: Vec<PhaseStat> = vec![
+                (99_999, 100_000, 100_000, true, 100), // real dungeon boss, ends first
+                (ice_sculpture, 50_000, 50_000, true, 200), // Ice Sculpture, ends later
+            ];
+            assert_eq!(pick_anchor(&phases).unwrap().0, 99_999);
+        }
     }
 
     #[test]

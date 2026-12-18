@@ -569,13 +569,20 @@ const MODIFIER_SPAWN_BOSS_TYPES: &[i32] = &[
     49743, // Black Blade Ozuchi (Syndicate Takeover IV)
 ];
 
+/// Seasonal Ice Sculpture event bosses that spawn after the dungeon's main
+/// boss is defeated: Easy in Adept dungeons (`0x9b94`) and Hard in Exaltation
+/// dungeons (`0x9bac`). Both share the DisplayId "Ice Sculpture" and must not
+/// headline the run.
+const ICE_SCULPTURE_EVENT_TYPES: &[i32] = &[0x9b94, 0x9bac];
+
 /// Whether `id` is an appended post-boss spawn (a Prismimic mirror half, an
-/// event Wanderer, Dimitus, or a Syndicate Takeover mercenary) that must not
-/// hijack a run's headline.
+/// event Wanderer, Dimitus, a Syndicate Takeover mercenary, or a seasonal Ice
+/// Sculpture) that must not hijack a run's headline.
 pub fn is_post_boss_bonus_type(id: i32) -> bool {
     PRISMIMIC_TYPES.contains(&id)
         || WANDERER_EVENT_TYPES.contains(&id)
         || MODIFIER_SPAWN_BOSS_TYPES.contains(&id)
+        || ICE_SCULPTURE_EVENT_TYPES.contains(&id)
 }
 
 /// Optional secondary bosses that share a dungeon with its true main boss and
@@ -1238,6 +1245,8 @@ const SPECIAL_BOSS_TYPES: &[i32] = &[
     38282, // Pitchfork Pete
     38283, // Sticky Fudgefoot
     38284, // Crackjaw Gregg
+    39828, // Ice Sculpture (Easy, seasonal post-boss)
+    39852, // Ice Sculpture (Hard, seasonal post-boss)
     42255, // The Hemomancer
     42371, // Jotunn
     44020, // The Glitch
@@ -5579,6 +5588,8 @@ mod tests {
         assert!(is_treasure_crate_type(2078)); // Infested Chest
         assert!(is_treasure_crate_type(3372)); // Treasure Sarcophagus (Tomb of the Ancients)
         assert!(is_special_boss_type(44020)); // The Glitch
+        assert!(is_special_boss_type(0x9b94)); // Ice Sculpture (Easy)
+        assert!(is_special_boss_type(0x9bac)); // Ice Sculpture (Hard)
         assert!(!is_special_boss_type(1033)); // Sea Dragon is not a special boss
         assert!(is_wandering_boss_type(47387)); // Calamity Crab (Deadwater Docks)
         assert!(!is_wandering_boss_type(2352)); // Jon Bilgewater (stationary boss)
@@ -5603,6 +5614,10 @@ mod tests {
         // Prismimic halves remain post-boss bonuses.
         assert!(is_post_boss_bonus_type(19247));
         assert!(is_post_boss_bonus_type(19249));
+        // Seasonal Ice Sculptures spawn after the dungeon boss and are post-boss
+        // bonuses too (Easy in Adept dungeons, Hard in Exaltation dungeons).
+        assert!(is_post_boss_bonus_type(0x9b94));
+        assert!(is_post_boss_bonus_type(0x9bac));
         // The MOTMG realm / Hidden Interregnum main Wanderer stays a real boss.
         assert!(!is_post_boss_bonus_type(49755));
         assert!(!is_post_boss_bonus_type(45811)); // Tarul (Untaris main boss)

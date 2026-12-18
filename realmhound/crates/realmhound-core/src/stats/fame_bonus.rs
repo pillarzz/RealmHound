@@ -144,33 +144,13 @@ const STANDARD_KILL: ([i64; 5], [i64; 5]) = (
 
 // --- Biome kill table ------------------------------------------------------
 //
-// The official (correct) biome kill table is identical to `STANDARD_KILL`:
-//
-//   const BIOME_KILL_CORRECT: ([i64; 5], [i64; 5]) =
-//       ([200, 1_000, 5_000, 10_000, 50_000], [20, 100, 400, 1_000, 2_500]);
-//
-// However, the live game currently has a bug where each *even* biome tier
-// completes one threshold early -- at the threshold of the preceding tier:
-//
-//   * Tier 2 "Adversary" (+100, intended at 1,000 kills) completes at 200
-//     (tier 1 "Foe"'s threshold), so any biome with >=200 kills pays +120.
-//   * Tier 4 "Slaughterer" (+1,000, intended at 10,000 kills) completes at
-//     5,000 (tier 3 "Slayer"'s threshold), so any biome with >=5,000 kills
-//     pays the +400 and +1,000 tiers together.
-//
-// Verified against a test Necromancer (Wither 295 -> +120, Shipwreck Cove
-// 915 -> +120, Dead Church 35,494 -> +1,520) and a Druid whose unfolded Beach
-// tier (320 kills) shows Foe +20 and Adversary +100 both complete. The tier 4
-// behaviour is confirmed by the Deca bug report ("when you hit 5000 biome
-// kills it also counts the 10000 kill fame bonus").
-//
-// This is a known, reported Deca-side bug. Because RH's dead-fame estimate is
-// meant to predict the fame the game will actually award on death, we mirror
-// the game's real payout here. When Deca fixes the game, swap `BIOME_KILL` back
-// to `BIOME_KILL_CORRECT` (thresholds [200, 1_000, 5_000, 10_000, 50_000]) and
-// update the tests.
+// Identical to `STANDARD_KILL`. The game used to pay even biome tiers one
+// threshold early (Adversary at 200, Slaughterer at 5,000; tracked in #136),
+// but that payout bug is fixed in-game: current characters earn +20 below
+// 1,000 kills, +120 from 1,000, +520 from 5,000, and +1,520 from 10,000. Keep
+// this table aligned with the live payout (and `STANDARD_KILL`).
 const BIOME_KILL: ([i64; 5], [i64; 5]) = (
-    [200, 200, 5_000, 5_000, 50_000],
+    [200, 1_000, 5_000, 10_000, 50_000],
     [20, 100, 400, 1_000, 2_500],
 );
 
@@ -278,6 +258,7 @@ fn dungeon_bonuses(name: &str) -> [i64; 5] {
         "Neo Untaris" => [200, 400, 800, 1_600, 4_000],
         "Neo Forax" => [200, 400, 800, 1_600, 4_000],
         "Neo Katalund" => [200, 400, 800, 1_600, 4_000],
+        "Primordial Cavern" => [300, 600, 1_200, 2_400, 6_000],
         // No known Fame Overview bonus (legacy/unlisted): contribute nothing.
         _ => [0; 5],
     }
@@ -351,8 +332,7 @@ pub fn stat_first_tier_bonus(label: &str) -> i64 {
 
 /// Fame earned for a single biome's enemy kills (BIOME ENEMY KILLS column).
 ///
-/// Uses [`BIOME_KILL`], which mirrors the game's current (buggy) payout. See
-/// the `BIOME_KILL` definition for details.
+/// Uses [`BIOME_KILL`], matching the standard enemy-kill thresholds.
 pub fn biome_kill_bonus(count: i64) -> i64 {
     tiered(count, BIOME_KILL.0, BIOME_KILL.1)
 }
@@ -762,8 +742,8 @@ pub fn stat_tier_breakdown(label: &str, count: i64) -> Option<FameTierBreakdown>
     Some(build_breakdown(display, names, table.0, table.1, count))
 }
 
-/// Fame tier breakdown for a single biome's kills. Uses the same (buggy)
-/// thresholds as [`biome_kill_bonus`], so the achieved tiers match the payout.
+/// Fame tier breakdown for a single biome's kills. Uses the same thresholds as
+/// [`biome_kill_bonus`], so the achieved tiers match the payout.
 pub fn biome_tier_breakdown(biome_name: &str, count: i64) -> FameTierBreakdown {
     build_breakdown(
         biome_name,
@@ -971,50 +951,38 @@ mod tests {
     }
 
     #[test]
-    fn biome_kills_match_the_games_current_buggy_payout() {
-        // The live game pays each even biome tier one threshold early:
-        //   * +100 "Adversary" starts at 200 (tier 1's threshold), so every
-        //     biome with >=200 kills is paid +120 up until 5,000.
-        //   * +1,000 "Slaughterer" starts at 5,000 (tier 3's threshold), so
-        //     every biome with >=5,000 kills is paid +400 and +1,000 together.
-        // Verified against a test Necromancer (biome subtotal 3,560) and the
-        // Deca bug report ("when you hit 5000 biome kills it also counts the
-        // 10000 kill fame bonus").
+    fn biome_kills_match_the_corrected_payout() {
+        // The beta/live biome payout uses the standard kill thresholds; the old
+        // even-tier bug (Adversary at 200, Slaughterer at 5,000) no longer
+        // appears on current character overviews.
         assert_eq!(biome_kill_bonus(0), 0);
-        assert_eq!(biome_kill_bonus(120), 0); // Dark Forest (necro)
-        assert_eq!(biome_kill_bonus(191), 0); // Desert (necro)
-        assert_eq!(biome_kill_bonus(200), 120); // first paid tier -> +20+100
-        assert_eq!(biome_kill_bonus(295), 120); // Wither (necro)
-        assert_eq!(biome_kill_bonus(504), 120); // Beach (necro), below old 1,000
-        assert_eq!(biome_kill_bonus(999), 120);
-        assert_eq!(biome_kill_bonus(1_000), 120); // no jump at the old +100 tier
-        assert_eq!(biome_kill_bonus(2_028), 120); // Ruins (necro)
+        assert_eq!(biome_kill_bonus(120), 0);
+        assert_eq!(biome_kill_bonus(191), 0);
+        assert_eq!(biome_kill_bonus(200), 20); // Foe (+20)
+        assert_eq!(biome_kill_bonus(295), 20);
+        assert_eq!(biome_kill_bonus(504), 20);
+        assert_eq!(biome_kill_bonus(999), 20);
+        assert_eq!(biome_kill_bonus(1_000), 120); // +100 Adversary starts
+        assert_eq!(biome_kill_bonus(2_028), 120);
         assert_eq!(biome_kill_bonus(4_999), 120);
-        assert_eq!(biome_kill_bonus(5_000), 1_520); // +400 and +1,000 together
-        assert_eq!(biome_kill_bonus(9_999), 1_520); // no jump at the old +1,000 tier
-        assert_eq!(biome_kill_bonus(10_000), 1_520);
-        assert_eq!(biome_kill_bonus(35_494), 1_520); // Dead Church (necro)
+        assert_eq!(biome_kill_bonus(5_000), 520); // +400 Slayer starts
+        assert_eq!(biome_kill_bonus(9_999), 520);
+        assert_eq!(biome_kill_bonus(10_000), 1_520); // +1,000 Slaughterer starts
+        assert_eq!(biome_kill_bonus(35_494), 1_520);
         assert_eq!(biome_kill_bonus(50_000), 4_020); // +2,500 repeating top tier
     }
 
     #[test]
-    fn biome_kill_correct_values_for_when_deca_fixes_it() {
-        // Documents the wiki-correct payout (BIOME_KILL_CORRECT) so this test
-        // fails loudly and reminds us to update it once the game is fixed and
-        // BIOME_KILL is swapped back. Same thresholds as STANDARD_KILL.
-        let correct = |count: i64| tiered(count, STANDARD_KILL.0, STANDARD_KILL.1);
-        assert_eq!(correct(191), 0);
-        assert_eq!(correct(295), 20); // correct: only the +20 tier below 1,000
-        assert_eq!(correct(999), 20);
-        assert_eq!(correct(1_000), 120); // correct: +100 tier starts at 1,000
-        assert_eq!(correct(5_000), 520); // correct: +400 tier, no +1,000 yet
-        assert_eq!(correct(9_999), 520);
-        assert_eq!(correct(10_000), 1_520); // correct: +1,000 tier starts at 10,000
-        assert_eq!(correct(35_494), 1_520);
-
-        // While the game bug stands, the two diverge below the correct thresholds.
-        assert_ne!(biome_kill_bonus(295), correct(295));
-        assert_ne!(biome_kill_bonus(5_000), correct(5_000));
+    fn primordial_cavern_tiers_match_realmeye() {
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 0), 0);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 1), 300);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 9), 300);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 10), 900);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 20), 2_100);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 40), 4_500);
+        assert_eq!(dungeon_completion_bonus("Primordial Cavern", 100), 10_500);
+        assert!(dungeon_awards_fame("Primordial Cavern"));
+        assert_eq!(dungeon_first_tier_bonus("Primordial Cavern"), 300);
     }
 
     #[test]
@@ -1057,15 +1025,14 @@ mod tests {
     }
 
     #[test]
-    fn biome_breakdown_shows_both_bugged_low_tiers_achieved() {
-        // At 320 kills the game shows Foe (+20) and Adversary (+100) both earned.
+    fn biome_breakdown_matches_corrected_low_tiers() {
+        // At 320 kills only Foe (+20) is earned; Adversary starts at 1,000.
         let bd = biome_tier_breakdown("Beach", 320);
-        assert_eq!(bd.total, 120);
+        assert_eq!(bd.total, 20);
         assert!(bd.tiers[0].achieved && bd.tiers[0].name == "Foe");
-        assert!(bd.tiers[1].achieved && bd.tiers[1].name == "Adversary");
-        assert!(!bd.tiers[2].achieved && bd.tiers[2].name == "Slayer");
-        // Next tier is Slayer; progress measured from the 200 reach to 5,000.
-        let expected = (320.0 - 200.0) / (5_000.0 - 200.0);
+        assert!(!bd.tiers[1].achieved && bd.tiers[1].name == "Adversary");
+        // Next tier is Adversary; progress measured from the 200 reach to 1,000.
+        let expected = (320.0 - 200.0) / (1_000.0 - 200.0);
         assert!((bd.next_progress.unwrap() - expected).abs() < 1e-4);
     }
 

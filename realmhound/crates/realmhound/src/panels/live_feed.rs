@@ -4637,9 +4637,8 @@ impl LiveFeedPanel {
         ui.add_space(4.0);
     }
 
-    /// Render an exaltation gain entry using the same icon/text sizing as
-    /// dungeon-entry rows: banner for incremental progress, stat potion +
-    /// highlighted card for tier milestones (1/5..=5/5).
+    /// Render an exaltation gain entry: banner for incremental progress, stat
+    /// potion + highlighted card for tier milestones (1/5..=5/5).
     fn render_exaltation_entry(
         &self,
         ui: &mut Ui,
@@ -4700,7 +4699,7 @@ impl LiveFeedPanel {
             text_left = icon_rect.right() + 8.0;
         }
 
-        let font = egui::FontId::proportional(18.0);
+        let font = egui::FontId::proportional(16.0);
         let mut job = egui::text::LayoutJob::default();
         job.append(
             &format!("{prefix} "),

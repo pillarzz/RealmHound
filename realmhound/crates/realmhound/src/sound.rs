@@ -113,6 +113,10 @@ pub enum SoundType {
     /// Plays when entering a dungeon with a dangerous (red-outline) modifier
     /// set.
     BadModWarning,
+    /// Plays for a Live Feed banlist check warning message.
+    BanlistCheck,
+    /// Plays for a Live Feed watchlist check warning message.
+    WatchlistCheck,
 }
 
 impl SoundType {
@@ -142,7 +146,7 @@ impl SoundType {
             Self::IgnMention => PM_WAV,
             Self::CustomChat => GUILD_WAV,
             Self::DimitusAlert => DIMITUS_ALERT,
-            Self::BadModWarning => BAD_MOD_WARNING,
+            Self::BadModWarning | Self::BanlistCheck | Self::WatchlistCheck => BAD_MOD_WARNING,
         }
     }
 
@@ -171,6 +175,8 @@ impl SoundType {
             Self::CustomChat => settings.custom_chat,
             Self::DimitusAlert => settings.dimitus_dungeon,
             Self::BadModWarning => settings.bad_mod_warning,
+            Self::BanlistCheck => settings.banlist_check,
+            Self::WatchlistCheck => settings.watchlist_check,
         }
     }
 
@@ -241,6 +247,8 @@ impl SoundType {
             Self::CustomChat => "custom_chat",
             Self::DimitusAlert => "dimitus_alert",
             Self::BadModWarning => "bad_mod_warning",
+            Self::BanlistCheck => "banlist_check",
+            Self::WatchlistCheck => "watchlist_check",
         }
     }
 }
@@ -1074,6 +1082,8 @@ mod tests {
             SoundType::Guild,
             SoundType::Party,
             SoundType::Trade,
+            SoundType::BanlistCheck,
+            SoundType::WatchlistCheck,
         ] {
             assert!(
                 !keys.contains(&other.settings_key()),
@@ -1081,5 +1091,24 @@ mod tests {
                 other
             );
         }
+    }
+
+    #[test]
+    fn moderation_check_sounds_are_off_by_default_and_use_bad_mod_audio() {
+        let mut settings = SoundSettings::default();
+        assert!(!SoundType::BanlistCheck.is_enabled(&settings));
+        assert!(!SoundType::WatchlistCheck.is_enabled(&settings));
+
+        settings.banlist_check = true;
+        assert!(SoundType::BanlistCheck.is_enabled(&settings));
+        assert!(!SoundType::WatchlistCheck.is_enabled(&settings));
+
+        settings.watchlist_check = true;
+        assert!(SoundType::WatchlistCheck.is_enabled(&settings));
+
+        assert_eq!(SoundType::BanlistCheck.audio_data(), BAD_MOD_WARNING);
+        assert_eq!(SoundType::WatchlistCheck.audio_data(), BAD_MOD_WARNING);
+        assert_eq!(SoundType::BanlistCheck.settings_key(), "banlist_check");
+        assert_eq!(SoundType::WatchlistCheck.settings_key(), "watchlist_check");
     }
 }

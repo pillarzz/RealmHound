@@ -73,6 +73,8 @@ pub enum FeedEntry {
     BossCall(BossCallEntry),
     /// Kick alert for banned player in party
     KickAlert(KickAlertEntry),
+    /// Watchlist alert for watched player in party
+    WatchAlert(WatchAlertEntry),
     /// Dungeon entered (name + modifiers)
     Dungeon(DungeonEntry),
     /// A forge-dust type just reached capacity.
@@ -98,6 +100,7 @@ impl FeedEntry {
             FeedEntry::Loot(entry) => entry.timestamp = timestamp,
             FeedEntry::BossCall(entry) => entry.timestamp = timestamp,
             FeedEntry::KickAlert(entry) => entry.timestamp = timestamp,
+            FeedEntry::WatchAlert(entry) => entry.timestamp = timestamp,
             FeedEntry::Dungeon(entry) => entry.timestamp = timestamp,
             FeedEntry::DustFull(entry) => entry.timestamp = timestamp,
             FeedEntry::Exaltation(entry) => entry.timestamp = timestamp,
@@ -316,6 +319,32 @@ impl KickAlertEntry {
     }
 
     /// Create a kick alert for a join request from a banned player.
+    pub fn join_request(player_name: String) -> Self {
+        Self {
+            timestamp: Local::now(),
+            player_name,
+            is_join_request: true,
+        }
+    }
+}
+
+/// Watchlist alert entry data.
+#[derive(Debug, Clone)]
+pub struct WatchAlertEntry {
+    pub timestamp: DateTime<Local>,
+    pub player_name: String,
+    pub is_join_request: bool,
+}
+
+impl WatchAlertEntry {
+    pub fn new(player_name: String) -> Self {
+        Self {
+            timestamp: Local::now(),
+            player_name,
+            is_join_request: false,
+        }
+    }
+
     pub fn join_request(player_name: String) -> Self {
         Self {
             timestamp: Local::now(),
@@ -925,23 +954,6 @@ pub(crate) fn remember_dungeon_mods_tracked(
     if tags_by_dungeon.get(dungeon).is_some_and(Vec::is_empty) {
         tags_by_dungeon.remove(dungeon);
     }
-}
-
-/// Event-mod tags for `dungeon` that are still active at `now`.
-pub(crate) fn active_event_mods(
-    tags_by_dungeon: &EventModTagsByDungeon,
-    dungeon: &str,
-    now: std::time::SystemTime,
-) -> Vec<String> {
-    tags_by_dungeon
-        .get(dungeon)
-        .map(|tags| {
-            tags.iter()
-                .filter(|tag| !event_mod_tag_expired(tag, now))
-                .map(|tag| tag.token.clone())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The event mods currently removed from callouts for `dungeon` under the
@@ -2866,6 +2878,18 @@ impl LiveFeedPanel {
         )));
     }
 
+    /// Push a watchlist alert entry.
+    pub fn push_watch_alert(&mut self, player_name: String) {
+        self.push_entry(FeedEntry::WatchAlert(WatchAlertEntry::new(player_name)));
+    }
+
+    /// Push a join request alert for a watched player trying to join.
+    pub fn push_watch_join_request_alert(&mut self, player_name: String) {
+        self.push_entry(FeedEntry::WatchAlert(WatchAlertEntry::join_request(
+            player_name,
+        )));
+    }
+
     /// Push a direct-message entry.
     pub fn push_dm(&mut self, sender: String, text: String) {
         self.push_entry(FeedEntry::DirectMessage(DmEntry::new(sender, text)));
@@ -3426,6 +3450,12 @@ impl LiveFeedPanel {
                 LiveEventView::JoinRequestAlert { name } => {
                     self.push_join_request_alert(name.clone());
                 }
+                LiveEventView::WatchAlert { name } => {
+                    self.push_watch_alert(name.clone());
+                }
+                LiveEventView::WatchJoinRequestAlert { name } => {
+                    self.push_watch_join_request_alert(name.clone());
+                }
             }
             self.event_time = None;
             self.event_instant = None;
@@ -3983,7 +4013,7 @@ impl LiveFeedPanel {
             let mut name_to_copy: Option<String> = None;
             let mut boss_callout_to_copy: Option<String> = None;
             let mut dungeon_callout_to_copy: Option<String> = None;
-            let mut alert_to_dismiss: Option<DateTime<Local>> = None;
+            let mut alert_to_dismiss: Option<(DateTime<Local>, String, bool)> = None;
             let mut dm_reply_to_copy: Option<String> = None;
             let mut dm_view_chat: Option<String> = None;
             let mut warning_to_copy: Option<String> = None;
@@ -4030,7 +4060,14 @@ impl LiveFeedPanel {
                             name_to_copy = Some(n);
                         }
                         if dismiss {
-                            alert_to_dismiss = Some(alert.timestamp);
+                            alert_to_dismiss =
+                                Some((alert.timestamp, alert.player_name.clone(), false));
+                        }
+                    }
+                    FeedEntry::WatchAlert(alert) => {
+                        if self.render_watch_alert(ui, alert, shadcn) {
+                            alert_to_dismiss =
+                                Some((alert.timestamp, alert.player_name.clone(), true));
                         }
                     }
                     FeedEntry::Dungeon(dungeon) => {
@@ -4127,13 +4164,15 @@ impl LiveFeedPanel {
             }
 
             // Handle alert dismiss
-            if let Some(ts) = alert_to_dismiss {
-                self.entries.retain(|e| {
-                    if let FeedEntry::KickAlert(alert) = e {
-                        alert.timestamp != ts
-                    } else {
-                        true
+            if let Some((ts, name, is_watch)) = alert_to_dismiss {
+                self.entries.retain(|e| match e {
+                    FeedEntry::KickAlert(alert) if !is_watch => {
+                        !(alert.timestamp == ts && alert.player_name == name)
                     }
+                    FeedEntry::WatchAlert(alert) if is_watch => {
+                        !(alert.timestamp == ts && alert.player_name == name)
+                    }
+                    _ => true,
                 });
             }
 
@@ -4482,6 +4521,56 @@ impl LiveFeedPanel {
         ui.add_space(4.0);
 
         (name_to_copy, dismiss)
+    }
+
+    /// Render a watchlist alert entry. Returns `true` if dismissed.
+    fn render_watch_alert(&self, ui: &mut Ui, alert: &WatchAlertEntry, shadcn: &Shadcn) -> bool {
+        let mut dismiss = false;
+
+        let alert_bg = Color32::from_rgb(75, 60, 18);
+        let alert_text_color = Color32::from_rgb(255, 210, 80);
+        let row_height = 32.0;
+
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::click(),
+        );
+
+        ui.painter().rect_filled(rect, 4.0, alert_bg);
+
+        let text_pos = egui::pos2(rect.left() + 10.0, rect.center().y);
+        let time_str = Self::format_timestamp(alert.timestamp);
+        ui.painter().text(
+            text_pos,
+            egui::Align2::LEFT_CENTER,
+            &time_str,
+            egui::FontId::monospace(12.0),
+            Color32::GRAY,
+        );
+
+        let alert_text = if alert.is_join_request {
+            format!("Watched player requesting to join: {}", alert.player_name)
+        } else {
+            format!("Watched player in party: {}", alert.player_name)
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 80.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &alert_text,
+            egui::FontId::proportional(14.0),
+            alert_text_color,
+        );
+
+        response.context_menu(|ui| {
+            if shadcn.btn(ui, "Dismiss").clicked() {
+                dismiss = true;
+                ui.close();
+            }
+        });
+
+        ui.add_space(4.0);
+
+        dismiss
     }
 
     /// Render a dust-full notification entry: red-outlined row with the dust

@@ -1733,10 +1733,43 @@ impl Default for PartyListLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BanlistWarningMode {
+    OnEveryPortalChange,
+    OnlyOnce,
+    #[default]
+    Off,
+}
+
+impl BanlistWarningMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatchlistWarningMode {
+    OnlyOnce,
+    #[default]
+    Off,
+}
+
+impl WatchlistWarningMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartySettings {
     #[serde(default)]
     pub mod_tools: bool,
+
+    #[serde(default)]
+    pub banlist_warning: BanlistWarningMode,
+
+    #[serde(default)]
+    pub watchlist_warning: WatchlistWarningMode,
 
     #[serde(default)]
     pub view_mode: PartyViewMode,
@@ -1745,10 +1778,22 @@ pub struct PartySettings {
     pub list_layout: PartyListLayout,
 }
 
+impl PartySettings {
+    pub fn banlist_sound_available(&self) -> bool {
+        self.mod_tools && self.banlist_warning.is_enabled()
+    }
+
+    pub fn watchlist_sound_available(&self) -> bool {
+        self.mod_tools && self.watchlist_warning.is_enabled()
+    }
+}
+
 impl Default for PartySettings {
     fn default() -> Self {
         Self {
             mod_tools: false,
+            banlist_warning: BanlistWarningMode::default(),
+            watchlist_warning: WatchlistWarningMode::default(),
             view_mode: PartyViewMode::default(),
             list_layout: PartyListLayout::default(),
         }
@@ -2520,6 +2565,14 @@ pub struct SoundSettings {
     #[serde(default)]
     pub trade: bool,
 
+    /// Play a sound notification for Live Feed banlist check warning messages.
+    #[serde(default)]
+    pub banlist_check: bool,
+
+    /// Play a sound notification for Live Feed watchlist check warning messages.
+    #[serde(default)]
+    pub watchlist_check: bool,
+
     /// Play a ping when a chat message from another player mentions the local
     /// character name (IGN) as a whole word. Only the message body is searched,
     /// never the author or the whisper recipient. Off by default.
@@ -2832,6 +2885,8 @@ impl Default for SoundSettings {
             guild: false,
             pm: false,
             trade: false,
+            banlist_check: false,
+            watchlist_check: false,
             // Extra chat pings (IGN mention, custom trigger) are opt-in
             ign_mention: false,
             custom_chat: false,

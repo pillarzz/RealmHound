@@ -599,6 +599,12 @@ pub enum LiveEventView {
     JoinRequestAlert {
         name: String,
     },
+    WatchAlert {
+        name: String,
+    },
+    WatchJoinRequestAlert {
+        name: String,
+    },
 }
 
 /// One authoritative Live Feed context update produced by the worker.

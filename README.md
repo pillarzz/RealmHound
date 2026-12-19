@@ -45,7 +45,7 @@ Releases ship a build for each platform:
 | --- | --- | --- |
 | Windows | `RealmHound.exe` | Download and run it. |
 | macOS | `RealmHound-macos-app.zip` | Universal (Apple Silicon and Intel). Unzip and drag `RealmHound.app` to Applications. |
-| Linux | `RealmHound-linux-x86_64.tar.gz` | Extract and run `./packaging/linux/install.sh` as your normal user. It escalates only for the protected capture helper and retiring old system files. `libpcap` is required at runtime. |
+| Linux | `RealmHound-linux-x86_64.tar.gz` | Extract and run `./packaging/linux/install.sh` as your normal user. It escalates only for the protected capture helper and retiring old system files. `libpcap` is statically linked. |
 
 macOS quarantines anything downloaded through a browser, so the first launch is
 blocked with "cannot be opened because the developer cannot be verified". Clear
@@ -87,13 +87,14 @@ requires privilege the GUI does not have.
 
 - **x86-64** on Steam/Proton. The release artifact is built on Debian 12 and
   requires glibc 2.36 or newer; aarch64 is not published yet.
-- `libpcap` at runtime, plus `sudo` and `setcap`/`getcap` from `libcap2-bin`
+- `sudo` and `setcap`/`getcap` from `libcap2-bin`
   (or `libcap` on Arch) for the one-time `CAP_NET_RAW` grant that
   `packaging/linux/install.sh` applies (see
   [Linux build steps](#linux-steamproton))
-- For a prebuilt tarball, the linked runtime libraries are `libpcap.so.1`,
-  `libasound.so.2`, `libssl.so.3`, `libsystemd.so.0`, and `libdbus-1.so.3`,
-  plus the X11/Wayland client libraries your desktop already provides
+- For a prebuilt tarball, `libpcap` is statically linked; the linked runtime
+  libraries are `libasound.so.2`, `libssl.so.3`, `libsystemd.so.0`, and
+  `libdbus-1.so.3`, plus the X11/Wayland client libraries your desktop already
+  provides
 
 ## Usage
 

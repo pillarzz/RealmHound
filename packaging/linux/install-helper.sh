@@ -227,8 +227,11 @@ if [ "$actual" != "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]; then
     exit 1
 fi
 
-if ! timeout 10 "$tmp" --version >/dev/null 2>&1; then
+if ! helper_err=$(timeout 10 "$tmp" --version 2>&1 >/dev/null); then
     echo "The supplied helper cannot run on this system; nothing was installed." >&2
+    if [ -n "$helper_err" ]; then
+        printf '%s\n' "$helper_err" >&2
+    fi
     exit 1
 fi
 

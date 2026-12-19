@@ -11,10 +11,9 @@ const CAPTURE_SETUP_HELP: &str = "RealmHound may not open a capture device: read
                                   https://www.wireshark.org/ and allow its ChmodBPF helper, then \
                                   log out and back in.";
 #[cfg(all(unix, not(target_os = "macos")))]
-const CAPTURE_SETUP_HELP: &str = "RealmHound may not open a capture device. Install libpcap, then \
-                                  install the /usr/local/libexec/realmhound/realmhound-capture \
-                                  helper with the official Linux installer. The GUI must remain \
-                                  unprivileged.";
+const CAPTURE_SETUP_HELP: &str = "RealmHound may not open a capture device. Install the \
+                                  /usr/local/libexec/realmhound/realmhound-capture helper with \
+                                  the official Linux installer. The GUI must remain unprivileged.";
 
 /// Errors that can occur during packet capture.
 #[derive(Error, Debug)]

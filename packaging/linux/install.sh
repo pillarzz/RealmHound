@@ -190,8 +190,11 @@ helper_tmp=""
 trap 'rm -f "$gui_tmp" "$marker_tmp" "$launcher_tmp" "$desktop_tmp"; if [ -n "$helper_tmp" ]; then sudo -n rm -f "$helper_tmp" 2>/dev/null || true; fi' EXIT
 
 install -m 0755 "$build/RealmHound" "$gui_tmp"
-if ! timeout 10 "$gui_tmp" --version >/dev/null 2>&1; then
+if ! gui_err=$(timeout 10 "$gui_tmp" --version 2>&1 >/dev/null); then
     echo "The staged GUI cannot run on this system; leaving the previous installation in place." >&2
+    if [ -n "$gui_err" ]; then
+        printf '%s\n' "$gui_err" >&2
+    fi
     exit 1
 fi
 
@@ -271,8 +274,11 @@ fi
 
 helper_tmp="$helper_dir/.realmhound-capture.tmp"
 sudo install -o root -g root -m 0700 "$build/realmhound-capture" "$helper_tmp"
-if ! sudo timeout 10 "$helper_tmp" --version >/dev/null 2>&1; then
+if ! helper_err=$(sudo timeout 10 "$helper_tmp" --version 2>&1 >/dev/null); then
     echo "The staged capture helper cannot run on this system; leaving the previous helper in place." >&2
+    if [ -n "$helper_err" ]; then
+        printf '%s\n' "$helper_err" >&2
+    fi
     exit 1
 fi
 sudo chown "root:$helper_group" "$helper_tmp"
@@ -354,12 +360,3 @@ fi
 
 echo "Installed RealmHound to $gui_dir."
 echo "Launch it from your desktop menu or run: $launcher"
-echo "Protected helper: $helper_dest ($helper_cap)"
-case ":$PATH:" in
-    *":$launcher_dir:"*) ;;
-    *)
-        echo "Note: $launcher_dir is not on PATH; the desktop entry still works."
-        ;;
-esac
-echo "Routine in-app updates need no password. Helper upgrades are a rare manual step:"
-echo "  sudo \"$repo/packaging/linux/install-helper.sh\" --sha256 <official hash> <verified helper>"

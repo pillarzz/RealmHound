@@ -827,11 +827,10 @@ pub struct RealmHoundApp {
     health: HealthMonitor,
     #[cfg(feature = "latency-diagnostics")]
     latency_last_ui_warn: Option<Instant>,
-    /// Owned snapshot of the worker model, refreshed each frame from the shared
-    /// snapshot. Panels read from these (the worker is the source of truth).
-    account_data: AccountData,
-    /// Owned snapshot of live vault data.
-    live_vault_data: LiveVaultData,
+    /// Shared snapshot of the worker model, refreshed via zero-copy `Arc::clone`.
+    account_data: Arc<AccountData>,
+    /// Shared snapshot of live vault data.
+    live_vault_data: Arc<LiveVaultData>,
     /// Owned snapshot of the currently playing character id.
     live_char_id: Option<i32>,
     /// Last character id seen live, retained so the Current-Character widget can
@@ -901,9 +900,8 @@ pub struct RealmHoundApp {
     compat_sweep_next_retry: Option<Instant>,
     /// Whether this run has reached its first rendered frame.
     startup_confirmed: bool,
-    /// Last synced character cache epoch `(account generation, character-view
-    /// generation)` (avoids cloning every frame).
-    treasury_cache_epoch: (u64, u64),
+    /// Last synced Treasury epoch `(account_generation, char_view_gen, vault_view_gen)`.
+    treasury_cache_epoch: (u64, u64, u64),
     /// Last applied characters-mirror generation (avoids cloning every frame)
     last_char_view_gen: u64,
     /// Last applied live-vault generation (avoids cloning every frame)
@@ -1227,7 +1225,7 @@ impl RealmHoundApp {
             characters_panel.apply_settings(&s.characters);
         }
         let vault_panel = VaultPanel::with_live_vault_data(
-            live_vault_data.clone(),
+            live_vault_data,
             persistence.char_list_cache().to_path_buf(),
         );
         let mut missions_panel = crate::panels::missions::MissionsPanel::new();
@@ -1303,13 +1301,13 @@ impl RealmHoundApp {
         // Metadata is durable: activate the worker so it begins processing.
         worker.activate();
 
-        // Seed owned snapshots from the worker's initial published snapshot.
+        // Seed shared snapshots from the worker's initial published snapshot (zero-copy).
         let (init_view, init_account, init_vault, init_live_char) = {
             let snap = worker.snapshot.lock().unwrap();
             (
                 snap.view.clone(),
-                (*snap.account_data).clone(),
-                (*snap.live_vault_data).clone(),
+                Arc::clone(&snap.account_data),
+                Arc::clone(&snap.live_vault_data),
                 snap.live_char_id,
             )
         };
@@ -1412,7 +1410,7 @@ impl RealmHoundApp {
             compat_sweep_done_rx: None,
             compat_sweep_next_retry: None,
             startup_confirmed: false,
-            treasury_cache_epoch: (u64::MAX, u64::MAX), // Force initial sync
+            treasury_cache_epoch: (u64::MAX, u64::MAX, u64::MAX), // Force initial sync
             last_char_view_gen: u64::MAX,               // Force initial sync
             last_vault_view_gen: u64::MAX,              // Force initial sync
             owned_account_epoch: (u64::MAX, u64::MAX),
@@ -1475,8 +1473,9 @@ impl RealmHoundApp {
             *app.trophy_hall_panel.show_item_rarities_mut() = s.trophy_hall.show_item_rarities;
         }
 
-        // Forward cached vault data to treasury panel (vault panel loads its own cache)
-        app.treasury_panel.set_live_vault_data(live_vault_data);
+        // Share initial account snapshot with treasury panel (zero-copy Arc).
+        app.treasury_panel
+            .set_account_data(Arc::clone(&app.account_data));
 
         // Auto-start packet capture
         app.start_capture();
@@ -1910,12 +1909,12 @@ impl RealmHoundApp {
 
         let epoch = (snap.view.char_view_gen, snap.view.account_generation);
         if epoch != self.owned_account_epoch {
-            self.account_data = (*snap.account_data).clone();
+            self.account_data = Arc::clone(&snap.account_data);
             self.owned_account_epoch = epoch;
             self.account_data_revision = self.account_data_revision.wrapping_add(1);
         }
         if snap.view.vault_view_gen != self.owned_vault_gen {
-            self.live_vault_data = (*snap.live_vault_data).clone();
+            self.live_vault_data = Arc::clone(&snap.live_vault_data);
             self.owned_vault_gen = snap.view.vault_view_gen;
         }
         if snap.view.mission_view_gen != self.owned_mission_gen {
@@ -10775,29 +10774,26 @@ impl RealmHoundApp {
             self.view_state.map_pauses_boost_timers,
         );
 
-        // Vault + treasury live-vault data: resync on change.
+        // Vault live-vault data: resync on change.
         if vault_view_gen != self.last_vault_view_gen {
             self.last_vault_view_gen = vault_view_gen;
-            let live_vault = self.live_vault_data.clone();
-            self.vault_panel.set_live_vault_data(live_vault.clone());
-            self.treasury_panel.set_live_vault_data(live_vault);
+            self.vault_panel
+                .set_live_vault_data((*self.live_vault_data).clone());
         }
 
-        // Sync character cache to treasury panel when tab is active and cache changed.
-        // Live inventory changes only advance the character-view generation, so
-        // both counters key the cache.
+        // Sync shared AccountData to treasury panel when tab is active and epoch changed.
+        // Zero-copy Arc::clone; TreasuryPanel checks its inventory fingerprint so
+        // fame/stat-only ticks do not trigger an aggregator rebuild.
         if self.active_tab == ActiveTab::Treasury {
-            let treasury_epoch = (account_generation, char_view_gen);
+            let treasury_epoch = (account_generation, char_view_gen, vault_view_gen);
             if treasury_epoch != self.treasury_cache_epoch {
                 self.treasury_cache_epoch = treasury_epoch;
                 self.treasury_panel
-                    .set_character_cache(self.account_data.characters.clone());
+                    .set_account_data(Arc::clone(&self.account_data));
             }
         }
 
-        // Build shared context for panel rendering
-        let labels = self.account_data.characters.custom_labels.clone();
-
+        // Build shared context for panel rendering (zero-copy borrow of custom_labels)
         let owned_rarities_epoch = (account_generation, char_view_gen, vault_view_gen);
         self.sprite_renderer
             .update_owned_rarities(&self.account_data, owned_rarities_epoch);
@@ -10809,7 +10805,7 @@ impl RealmHoundApp {
             sprite_renderer: &mut self.sprite_renderer,
             access_token: &self.captured_access_token,
             token_captured_at: self.token_captured_at,
-            labels: &labels,
+            labels: &self.account_data.characters.custom_labels,
             loot_database: self.loot_reader.as_ref(),
             combat_database: self.combat_reader.as_ref(),
             account_data: &self.account_data,

@@ -32,6 +32,34 @@ Project.
 - OEM and redistribution licensing: https://npcap.com/oem/
 - Npcap SDK downloads: https://npcap.com/#download
 
+## libpcap (Linux release binaries)
+
+Official Linux release binaries statically link `libpcap` (1.10.7) built from
+upstream source under the 3-clause BSD license.
+
+- Source: https://www.tcpdump.org/release/libpcap-1.10.7.tar.xz
+- License: https://github.com/the-tcpdump-group/libpcap/blob/libpcap-1.10.7/LICENSE
+
+```text
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+  3. The names of the authors may not be used to endorse or promote
+     products derived from this software without specific prior
+     written permission.
+
+THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+```
+
 ## Rust pcap bindings
 
 The function names in `realmhound/crates/realmhound-core/wpcap.def` are derived

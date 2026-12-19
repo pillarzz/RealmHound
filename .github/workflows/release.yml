@@ -43,8 +43,37 @@ jobs:
         run: |
           apt-get update
           apt-get install --yes --no-install-recommends \
-            build-essential pkg-config libpcap-dev libasound2-dev libssl-dev \
+            build-essential pkg-config flex bison libasound2-dev libssl-dev \
             libudev-dev libxkbcommon-dev libdbus-1-dev libcap2-bin
+
+      - name: Build static libpcap
+        # Statically link libpcap so the release binaries don't depend on
+        # Debian's libpcap.so.0.8 SONAME, which Arch/Fedora/openSUSE ship as
+        # libpcap.so.1.
+        run: |
+          set -euo pipefail
+          ver="1.10.7"
+          expected_sha256="68fa62cffb974f4275641ce14c2e2d75739251f30e00e6a0900903b247d76a03"
+          workdir="/tmp/libpcap-build"
+          rm -rf "$workdir"
+          mkdir -p "$workdir"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://www.tcpdump.org/release/libpcap-${ver}.tar.xz" \
+            -o "$workdir/libpcap.tar.xz"
+          echo "${expected_sha256}  $workdir/libpcap.tar.xz" | sha256sum -c -
+          tar -xJf "$workdir/libpcap.tar.xz" -C "$workdir"
+          cd "$workdir/libpcap-${ver}"
+          CFLAGS="-O2 -fPIC" ./configure \
+            --disable-shared \
+            --disable-dbus \
+            --disable-bluetooth \
+            --disable-usb \
+            --disable-netmap \
+            --disable-rdma \
+            --without-libnl
+          make -j"$(nproc)" libpcap.a
+          echo "LIBPCAP_LIBDIR=$workdir/libpcap-${ver}" >> "$GITHUB_ENV"
+          echo "LIBPCAP_VER=${ver}" >> "$GITHUB_ENV"
 
       - name: Build both Linux executables
         working-directory: realmhound
@@ -54,7 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           tar -czf RealmHound-linux-x86_64.tar.gz \
-            README.md LICENSE packaging/linux/install.sh packaging/linux/install-helper.sh \
+            README.md LICENSE THIRD-PARTY-LICENSES.md \
+            packaging/linux/install.sh packaging/linux/install-helper.sh \
             packaging/linux/realmhound.desktop \
             packaging/linux/icons/hicolor/64x64/apps/realmhound.png \
             packaging/linux/icons/hicolor/128x128/apps/realmhound.png \
@@ -77,8 +107,11 @@ jobs:
           # on Debian 12, not only on the build machine.
           ./RealmHound-linux-x86_64 --version
           ./realmhound/target/release/realmhound-capture --version
-          ldd RealmHound-linux-x86_64 | tee ldd.txt
-          ! grep -q "not found" ldd.txt
+          for bin in ./RealmHound-linux-x86_64 ./realmhound/target/release/realmhound-capture; do
+            ldd "$bin" | tee ldd.txt
+            ! grep -q "not found" ldd.txt
+            ! grep -q "libpcap" ldd.txt
+          done
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4

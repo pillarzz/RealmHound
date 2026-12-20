@@ -2619,6 +2619,8 @@ pub struct AssetManager {
     dungeon_data: RwLock<Option<DungeonData>>,
     /// Forge/tooltip categories derived from `collectionIcon` (lazy, cached)
     dungeon_categories: RwLock<Option<std::sync::Arc<Vec<DungeonCategory>>>>,
+    /// Item categorizer derived from `ObjectList` (lazy, cached)
+    categorizer: RwLock<Option<std::sync::Arc<ItemCategorizer>>>,
     /// Whether assets have been initialized
     initialized: RwLock<bool>,
     /// Error from last load attempt
@@ -2686,6 +2688,7 @@ impl AssetManager {
             modifiers: RwLock::new(None),
             dungeon_data: RwLock::new(None),
             dungeon_categories: RwLock::new(None),
+            categorizer: RwLock::new(None),
             initialized: RwLock::new(false),
             last_error: RwLock::new(None),
             load_lock: Mutex::new(()),
@@ -2725,6 +2728,7 @@ impl AssetManager {
         *self.modifiers.write().unwrap() = None;
         *self.dungeon_data.write().unwrap() = None;
         *self.dungeon_categories.write().unwrap() = None;
+        *self.categorizer.write().unwrap() = None;
         *self.last_error.write().unwrap() = None;
         *self.failed_at.write().unwrap() = None;
     }
@@ -4224,6 +4228,22 @@ impl AssetManager {
             .map(ItemCategorizer::from_object_list)
     }
 
+    /// Return the cached shared `ItemCategorizer` (built lazily once from `ObjectList`).
+    pub fn categorizer(&self) -> Option<std::sync::Arc<ItemCategorizer>> {
+        self.try_load();
+        if let Some(cached) = self.categorizer.read().unwrap().as_ref() {
+            return Some(std::sync::Arc::clone(cached));
+        }
+        let built = self
+            .objects
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|list| std::sync::Arc::new(ItemCategorizer::from_object_list(list)))?;
+        *self.categorizer.write().unwrap() = Some(std::sync::Arc::clone(&built));
+        Some(built)
+    }
+
     /// Get object ID by id_name (internal name like "Sigma_Werewolf").
     pub fn object_id_for_name(&self, id_name: &str) -> Option<i32> {
         self.try_load();
@@ -4738,6 +4758,7 @@ impl AssetManager {
         // Invalidate the derived category cache so it rebuilds from the freshly
         // extracted object list rather than serving stale data.
         *self.dungeon_categories.write().unwrap() = None;
+        *self.categorizer.write().unwrap() = None;
         self.try_load();
 
         if !result.errors.is_empty() {

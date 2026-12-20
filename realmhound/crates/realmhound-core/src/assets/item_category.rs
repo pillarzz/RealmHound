@@ -445,6 +445,7 @@ pub fn slot_type_from_name(name: &str) -> Option<i32> {
 /// Cached categorization of all game items.
 ///
 /// Built once from the full `ObjectList` and provides O(1) lookups by item ID.
+#[derive(Debug)]
 pub struct ItemCategorizer {
     /// Map from item ID to (category, sub-category).
     cache: HashMap<i32, (ItemCategory, ItemSubCategory)>,

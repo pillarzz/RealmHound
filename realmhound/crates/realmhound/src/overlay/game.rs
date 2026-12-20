@@ -10,11 +10,24 @@ use std::time::{Duration, Instant};
 
 use realmhound_core::stream::ConnectionKey;
 
-use super::platform::{self, Process};
+use super::platform::{self, Process, WindowFocus};
 
 /// How often to retry a failed process/window lookup, in either direction.
 const LOOKUP_INTERVAL: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GamePoll {
+    pub attached: bool,
+    /// True on the poll where focus transitioned into the linked game window.
+    pub entered_game: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitReason {
+    NoSocketOwner,
+    NoWindow(u32),
+}
 
 /// The game client associated with the current session.
 ///
@@ -22,28 +35,50 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// every area change, but the client process does not. A process handle is
 /// retained until the process exits, and only then is the next connection
 /// resolved into a new association.
-#[derive(Default)]
 pub(super) struct GameWindow {
     pid: Option<u32>,
     process: Option<Process>,
+    process_name: Option<String>,
     window: Option<isize>,
     next_process: Option<Instant>,
     next_window: Option<Instant>,
     next_poll: Option<Instant>,
     last_error: Option<String>,
-    active: bool,
+    wait_reason: Option<WaitReason>,
+    focus: WindowFocus,
+}
+
+impl Default for GameWindow {
+    fn default() -> Self {
+        Self {
+            pid: None,
+            process: None,
+            process_name: None,
+            window: None,
+            next_process: None,
+            next_window: None,
+            next_poll: None,
+            last_error: None,
+            wait_reason: None,
+            focus: WindowFocus::Inactive,
+        }
+    }
 }
 
 impl GameWindow {
     /// Poll the attached client and return whether its game window is on screen
     /// and either the linked game or RealmHound is foreground right now.
-    pub fn poll(&mut self, connection: Option<ConnectionKey>) -> bool {
+    pub fn poll(&mut self, connection: Option<ConnectionKey>) -> GamePoll {
         let now = Instant::now();
         if self.next_poll.is_some_and(|at| at > now) {
-            return self.active;
+            return GamePoll {
+                attached: self.focus.is_active(),
+                entered_game: false,
+            };
         }
         self.next_poll = Some(now + POLL_INTERVAL);
-        self.active = false;
+        let prev_focus = self.focus;
+        self.focus = WindowFocus::Inactive;
         if let Some(process) = self.process.as_ref() {
             match process.is_alive() {
                 Ok(true) => {}
@@ -52,7 +87,7 @@ impl GameWindow {
                     // Unreadable evidence is not an exit: retain the verified
                     // association, but never show an uninspected window.
                     self.fail(error);
-                    return false;
+                    return GamePoll::default();
                 }
             }
         }
@@ -67,22 +102,34 @@ impl GameWindow {
         }
 
         let (Some(window), Some(pid)) = (self.window, self.pid) else {
-            return false;
+            return GamePoll::default();
         };
         // Catch minimize/focus/exit transitions even without a connection event.
         match platform::game_window_active(window, pid) {
-            Ok(Some(active)) => {
-                self.active = active;
+            Ok(Some(focus)) => {
+                self.focus = focus;
                 self.last_error = None;
+                self.wait_reason = None;
+                if focus != prev_focus {
+                    tracing::debug!(
+                        "[OVERLAY] focus {:?} -> {:?} (pid={pid})",
+                        prev_focus,
+                        focus
+                    );
+                }
             }
             Ok(None) => {
+                tracing::info!("[OVERLAY] tracked game window disappeared for pid={pid}");
                 self.window = None;
                 self.next_window = None;
-                self.active = false;
+                self.focus = WindowFocus::Inactive;
             }
             Err(error) => self.fail(error),
         }
-        self.active
+        GamePoll {
+            attached: self.focus.is_active(),
+            entered_game: prev_focus != WindowFocus::Game && self.focus == WindowFocus::Game,
+        }
     }
 
     fn resolve_process(&mut self, connection: Option<ConnectionKey>) {
@@ -95,16 +142,23 @@ impl GameWindow {
         match crate::client_process::connection_process_id(&connection) {
             Ok(Some(pid)) => match Process::open(pid) {
                 Ok(process) => {
+                    let name = process.image_name();
+                    tracing::info!(
+                        "[OVERLAY] linked to process pid={pid} ({})",
+                        name.as_deref().unwrap_or("unknown")
+                    );
                     self.pid = Some(pid);
                     self.process = Some(process);
+                    self.process_name = name;
                     self.window = None;
                     self.next_process = None;
                     self.next_window = None;
                     self.last_error = None;
+                    self.wait_reason = None;
                 }
                 Err(error) => self.fail(error),
             },
-            Ok(None) => {}
+            Ok(None) => self.log_wait(WaitReason::NoSocketOwner),
             Err(error) => self.fail(error),
         }
     }
@@ -115,22 +169,49 @@ impl GameWindow {
         }
         match platform::game_window(pid) {
             Ok(Some(window)) => {
+                tracing::info!("[OVERLAY] tracking game window for pid={pid}");
                 self.window = Some(window);
                 self.next_window = None;
                 self.last_error = None;
+                self.wait_reason = None;
             }
-            Ok(None) => {}
+            Ok(None) => self.log_wait(WaitReason::NoWindow(pid)),
             Err(error) => self.fail(error),
         }
     }
 
     fn detach(&mut self) {
+        if let Some(pid) = self.pid {
+            tracing::info!("[OVERLAY] detached from process pid={pid}");
+        }
         self.pid = None;
         self.process = None;
+        self.process_name = None;
         self.window = None;
         self.next_process = None;
         self.next_window = None;
-        self.active = false;
+        self.wait_reason = None;
+        self.focus = WindowFocus::Inactive;
+    }
+
+    fn log_wait(&mut self, reason: WaitReason) {
+        if self.wait_reason == Some(reason) {
+            return;
+        }
+        self.wait_reason = Some(reason);
+        match reason {
+            WaitReason::NoSocketOwner => {
+                tracing::info!(
+                    "[OVERLAY] waiting: no established TCP owner found for tracked connection"
+                );
+            }
+            WaitReason::NoWindow(pid) => {
+                tracing::info!(
+                    "[OVERLAY] waiting: no visible top-level window for pid={pid} ({})",
+                    self.process_name.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
     }
 
     fn fail(&mut self, error: String) {
@@ -138,7 +219,7 @@ impl GameWindow {
             tracing::warn!("[OVERLAY] {error}");
             self.last_error = Some(error);
         }
-        self.active = false;
+        self.focus = WindowFocus::Inactive;
     }
 }
 
@@ -149,16 +230,18 @@ mod tests {
     #[test]
     fn polls_reuse_cached_visibility_until_the_native_check_is_due() {
         let mut game = GameWindow {
-            active: true,
+            focus: WindowFocus::Game,
             next_poll: Some(Instant::now() + Duration::from_secs(60)),
             ..Default::default()
         };
         let deadline = game.next_poll;
-        assert!(game.poll(None));
+        let poll = game.poll(None);
+        assert!(poll.attached);
+        assert!(!poll.entered_game);
         assert_eq!(game.next_poll, deadline);
         let before = Instant::now();
         game.next_poll = Some(before - POLL_INTERVAL);
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert!(game.next_poll.unwrap() >= before + POLL_INTERVAL);
     }
 
@@ -170,7 +253,7 @@ mod tests {
         let connection =
             ConnectionKey::new([127, 0, 0, 1].into(), 50_000, [127, 0, 0, 2].into(), 2050);
         for connection in [None, Some(connection), None] {
-            assert!(!game.poll(connection));
+            assert!(!game.poll(connection).attached);
             assert_eq!(game.next_process, deadline);
         }
         assert!(!due(&mut game.next_process));
@@ -181,11 +264,11 @@ mod tests {
     #[test]
     fn unresolved_attachment_hides_a_previously_visible_overlay() {
         let mut game = GameWindow {
-            active: true,
+            focus: WindowFocus::Game,
             ..Default::default()
         };
-        assert!(!game.poll(None));
-        assert!(!game.active);
+        assert!(!game.poll(None).attached);
+        assert!(!game.focus.is_active());
         assert!(game.pid.is_none());
         assert!(game.window.is_none());
     }
@@ -198,16 +281,16 @@ mod tests {
             pid: Some(pid),
             process: Some(Process::open(pid).unwrap()),
             next_window: Some(deadline),
-            active: true,
+            focus: WindowFocus::Game,
             ..Default::default()
         };
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert_eq!(game.next_window, Some(deadline));
         assert_eq!(game.pid, Some(pid));
         let before = Instant::now();
         game.next_window = Some(before - LOOKUP_INTERVAL);
         game.next_poll = None;
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert_eq!(game.pid, Some(pid));
         assert!(game.process.is_some());
         assert!(game.window.is_none());
@@ -261,11 +344,11 @@ mod tests {
             pid: Some(pid),
             process: Some(Process::open(pid).unwrap()),
             window: Some(first.0),
-            active: true,
+            focus: WindowFocus::Game,
             ..Default::default()
         };
         drop(first);
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert_eq!(game.pid, Some(pid));
         assert!(game.window.is_none());
         assert!(game.next_window.is_none());
@@ -298,17 +381,17 @@ mod tests {
         let mut game = GameWindow {
             pid: Some(123),
             window: Some(456),
-            active: true,
+            focus: WindowFocus::Game,
             ..Default::default()
         };
         game.fail("inspection unavailable".to_string());
-        assert!(!game.active);
+        assert!(!game.focus.is_active());
         assert_eq!(game.pid, Some(123));
         assert_eq!(game.window, Some(456));
         game.detach();
         assert_eq!(game.pid, None);
         assert_eq!(game.window, None);
-        assert!(!game.active);
+        assert!(!game.focus.is_active());
     }
 
     #[cfg(target_os = "linux")]
@@ -325,7 +408,7 @@ mod tests {
             let connection = port.map(|port| {
                 ConnectionKey::new([127, 0, 0, 1].into(), port, [127, 0, 0, 2].into(), 2050)
             });
-            assert!(!game.poll(connection));
+            assert!(!game.poll(connection).attached);
             assert_eq!(game.pid, Some(pid));
             assert!(game.process.is_some());
         }
@@ -348,12 +431,12 @@ mod tests {
             next_window: Some(Instant::now() + LOOKUP_INTERVAL),
             ..Default::default()
         };
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert_eq!(game.pid, Some(pid));
         drop(child.stdin.take());
         child.wait().unwrap();
         game.next_poll = None;
-        assert!(!game.poll(None));
+        assert!(!game.poll(None).attached);
         assert_eq!(game.pid, None);
         assert!(game.process.is_none());
     }

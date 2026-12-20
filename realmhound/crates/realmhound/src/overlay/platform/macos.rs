@@ -46,9 +46,21 @@ fn number(
 }
 
 fn window_visible(info: &NSDictionary<NSString, AnyObject>) -> Result<bool, String> {
-    Ok(number(info, ns_string!("kCGWindowLayer"))?.as_isize() == 0
-        && number(info, ns_string!("kCGWindowIsOnscreen"))?.as_bool()
-        && number(info, ns_string!("kCGWindowAlpha"))?.as_f64() > 0.0)
+    if number(info, ns_string!("kCGWindowLayer"))?.as_isize() != 0
+        || number(info, ns_string!("kCGWindowAlpha"))?.as_f64() <= 0.0
+    {
+        return Ok(false);
+    }
+
+    match info.objectForKey(ns_string!("kCGWindowIsOnscreen")) {
+        None => Ok(false),
+        Some(value) => value
+            .downcast::<NSNumber>()
+            .map(|onscreen| onscreen.as_bool())
+            .map_err(|_| {
+                "Cannot inspect linked macOS window metadata: kCGWindowIsOnscreen.".to_string()
+            }),
+    }
 }
 
 /// Window-server metadata avoids Accessibility and window-title permissions.
@@ -306,6 +318,14 @@ mod tests {
         }
         let missing = NSDictionary::<NSString, AnyObject>::new();
         assert!(window_visible(&missing).is_err());
+        // Off-screen windows omit the optional on-screen key entirely.
+        let alpha = NSNumber::new_f64(1.0);
+        let layer = NSNumber::new_isize(0);
+        let offscreen: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+            &[ns_string!("kCGWindowAlpha"), ns_string!("kCGWindowLayer")],
+            &[&*alpha, &*layer],
+        );
+        assert_eq!(window_visible(&offscreen), Ok(false));
         let invalid: Retained<NSDictionary<NSString, AnyObject>> =
             NSDictionary::from_slices(&[ns_string!("kCGWindowLayer")], &[ns_string!("unknown")]);
         assert!(window_visible(&invalid).is_err());

@@ -340,8 +340,7 @@ impl DynamicAtlas {
                     .max(pad_w + Self::GUTTER)
                     .max(pad_h + Self::GUTTER);
                 let idx = self.pages.len();
-                let blank =
-                    ColorImage::new([side, side], vec![Color32::TRANSPARENT; side * side]);
+                let blank = ColorImage::new([side, side], vec![Color32::TRANSPARENT; side * side]);
                 let texture = ctx.load_texture(
                     format!("{}_p{}", self.name_prefix, idx),
                     blank,
@@ -608,100 +607,71 @@ impl SpriteRenderer {
             return;
         }
         if !self.overlays_loaded {
-        // Load shiny overlay (50x50)
-        if self.shiny_texture.is_none() {
-            if let Ok(image) = image::load_from_memory(SHINY_SPRITE) {
-                let rgba = image.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                let color_image =
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                self.shiny_texture =
-                    Some(ctx.load_texture("shiny_overlay", color_image, TextureOptions::NEAREST));
-                tracing::debug!(
-                    "[ASSETS] Loaded embedded shiny overlay sprite ({}x{})",
-                    w,
-                    h
-                );
-            } else {
-                tracing::warn!("[ASSETS] Failed to decode embedded Shiny.png");
-            }
-        }
-
-        // Load enchant overlays (16x16 each)
-        let enchant_sprites = [
-            (0, ENCHANT_UNCOMMON_SPRITE, "Enchants-Uncommon"),
-            (1, ENCHANT_RARE_SPRITE, "Enchants-Rare"),
-            (2, ENCHANT_LEGENDARY_SPRITE, "Enchants-Legendary"),
-            (3, ENCHANT_DIVINE_SPRITE, "Enchants-Divine"),
-        ];
-
-        for (idx, sprite_data, name) in enchant_sprites {
-            if self.enchant_textures[idx].is_none() {
-                if let Ok(image) = image::load_from_memory(sprite_data) {
+            // Load shiny overlay (50x50)
+            if self.shiny_texture.is_none() {
+                if let Ok(image) = image::load_from_memory(SHINY_SPRITE) {
                     let rgba = image.to_rgba8();
                     let (w, h) = rgba.dimensions();
                     let color_image =
                         ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    self.enchant_textures[idx] = Some(ctx.load_texture(
-                        format!("enchant_overlay_{}", idx),
-                        color_image.clone(),
+                    self.shiny_texture = Some(ctx.load_texture(
+                        "shiny_overlay",
+                        color_image,
                         TextureOptions::NEAREST,
                     ));
-                    self.enchant_textures_smooth[idx] = Some(ctx.load_texture(
-                        format!("enchant_overlay_smooth_{}", idx),
-                        color_image,
-                        TextureOptions::LINEAR,
-                    ));
                     tracing::debug!(
-                        "[ASSETS] Loaded embedded {} overlay sprite ({}x{})",
-                        name,
+                        "[ASSETS] Loaded embedded shiny overlay sprite ({}x{})",
                         w,
                         h
                     );
                 } else {
-                    tracing::warn!("[ASSETS] Failed to decode embedded {}.png", name);
+                    tracing::warn!("[ASSETS] Failed to decode embedded Shiny.png");
                 }
             }
-        }
 
-        // Load all embedded PNG icons (tab icons, stat icons, dungeon-callout
-        // grade + mod-type icons) into one cache keyed by EmbeddedIcon.
-        for &icon in EmbeddedIcon::ALL {
-            if self.embedded_icons.contains_key(&icon) {
-                continue;
-            }
-            match image::load_from_memory(icon.bytes()) {
-                Ok(image) => {
-                    let rgba = image.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let color_image =
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    let texture =
-                        ctx.load_texture(icon.texture_name(), color_image, TextureOptions::NEAREST);
-                    self.embedded_icons.insert(icon, texture);
-                    tracing::debug!(
-                        "[ASSETS] Loaded embedded icon {} ({}x{})",
-                        icon.texture_name(),
-                        w,
-                        h
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "[ASSETS] Failed to decode embedded icon {}",
-                        icon.texture_name()
-                    );
-                }
-            }
-        }
+            // Load enchant overlays (16x16 each)
+            let enchant_sprites = [
+                (0, ENCHANT_UNCOMMON_SPRITE, "Enchants-Uncommon"),
+                (1, ENCHANT_RARE_SPRITE, "Enchants-Rare"),
+                (2, ENCHANT_LEGENDARY_SPRITE, "Enchants-Legendary"),
+                (3, ENCHANT_DIVINE_SPRITE, "Enchants-Divine"),
+            ];
 
-        // Load all tier-specific modifier icons (37 bases x 4 tiers).
-        for &base in ModIconBase::ALL {
-            for tier in 1..=4u8 {
-                let Some(icon) = ModTierIcon::new(base, tier) else {
-                    continue;
-                };
-                if self.modifier_icons.contains_key(&icon) {
+            for (idx, sprite_data, name) in enchant_sprites {
+                if self.enchant_textures[idx].is_none() {
+                    if let Ok(image) = image::load_from_memory(sprite_data) {
+                        let rgba = image.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let color_image = ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            rgba.as_raw(),
+                        );
+                        self.enchant_textures[idx] = Some(ctx.load_texture(
+                            format!("enchant_overlay_{}", idx),
+                            color_image.clone(),
+                            TextureOptions::NEAREST,
+                        ));
+                        self.enchant_textures_smooth[idx] = Some(ctx.load_texture(
+                            format!("enchant_overlay_smooth_{}", idx),
+                            color_image,
+                            TextureOptions::LINEAR,
+                        ));
+                        tracing::debug!(
+                            "[ASSETS] Loaded embedded {} overlay sprite ({}x{})",
+                            name,
+                            w,
+                            h
+                        );
+                    } else {
+                        tracing::warn!("[ASSETS] Failed to decode embedded {}.png", name);
+                    }
+                }
+            }
+
+            // Load all embedded PNG icons (tab icons, stat icons, dungeon-callout
+            // grade + mod-type icons) into one cache keyed by EmbeddedIcon.
+            for &icon in EmbeddedIcon::ALL {
+                if self.embedded_icons.contains_key(&icon) {
                     continue;
                 }
                 match image::load_from_memory(icon.bytes()) {
@@ -713,26 +683,65 @@ impl SpriteRenderer {
                             rgba.as_raw(),
                         );
                         let texture = ctx.load_texture(
-                            format!("modifier_{:?}_{}", base, tier),
+                            icon.texture_name(),
                             color_image,
-                            // Linear gives a clean downscale for these detailed
-                            // icons; nearest drops pixels unevenly at the
-                            // non-integer render size and looks distorted.
-                            TextureOptions::LINEAR,
+                            TextureOptions::NEAREST,
                         );
-                        self.modifier_icons.insert(icon, texture);
+                        self.embedded_icons.insert(icon, texture);
+                        tracing::debug!(
+                            "[ASSETS] Loaded embedded icon {} ({}x{})",
+                            icon.texture_name(),
+                            w,
+                            h
+                        );
                     }
                     Err(_) => {
                         tracing::warn!(
-                            "[ASSETS] Failed to decode modifier icon {:?} tier {}",
-                            base,
-                            tier
+                            "[ASSETS] Failed to decode embedded icon {}",
+                            icon.texture_name()
                         );
                     }
                 }
             }
-        }
-        self.overlays_loaded = true;
+
+            // Load all tier-specific modifier icons (37 bases x 4 tiers).
+            for &base in ModIconBase::ALL {
+                for tier in 1..=4u8 {
+                    let Some(icon) = ModTierIcon::new(base, tier) else {
+                        continue;
+                    };
+                    if self.modifier_icons.contains_key(&icon) {
+                        continue;
+                    }
+                    match image::load_from_memory(icon.bytes()) {
+                        Ok(image) => {
+                            let rgba = image.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let color_image = ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                rgba.as_raw(),
+                            );
+                            let texture = ctx.load_texture(
+                                format!("modifier_{:?}_{}", base, tier),
+                                color_image,
+                                // Linear gives a clean downscale for these detailed
+                                // icons; nearest drops pixels unevenly at the
+                                // non-integer render size and looks distorted.
+                                TextureOptions::LINEAR,
+                            );
+                            self.modifier_icons.insert(icon, texture);
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "[ASSETS] Failed to decode modifier icon {:?} tier {}",
+                                base,
+                                tier
+                            );
+                        }
+                    }
+                }
+            }
+            self.overlays_loaded = true;
         }
 
         // Load the CollectionIcon sheet (forge/tooltip category icons) from the
@@ -1086,26 +1095,24 @@ impl SpriteRenderer {
             .join("sprites")
             .join(format!("{}.png", atlas_name));
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            match ImageReader::open(&path) {
-                Ok(reader) => match reader.decode() {
-                    Ok(img) => {
-                        let (width, height) = img.dimensions();
-                        let _ = tx.send(LoadedAtlasData {
-                            atlas_id,
-                            image: img,
-                            width,
-                            height,
-                        });
-                        ctx.request_repaint();
-                    }
-                    Err(e) => {
-                        tracing::warn!("[ASSETS] Failed to decode atlas {}: {}", atlas_name, e);
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!("[ASSETS] Failed to open atlas {}: {}", atlas_name, e);
+        thread::spawn(move || match ImageReader::open(&path) {
+            Ok(reader) => match reader.decode() {
+                Ok(img) => {
+                    let (width, height) = img.dimensions();
+                    let _ = tx.send(LoadedAtlasData {
+                        atlas_id,
+                        image: img,
+                        width,
+                        height,
+                    });
+                    ctx.request_repaint();
                 }
+                Err(e) => {
+                    tracing::warn!("[ASSETS] Failed to decode atlas {}: {}", atlas_name, e);
+                }
+            },
+            Err(e) => {
+                tracing::warn!("[ASSETS] Failed to open atlas {}: {}", atlas_name, e);
             }
         });
         Some(rx)
@@ -4886,8 +4893,10 @@ impl SpriteRenderer {
             for s in slots {
                 if self.is_shiny(s.item_id) {
                     let overlay_size = ((s.size / 4.0) * dpi_scale).round() / dpi_scale;
-                    let shiny_rect =
-                        Rect::from_min_size(s.rect.left_top(), Vec2::new(overlay_size, overlay_size));
+                    let shiny_rect = Rect::from_min_size(
+                        s.rect.left_top(),
+                        Vec2::new(overlay_size, overlay_size),
+                    );
                     painter.image(
                         shiny_tex.id(),
                         shiny_rect,
@@ -4915,7 +4924,10 @@ impl SpriteRenderer {
                 let physical_scale = ((s.size / 3.0) * dpi_scale / 16.0).round().max(1.0);
                 let overlay_size = (16.0 * physical_scale) / dpi_scale;
                 let enchant_rect = Rect::from_min_size(
-                    Pos2::new(s.rect.right() - overlay_size, s.rect.bottom() - overlay_size),
+                    Pos2::new(
+                        s.rect.right() - overlay_size,
+                        s.rect.bottom() - overlay_size,
+                    ),
                     Vec2::new(overlay_size, overlay_size),
                 );
                 painter.image(
@@ -6505,7 +6517,8 @@ mod tests {
                                 let dist_sq = dx * dx + dy * dy;
                                 if dist_sq <= gsi * gsi {
                                     let a = ((1.0 - (dist_sq as f32).sqrt() / glow_size as f32)
-                                        * peak_alpha) as u8;
+                                        * peak_alpha)
+                                        as u8;
                                     let ex = glow.get_pixel(nx as u32, ny as u32)[3];
                                     glow.put_pixel(
                                         nx as u32,
@@ -6531,8 +6544,7 @@ mod tests {
                 }
             }
         }
-        let expected =
-            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], glow.as_raw());
+        let expected = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], glow.as_raw());
         let actual = SpriteRenderer::build_glow_image(
             &sprite,
             glow_color,

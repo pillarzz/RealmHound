@@ -1411,8 +1411,8 @@ impl RealmHoundApp {
             compat_sweep_next_retry: None,
             startup_confirmed: false,
             treasury_cache_epoch: (u64::MAX, u64::MAX, u64::MAX), // Force initial sync
-            last_char_view_gen: u64::MAX,               // Force initial sync
-            last_vault_view_gen: u64::MAX,              // Force initial sync
+            last_char_view_gen: u64::MAX,                         // Force initial sync
+            last_vault_view_gen: u64::MAX,                        // Force initial sync
             owned_account_epoch: (u64::MAX, u64::MAX),
             account_data_revision: 0,
             owned_vault_gen: u64::MAX,

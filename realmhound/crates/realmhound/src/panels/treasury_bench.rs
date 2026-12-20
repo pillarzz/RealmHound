@@ -151,7 +151,10 @@ fn base_input(time: f64) -> egui::RawInput {
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 16
     }
     fn index(&mut self, len: usize) -> usize {
@@ -207,13 +210,20 @@ fn collect_real_item_pool(target: usize) -> Vec<i32> {
 fn build_synthetic_veteran_account(pool: &[i32]) -> (AccountData, LiveVaultData, CharacterCache) {
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
 
-    let fill_vault = |rng: &mut Rng, v: &mut LiveVaultStorage, vault_n, gift_n, mat_n, pot_n, spoils_n| {
-        v.vault_items = (0..vault_n).map(|_| make_vault_item(rng, pool, 30)).collect();
-        v.gift_items = (0..gift_n).map(|_| make_vault_item(rng, pool, 20)).collect();
-        v.material_items = (0..mat_n).map(|_| make_vault_item(rng, pool, 0)).collect();
-        v.potion_items = (0..pot_n).map(|_| make_vault_item(rng, pool, 0)).collect();
-        v.spoils_items = (0..spoils_n).map(|_| make_vault_item(rng, pool, 25)).collect();
-    };
+    let fill_vault =
+        |rng: &mut Rng, v: &mut LiveVaultStorage, vault_n, gift_n, mat_n, pot_n, spoils_n| {
+            v.vault_items = (0..vault_n)
+                .map(|_| make_vault_item(rng, pool, 30))
+                .collect();
+            v.gift_items = (0..gift_n)
+                .map(|_| make_vault_item(rng, pool, 20))
+                .collect();
+            v.material_items = (0..mat_n).map(|_| make_vault_item(rng, pool, 0)).collect();
+            v.potion_items = (0..pot_n).map(|_| make_vault_item(rng, pool, 0)).collect();
+            v.spoils_items = (0..spoils_n)
+                .map(|_| make_vault_item(rng, pool, 25))
+                .collect();
+        };
 
     let mut regular_vault = LiveVaultStorage::new();
     fill_vault(&mut rng, &mut regular_vault, 1600, 2000, 320, 160, 240);
@@ -399,7 +409,9 @@ fn treasury_perf_benchmark() {
     let mut sweep_new_tex_bytes = cold.new_texture_bytes;
     for _ in 0..15 {
         let mut input = base_input(time);
-        input.events.push(egui::Event::PointerMoved(egui::pos2(640.0, 500.0)));
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(640.0, 500.0)));
         input.events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -450.0),
@@ -426,13 +438,23 @@ fn treasury_perf_benchmark() {
 
     // 4. Keystroke / filter & sort rebuild latency (20 cycles)
     let mut rebuild_samples = Vec::with_capacity(20);
-    let queries = ["sword", "ring", "potion", "staff", "armor", "bow", "orb", "seal", "helm", ""];
+    let queries = [
+        "sword", "ring", "potion", "staff", "armor", "bow", "orb", "seal", "helm", "",
+    ];
     for i in 0..20 {
         let q = queries[i % queries.len()];
         let t_reb = Instant::now();
         panel.bench_apply_filter_and_rebuild(
-            if q.is_empty() { None } else { Some(q.to_string()) },
-            if i % 2 == 0 { TreasurySortMode::Default } else { TreasurySortMode::ByCount },
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.to_string())
+            },
+            if i % 2 == 0 {
+                TreasurySortMode::Default
+            } else {
+                TreasurySortMode::ByCount
+            },
         );
         rebuild_samples.push(t_reb.elapsed().as_secs_f64() * 1000.0);
     }
@@ -451,26 +473,56 @@ fn treasury_perf_benchmark() {
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
 
     println!("================ TREASURY PERF BENCHMARK ================");
-    println!("Pool items: {} | Atlas load: {:.1} ms | Atlas GPU textures: {} ({:.1} MiB)",
-        pool.len(), atlas_ms, atlas_tex_count, atlas_tex_bytes as f64 / (1024.0 * 1024.0));
+    println!(
+        "Pool items: {} | Atlas load: {:.1} ms | Atlas GPU textures: {} ({:.1} MiB)",
+        pool.len(),
+        atlas_ms,
+        atlas_tex_count,
+        atlas_tex_bytes as f64 / (1024.0 * 1024.0)
+    );
     println!("Cold frame:       total={:.2} ms (show={:.2} ms, tess={:.2} ms) | draw_calls={} | shapes={} | new_tex={}",
         cold.total_ms, cold.show_ms, cold.tessellate_ms, cold.draw_calls, cold.shapes, cold.new_textures);
-    println!("Steady (30f):     total mean={:.2} ms p50={:.2} ms p95={:.2} ms",
-        mean(&total_samples), percentile(&total_samples, 50), percentile(&total_samples, 95));
-    println!("  show():         mean={:.2} ms p50={:.2} ms p95={:.2} ms",
-        mean(&show_samples), percentile(&show_samples, 50), percentile(&show_samples, 95));
-    println!("  tessellate():   mean={:.2} ms p50={:.2} ms p95={:.2} ms",
-        mean(&tess_samples), percentile(&tess_samples, 50), percentile(&tess_samples, 95));
-    println!("  geometry:       draw_calls={} | shapes={} | verts={} | tris={}",
-        steady_dc, steady_shapes, steady_verts, steady_tris);
-    println!("Scroll sweep(15): total={:.2} ms | max_frame={:.2} ms | peak_draw_calls={}",
-        sweep_total_ms, sweep_max_ms, sweep_peak_dc);
-    println!("  textures baked: count={} | pixel_bytes={:.2} MiB",
-        sweep_new_tex, sweep_new_tex_bytes as f64 / (1024.0 * 1024.0));
-    println!("Filter rebuild:   mean={:.2} ms | p95={:.2} ms | max={:.2} ms",
-        mean(&rebuild_samples), percentile(&rebuild_samples, 95), *rebuild_samples.last().unwrap_or(&0.0));
+    println!(
+        "Steady (30f):     total mean={:.2} ms p50={:.2} ms p95={:.2} ms",
+        mean(&total_samples),
+        percentile(&total_samples, 50),
+        percentile(&total_samples, 95)
+    );
+    println!(
+        "  show():         mean={:.2} ms p50={:.2} ms p95={:.2} ms",
+        mean(&show_samples),
+        percentile(&show_samples, 50),
+        percentile(&show_samples, 95)
+    );
+    println!(
+        "  tessellate():   mean={:.2} ms p50={:.2} ms p95={:.2} ms",
+        mean(&tess_samples),
+        percentile(&tess_samples, 50),
+        percentile(&tess_samples, 95)
+    );
+    println!(
+        "  geometry:       draw_calls={} | shapes={} | verts={} | tris={}",
+        steady_dc, steady_shapes, steady_verts, steady_tris
+    );
+    println!(
+        "Scroll sweep(15): total={:.2} ms | max_frame={:.2} ms | peak_draw_calls={}",
+        sweep_total_ms, sweep_max_ms, sweep_peak_dc
+    );
+    println!(
+        "  textures baked: count={} | pixel_bytes={:.2} MiB",
+        sweep_new_tex,
+        sweep_new_tex_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "Filter rebuild:   mean={:.2} ms | p95={:.2} ms | max={:.2} ms",
+        mean(&rebuild_samples),
+        percentile(&rebuild_samples, 95),
+        *rebuild_samples.last().unwrap_or(&0.0)
+    );
     println!("Clone cost(A+V+C): mean={:.3} ms", clone_mean_ms);
-    println!("RSS (MiB):        start={:.1} | after_atlas={:.1} | end={:.1}",
-        rss_start, rss_after_atlas, rss_end);
+    println!(
+        "RSS (MiB):        start={:.1} | after_atlas={:.1} | end={:.1}",
+        rss_start, rss_after_atlas, rss_end
+    );
     println!("=========================================================");
 }

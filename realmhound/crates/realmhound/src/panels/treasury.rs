@@ -685,14 +685,20 @@ impl TreasuryPanel {
         };
         mix(&mut h, data.characters.characters.len() as u64);
         for c in &data.characters.characters {
-            mix(&mut h, ((c.char_id as u32 as u64) << 1) | (c.seasonal as u64));
+            mix(
+                &mut h,
+                ((c.char_id as u32 as u64) << 1) | (c.seasonal as u64),
+            );
             hash_char_items(&mut h, &c.equipment);
             hash_char_items(&mut h, &c.inventory);
             hash_char_items(&mut h, &c.backpack);
             hash_char_items(&mut h, &c.backpack_ext);
             hash_char_items(&mut h, &c.belt);
         }
-        for pets in [&data.characters.regular_pets, &data.characters.seasonal_pets] {
+        for pets in [
+            &data.characters.regular_pets,
+            &data.characters.seasonal_pets,
+        ] {
             mix(&mut h, pets.len() as u64);
             // Combine per-pet sub-hashes via wrapping_add so HashMap iteration order
             // never causes spurious fingerprint mismatches.
@@ -1038,17 +1044,19 @@ impl TreasuryPanel {
             }
             TreasurySortMode::ByFeedPower => {
                 // Flat sort by feed power descending (precompute key once per item)
-                self.cached_display_totals.sort_by_cached_key(|&(id, count)| {
-                    let fp = am.get_object(id).map(|o| o.feed_power).unwrap_or(0);
-                    (std::cmp::Reverse(fp), std::cmp::Reverse(count), id)
-                });
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let fp = am.get_object(id).map(|o| o.feed_power).unwrap_or(0);
+                        (std::cmp::Reverse(fp), std::cmp::Reverse(count), id)
+                    });
             }
             TreasurySortMode::ByFameBonus => {
                 // Flat sort by fame bonus descending (precompute key once per item)
-                self.cached_display_totals.sort_by_cached_key(|&(id, count)| {
-                    let fb = am.get_object(id).map(|o| o.fame_bonus).unwrap_or(0);
-                    (std::cmp::Reverse(fb), std::cmp::Reverse(count), id)
-                });
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let fb = am.get_object(id).map(|o| o.fame_bonus).unwrap_or(0);
+                        (std::cmp::Reverse(fb), std::cmp::Reverse(count), id)
+                    });
             }
             TreasurySortMode::Default => {
                 // Smart sort: group by category, then within each subcategory:
@@ -1059,38 +1067,39 @@ impl TreasuryPanel {
                 let cat_rank: HashMap<ItemCategory, usize> =
                     order.iter().enumerate().map(|(i, &c)| (c, i)).collect();
 
-                self.cached_display_totals.sort_by_cached_key(|&(id, count)| {
-                    let obj = am.get_object(id);
-                    let (cat, sub) = categorizer
-                        .as_ref()
-                        .map(|cz| cz.get(id))
-                        .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
-                    let cat_idx = *cat_rank.get(&cat).unwrap_or(&usize::MAX);
-                    let sub_idx = sub as usize;
-                    let rarity_rank: i32 = match &obj {
-                        Some(o) if o.is_tiered() => 0,
-                        Some(o) if o.is_ut() => 1,
-                        Some(o) if o.is_st() => 2,
-                        _ => 3,
-                    };
-                    let (primary_sub, secondary_sub) = if rarity_rank == 0 {
-                        let tier = obj.as_ref().and_then(|o| o.get_tier()).unwrap_or(99) as i32;
-                        (tier, 0i32)
-                    } else {
-                        let fb = obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                        let fp = obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        (-fb, -fp)
-                    };
-                    (
-                        cat_idx,
-                        sub_idx,
-                        rarity_rank,
-                        primary_sub,
-                        secondary_sub,
-                        std::cmp::Reverse(count),
-                        id,
-                    )
-                });
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let obj = am.get_object(id);
+                        let (cat, sub) = categorizer
+                            .as_ref()
+                            .map(|cz| cz.get(id))
+                            .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
+                        let cat_idx = *cat_rank.get(&cat).unwrap_or(&usize::MAX);
+                        let sub_idx = sub as usize;
+                        let rarity_rank: i32 = match &obj {
+                            Some(o) if o.is_tiered() => 0,
+                            Some(o) if o.is_ut() => 1,
+                            Some(o) if o.is_st() => 2,
+                            _ => 3,
+                        };
+                        let (primary_sub, secondary_sub) = if rarity_rank == 0 {
+                            let tier = obj.as_ref().and_then(|o| o.get_tier()).unwrap_or(99) as i32;
+                            (tier, 0i32)
+                        } else {
+                            let fb = obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
+                            let fp = obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
+                            (-fb, -fp)
+                        };
+                        (
+                            cat_idx,
+                            sub_idx,
+                            rarity_rank,
+                            primary_sub,
+                            secondary_sub,
+                            std::cmp::Reverse(count),
+                            id,
+                        )
+                    });
             }
             TreasurySortMode::ByCategory | TreasurySortMode::Custom => {
                 // Group by category in the chosen order, count descending within each group
@@ -1100,16 +1109,17 @@ impl TreasuryPanel {
                 };
                 let cat_rank: HashMap<ItemCategory, usize> =
                     order.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-                self.cached_display_totals.sort_by_cached_key(|&(id, count)| {
-                    let rank = categorizer
-                        .as_ref()
-                        .map(|cz| {
-                            let (cat, _) = cz.get(id);
-                            *cat_rank.get(&cat).unwrap_or(&usize::MAX)
-                        })
-                        .unwrap_or(usize::MAX);
-                    (rank, std::cmp::Reverse(count), id)
-                });
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let rank = categorizer
+                            .as_ref()
+                            .map(|cz| {
+                                let (cat, _) = cz.get(id);
+                                *cat_rank.get(&cat).unwrap_or(&usize::MAX)
+                            })
+                            .unwrap_or(usize::MAX);
+                        (rank, std::cmp::Reverse(count), id)
+                    });
             }
         }
 
@@ -1503,10 +1513,10 @@ impl TreasuryPanel {
 
             let clip = ui.clip_rect();
             let top_y = ui.cursor().top();
-            let first_row = (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize)
-                .min(total_rows);
-            let last_row = (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize)
-                .min(total_rows);
+            let first_row =
+                (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize).min(total_rows);
+            let last_row =
+                (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize).min(total_rows);
 
             let active_filters = &self.active_item_filters;
             let mut clicked_item: Option<i32> = None;
@@ -1514,8 +1524,7 @@ impl TreasuryPanel {
             if first_row >= last_row {
                 ui.allocate_space(egui::vec2(available_width.max(CELL_SIZE), total_height));
             } else {
-                let mut batch: Vec<BatchedSlot> =
-                    Vec::with_capacity((last_row - first_row) * cols);
+                let mut batch: Vec<BatchedSlot> = Vec::with_capacity((last_row - first_row) * cols);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(SPACING, SPACING);
                     if first_row > 0 {
@@ -3032,8 +3041,8 @@ impl TreasuryPanel {
             .floor()
             .max(1.0) as usize;
         let total_rows = chars.len().div_ceil(cards_per_row);
-        let row_width = cards_per_row.min(chars.len()) as f32 * (card_width + CARD_SPACING)
-            - CARD_SPACING;
+        let row_width =
+            cards_per_row.min(chars.len()) as f32 * (card_width + CARD_SPACING) - CARD_SPACING;
 
         let mut layout_sig: u64 = 0xcbf29ce484222325;
         for c in &chars {
@@ -3050,7 +3059,9 @@ impl TreasuryPanel {
         let mut cached_heights: Vec<f32> = ui
             .ctx()
             .data(|d| d.get_temp::<(usize, usize, u64, Vec<f32>)>(heights_id))
-            .filter(|(cpr, n, sig, _)| *cpr == cards_per_row && *n == chars.len() && *sig == layout_sig)
+            .filter(|(cpr, n, sig, _)| {
+                *cpr == cards_per_row && *n == chars.len() && *sig == layout_sig
+            })
             .map(|(_, _, _, h)| h)
             .unwrap_or_else(|| vec![0.0; total_rows]);
 
@@ -3079,33 +3090,36 @@ impl TreasuryPanel {
                                 cache.custom_labels.get(&char.char_id).map(|s| s.as_str());
 
                             ui.push_id(char.char_id, |ui| {
-                                ui.allocate_ui(egui::vec2(card_width, ui.available_height()), |ui| {
-                                    egui::Frame::NONE
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                                        .corner_radius(8.0)
-                                        .inner_margin(CARD_PADDING)
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(CARD_CONTENT_WIDTH);
-                                            ui.set_max_width(CARD_CONTENT_WIDTH);
+                                ui.allocate_ui(
+                                    egui::vec2(card_width, ui.available_height()),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(fill)
+                                            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                                            .corner_radius(8.0)
+                                            .inner_margin(CARD_PADDING)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(CARD_CONTENT_WIDTH);
+                                                ui.set_max_width(CARD_CONTENT_WIDTH);
 
-                                            ui.vertical(|ui| {
-                                                let clicked = CharacterCardWidget::compact()
-                                                    .with_highlights(filter_items)
-                                                    .clickable()
-                                                    .render(
-                                                        ui,
-                                                        char,
-                                                        false, // not live (totals is a static view)
-                                                        custom_label,
-                                                        sprite_renderer,
-                                                    );
-                                                if let Some(id) = clicked {
-                                                    self.pending_item_click.set(Some(id));
-                                                }
+                                                ui.vertical(|ui| {
+                                                    let clicked = CharacterCardWidget::compact()
+                                                        .with_highlights(filter_items)
+                                                        .clickable()
+                                                        .render(
+                                                            ui,
+                                                            char,
+                                                            false, // not live (totals is a static view)
+                                                            custom_label,
+                                                            sprite_renderer,
+                                                        );
+                                                    if let Some(id) = clicked {
+                                                        self.pending_item_click.set(Some(id));
+                                                    }
+                                                });
                                             });
-                                        });
-                                });
+                                    },
+                                );
                             });
                         }
                     })
@@ -3404,10 +3418,9 @@ impl TreasuryPanel {
 
         let clip = ui.clip_rect();
         let top_y = ui.cursor().top();
-        let first_row = (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize)
-            .min(rows_per_col);
-        let last_row = (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize)
-            .min(rows_per_col);
+        let first_row =
+            (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize).min(rows_per_col);
+        let last_row = (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize).min(rows_per_col);
 
         if first_row >= last_row {
             ui.allocate_space(egui::vec2(total_width, total_height));

@@ -8355,6 +8355,17 @@ impl RealmHoundApp {
                     "Show the Live Loot overlay",
                 )
                 .changed();
+            #[cfg(target_os = "macos")]
+            if overlays.any_visible() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Native Full Screen is not supported; play windowed or in \
+                         borderless fullscreen to see overlays.",
+                    )
+                    .weak(),
+                );
+            }
             if overlays.any_visible() && !crate::overlay::platform::is_supported() {
                 #[cfg(target_os = "linux")]
                 let restart_available = crate::overlay::platform::can_restart_for_overlays();

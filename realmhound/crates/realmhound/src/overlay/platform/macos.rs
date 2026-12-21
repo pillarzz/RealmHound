@@ -1,8 +1,11 @@
 //! macOS overlay promotion via AppKit.
 //!
 //! AppKit requests all-Spaces/fullscreen-auxiliary participation and an elevated
-//! window level, which winit cannot express. Native Full Screen behavior remains
-//! unverified; windowed or borderless fullscreen is the recommended game mode.
+//! window level, which winit cannot express.
+//!
+//! Native Full Screen is unsupported: the window server keeps a regular app's
+//! windows off another app's Full Screen Space regardless of collection
+//! behavior or level. Play windowed or in borderless fullscreen instead.
 //!
 //! All AppKit window mutation must happen on the AppKit main thread. eframe's
 //! update callback runs inside the winit event loop, which winit pins to the
@@ -63,25 +66,74 @@ fn window_visible(info: &NSDictionary<NSString, AnyObject>) -> Result<bool, Stri
     }
 }
 
+/// Native Full Screen's titlebar strip is 44pt tall; no playable game window is
+/// this short.
+const STRIP_MAX_HEIGHT: f64 = 64.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    number: isize,
+    width: f64,
+    height: f64,
+}
+
+fn candidate(info: &NSDictionary<NSString, AnyObject>) -> Result<Candidate, String> {
+    let bounds = info
+        .objectForKey(ns_string!("kCGWindowBounds"))
+        .and_then(|value| value.downcast::<NSDictionary>().ok())
+        .ok_or_else(|| {
+            "Cannot inspect linked macOS window metadata: kCGWindowBounds.".to_string()
+        })?;
+    // SAFETY: kCGWindowBounds is documented as a CFDictionary keyed by strings.
+    let bounds = unsafe { Retained::cast_unchecked::<NSDictionary<NSString, AnyObject>>(bounds) };
+    Ok(Candidate {
+        number: number(info, ns_string!("kCGWindowNumber"))?.as_isize(),
+        width: number(&bounds, ns_string!("Width"))?.as_f64(),
+        height: number(&bounds, ns_string!("Height"))?.as_f64(),
+    })
+}
+
+/// Strips (the Full Screen titlebar while the menu bar is revealed, 0x0 or
+/// 1x1 helpers) are never the game. Any other tie is ambiguous and fails closed,
+/// naming the candidates so the log shows what blocked attachment.
+fn select_game_window(candidates: &[Candidate]) -> Result<Option<isize>, String> {
+    let windows: Vec<_> = candidates
+        .iter()
+        .filter(|window| window.height > STRIP_MAX_HEIGHT)
+        .collect();
+    match windows.as_slice() {
+        [] => Ok(None),
+        [window] => Ok(Some(window.number)),
+        _ => {
+            let list = candidates
+                .iter()
+                .map(|window| {
+                    format!(
+                        "#{} {}x{}",
+                        window.number, window.width as i64, window.height as i64
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "Multiple windows belong to the linked client; overlay remains hidden. Candidates: {list}."
+            ))
+        }
+    }
+}
+
 /// Window-server metadata avoids Accessibility and window-title permissions.
-/// Multiple visible normal-level windows are ambiguous, so fail closed.
 pub(crate) fn game_window(pid: u32) -> Result<Option<isize>, String> {
-    let mut windows = Vec::new();
+    let mut candidates = Vec::new();
     for info in game_windows()?.iter() {
         if number(&info, ns_string!("kCGWindowOwnerPID"))?.as_isize() != pid as isize
             || !window_visible(&info)?
         {
             continue;
         }
-        windows.push(number(&info, ns_string!("kCGWindowNumber"))?.as_isize());
+        candidates.push(candidate(&info)?);
     }
-    match windows.as_slice() {
-        [] => Ok(None),
-        [window] => Ok(Some(*window)),
-        _ => {
-            Err("Multiple windows belong to the linked client; overlay remains hidden.".to_string())
-        }
-    }
+    select_game_window(&candidates)
 }
 
 pub(crate) fn game_window_active(
@@ -308,6 +360,33 @@ pub(super) fn cursor_position(zoom_factor: f32) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_window_selection_ignores_strips_and_fails_closed_on_ties() {
+        let window = |number, width, height| Candidate {
+            number,
+            width,
+            height,
+        };
+        let game = window(504, 1920.0, 1080.0);
+        let titlebar = window(689, 1920.0, 44.0);
+        assert_eq!(select_game_window(&[]), Ok(None));
+        assert_eq!(select_game_window(&[game]), Ok(Some(504)));
+        assert_eq!(select_game_window(&[titlebar, game]), Ok(Some(504)));
+        assert_eq!(
+            select_game_window(&[window(7, 1.0, 1.0), game]),
+            Ok(Some(504))
+        );
+        assert_eq!(select_game_window(&[titlebar]), Ok(None));
+        assert_eq!(
+            select_game_window(&[window(149, 1800.0, 1126.0), window(151, 1800.0, 1169.0)]),
+            Err(
+                "Multiple windows belong to the linked client; overlay remains hidden. \
+                 Candidates: #149 1800x1126, #151 1800x1169."
+                    .to_string()
+            )
+        );
+    }
 
     #[test]
     fn window_server_visibility_requires_visible_normal_window_metadata() {

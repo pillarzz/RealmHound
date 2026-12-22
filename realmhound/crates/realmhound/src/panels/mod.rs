@@ -23,6 +23,8 @@ pub mod quest;
 pub mod scroll_nav;
 pub mod taskbar;
 pub mod treasury;
+#[cfg(test)]
+mod treasury_bench;
 pub mod trophy_hall;
 pub mod update;
 pub mod vault;

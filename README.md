@@ -269,6 +269,11 @@ clears the link. When starting mid-connection, enter a realm or change maps to
 allow account verification. If overlays still do not appear, check the
 RealmHound log for process/window inspection errors.
 
+Overlays remember where they were last placed. If one is stuck off screen, for
+example after disconnecting the monitor it was on, use **Settings > Overlays >
+Reset overlay positions**. Both overlays move inside the main RealmHound window,
+on the same display, and can then be dragged into place.
+
 Linux attachment requires X11/XWayland and readable game-process/socket
 metadata; native Wayland cannot verify attachment and keeps overlays hidden.
 On Wayland, RealmHound selects XWayland only when an overlay is enabled at
@@ -278,6 +283,10 @@ macOS uses libproc socket ownership, CoreGraphics window visibility and AppKit
 foreground-app metadata, without reading window titles or capturing pixels.
 Denied or missing metadata hides overlays. Native macOS/Windows interaction
 and permission behavior still require validation on those operating systems.
+
+Native macOS Full Screen (the green window button or ⌃⌘F) is not supported:
+macOS does not let the overlays appear over another app's Full Screen Space,
+so they stay hidden. Play windowed or in borderless fullscreen instead.
 
 ### Build
 

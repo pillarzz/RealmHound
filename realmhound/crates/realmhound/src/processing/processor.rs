@@ -389,6 +389,10 @@ pub struct PacketProcessor {
     /// `None` outside a realm (nexus/dungeon) or after a disconnect.
     realm_entered_at: Option<std::time::Instant>,
 
+    /// When the current map was entered (any map type), used to suppress the
+    /// initial `Update` object burst from triggering dungeon-portal sounds.
+    map_entered_at: Option<std::time::Instant>,
+
     /// Realm-scoped latch for the Keyper crystal-tower notification. Set when a
     /// "towers appeared" cue fires; reset when The Keyper spawns (the towers
     /// were just destroyed, so the next tower appearance is a genuinely new
@@ -505,6 +509,24 @@ struct PendingCredential {
 /// as the server's join-time state replay (not witnessed spawns) and dropped.
 const REALM_JOIN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Portals already visible when a map loads arrive in the first `Update`; ignore
+/// them for this long so entering a busy Nexus/realm does not fire every portal
+/// notification at once. Portals opened later in the map still notify.
+const PORTAL_MAP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a newly observed portal in the player's FOV should play the Dungeons
+/// "Portal" notification. Hub maps (Nexus, Bazaar, Guild Hall) are excluded, and
+/// the initial map-load object burst is suppressed until [`PORTAL_MAP_SETTLE`].
+fn portal_sound_armed(
+    map_is_hub: bool,
+    map_entered_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    !map_is_hub
+        && map_entered_at
+            .is_some_and(|entered| now.saturating_duration_since(entered) >= PORTAL_MAP_SETTLE)
+}
+
 /// Safety cap on the tentative-connection event buffer. The identifying
 /// `Update` normally arrives within the first handful of packets, so this is
 /// only a guard against unbounded growth on a connection that never verifies
@@ -609,6 +631,7 @@ impl PacketProcessor {
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -730,6 +753,7 @@ impl PacketProcessor {
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -803,6 +827,7 @@ impl PacketProcessor {
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -1551,6 +1576,7 @@ impl PacketProcessor {
     pub fn on_capture_start(&mut self) {
         self.current_realm = None;
         self.in_dungeon = false;
+        self.map_entered_at = None;
         let reset = self.realm_discovery.reset(false);
         self.emit_realm_discovery(reset);
         self.session.reset_for_capture();
@@ -1562,6 +1588,7 @@ impl PacketProcessor {
     pub fn on_capture_stop(&mut self) {
         self.current_realm = None;
         self.in_dungeon = false;
+        self.map_entered_at = None;
         let reset = self.realm_discovery.reset(false);
         self.emit_realm_discovery(reset);
     }
@@ -2460,6 +2487,7 @@ impl PacketProcessor {
         self.combat.on_disconnect(now_ms());
         self.forward_dungeon_freeze();
         self.realm_entered_at = None;
+        self.map_entered_at = None;
         let reset = self.realm_discovery.reset(false);
         self.emit_realm_discovery(reset);
         self.pending_events.clear();
@@ -3616,11 +3644,9 @@ impl PacketProcessor {
 
                 // Track realm entry so join-time taunt replays can be suppressed.
                 // Realms report a realm score; nexus/dungeons do not.
-                self.realm_entered_at = if max_realm_score > 0 {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
+                let now = std::time::Instant::now();
+                self.map_entered_at = Some(now);
+                self.realm_entered_at = if max_realm_score > 0 { Some(now) } else { None };
 
                 // New realm/map: reset the Keyper tower-wave latch only when
                 // this is a *different* realm than the one the latch applies to.
@@ -3993,12 +4019,19 @@ impl PacketProcessor {
                 // Notify loot tracker (for delayed drop triggers).
                 self.loot_tracker.on_text_packet(&text.name, &text.text);
             }
-            GameEvent::PlayerCallout { ref message, .. } => {
-                if let Some(dungeon) = crate::dungeon_sound::dungeon_from_ping_message(message) {
-                    self.play_dungeon_sound(
-                        dungeon,
-                        realmhound_core::settings::DungeonTriggerKind::Ping,
-                    );
+            GameEvent::PlayerCallout {
+                ref message,
+                sender_object_id,
+                ..
+            } => {
+                if self.session.player.object_id != Some(sender_object_id) {
+                    if let Some(dungeon) = crate::dungeon_sound::dungeon_from_ping_message(message)
+                    {
+                        self.play_dungeon_sound(
+                            dungeon,
+                            realmhound_core::settings::DungeonTriggerKind::Ping,
+                        );
+                    }
                 }
             }
             GameEvent::PortalOpened {
@@ -4202,6 +4235,13 @@ impl PacketProcessor {
                 // seen dungeon portals in the player's FOV can trigger the
                 // Dungeons "Portal" notification. `portal_spawns` is cleared on
                 // map change, so each portal object notifies once per map.
+                // Suppress the initial object burst from map load and hub maps
+                // (Nexus/Bazaar/Guild Hall) so entering a busy hub is silent.
+                let portal_alerts_armed = portal_sound_armed(
+                    self.feed.current.map_is_hub,
+                    self.map_entered_at,
+                    std::time::Instant::now(),
+                );
                 let assets = realmhound_core::assets::get_asset_manager();
                 for object in &update.new_objects {
                     let object_type = object.object_type as i32;
@@ -4212,7 +4252,7 @@ impl PacketProcessor {
                         self.portal_spawns
                             .entry(object_id)
                             .or_insert_with(std::time::Instant::now);
-                        if first_seen {
+                        if first_seen && portal_alerts_armed {
                             if let Some(dungeon) =
                                 crate::dungeon_sound::dungeon_from_portal_type(object_type)
                             {
@@ -8640,12 +8680,17 @@ mod shutdown_tests {
 
 #[cfg(test)]
 mod dungeon_sound_tests {
-    use super::PacketProcessor;
+    use super::{portal_sound_armed, PacketProcessor, PORTAL_MAP_SETTLE};
     use crate::processing::contract::{AudioCommand, UiPayload};
     use crate::sound::EventSound;
+    use realmhound_core::assets::get_asset_manager;
+    use realmhound_core::protocol::data::{ObjectData, ObjectStatusData, WorldPosData};
+    use realmhound_core::protocol::packets::UpdatePacket;
+    use realmhound_core::protocol::TextPacket;
     use realmhound_core::settings::{DungeonSoundOverride, EventMode};
     use realmhound_core::vault::AccountData;
     use realmhound_core::GameEvent;
+    use std::time::{Duration, Instant};
 
     fn plays(processor: &PacketProcessor) -> Vec<(EventSound, String, f32)> {
         processor
@@ -8663,23 +8708,98 @@ mod dungeon_sound_tests {
             .collect()
     }
 
+    fn configure_selected(processor: &PacketProcessor, dungeon: &str, volume: f32) {
+        let mut settings = processor.settings.write().unwrap();
+        settings.sound.dungeons.mode = EventMode::Selected;
+        settings
+            .sound
+            .dungeons
+            .overrides
+            .push(DungeonSoundOverride {
+                dungeon: dungeon.into(),
+                volume,
+                ping: true,
+                portal: true,
+            });
+    }
+
+    fn map_changed(display_name: &str, realm_name: &str, max_realm_score: i32) -> GameEvent {
+        GameEvent::MapChanged {
+            name: display_name.to_string(),
+            display_name: display_name.to_string(),
+            realm_name: realm_name.to_string(),
+            fp: 1,
+            current_realm_score: max_realm_score,
+            max_realm_score,
+            allows_api: true,
+            is_dungeon: false,
+            dungeon_modifiers: Vec::new(),
+            dungeon_grade: None,
+        }
+    }
+
+    fn portal_update(object_id: i32, object_type: u16) -> GameEvent {
+        let obj = ObjectData {
+            object_type,
+            status: ObjectStatusData {
+                object_id,
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                stats: Vec::new(),
+            },
+        };
+        GameEvent::UpdateReceived(
+            UpdatePacket {
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                level_type: 0,
+                tiles: Vec::new(),
+                new_objects: vec![obj],
+                drops: Vec::new(),
+            },
+            0,
+        )
+    }
+
+    fn available_dungeon_portal() -> Option<(std::sync::MutexGuard<'static, ()>, i32, &'static str)>
+    {
+        let guard = crate::test_support::asset_manager_guard();
+        let manager = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            manager.set_assets_dir(&dir);
+        }
+        if !manager.try_load() {
+            eprintln!("skipping portal FOV test: game assets not available");
+            return None;
+        }
+        for name in ["Woodland Labyrinth", "Snake Pit", "Haunted Cemetery"] {
+            if let Some(id) = crate::dungeon_sound::portal_icon_id(name) {
+                if (0..=u16::MAX as i32).contains(&id) && manager.is_portal_object(id) {
+                    return Some((guard, id, name));
+                }
+            }
+        }
+        eprintln!("skipping portal FOV test: no usable dungeon portal asset");
+        None
+    }
+
+    fn text_event(name: &str, text: &str) -> GameEvent {
+        GameEvent::TextReceived(TextPacket {
+            name: name.to_string(),
+            object_id: 100,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: text.to_string(),
+            clean_text: text.to_string(),
+            is_supporter: false,
+            star_background: 0,
+        })
+    }
+
     #[test]
     fn player_callout_ping_plays_selected_dungeon_sound() {
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
-        {
-            let mut settings = processor.settings.write().unwrap();
-            settings.sound.dungeons.mode = EventMode::Selected;
-            settings
-                .sound
-                .dungeons
-                .overrides
-                .push(DungeonSoundOverride {
-                    dungeon: "Woodland Labyrinth".into(),
-                    volume: 0.7,
-                    ping: true,
-                    portal: true,
-                });
-        }
+        processor.session.player.object_id = Some(1);
+        configure_selected(&processor, "Woodland Labyrinth", 0.7);
         processor.dispatch_event(GameEvent::PlayerCallout {
             message:
                 r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
@@ -8698,6 +8818,21 @@ mod dungeon_sound_tests {
     }
 
     #[test]
+    fn self_player_callout_ping_is_silent() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.session.player.object_id = Some(42);
+        configure_selected(&processor, "Woodland Labyrinth", 0.7);
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
     fn unrelated_player_callout_is_silent() {
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
         processor.settings.write().unwrap().sound.dungeons.mode = EventMode::All;
@@ -8707,5 +8842,71 @@ mod dungeon_sound_tests {
             number_of_stars: 10,
         });
         assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
+    fn text_payload_fallback_ping_plays_selected_dungeon_sound() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&processor, "Woodland Labyrinth", 0.6);
+        processor.dispatch_event(text_event(
+            "",
+            r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#,
+        ));
+        assert_eq!(
+            plays(&processor),
+            vec![(
+                EventSound::Adept,
+                "event:dungeon:Woodland Labyrinth".to_string(),
+                0.6
+            )]
+        );
+
+        processor.updates.clear();
+        processor.dispatch_event(text_event(
+            "Someone",
+            "Woodland Labyrinth (Grade A) just dropped!",
+        ));
+        assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
+    fn portal_sound_arming_requires_settled_non_hub_map() {
+        let now = Instant::now();
+        let old = now - PORTAL_MAP_SETTLE - Duration::from_secs(1);
+        assert!(portal_sound_armed(false, Some(old), now));
+        assert!(!portal_sound_armed(false, Some(now), now));
+        assert!(!portal_sound_armed(true, Some(old), now));
+        assert!(!portal_sound_armed(false, None, now));
+    }
+
+    #[test]
+    fn fov_portal_sound_respects_hub_and_map_load_gates() {
+        let Some((_guard, portal_type, dungeon)) = available_dungeon_portal() else {
+            return;
+        };
+        let portal_type = u16::try_from(portal_type).expect("portal fits object_type");
+
+        // Hub maps never alert for portals.
+        let mut hub = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&hub, dungeon, 0.5);
+        hub.dispatch_event(map_changed("Nexus", "", 0));
+        hub.map_entered_at = Some(Instant::now() - PORTAL_MAP_SETTLE - Duration::from_secs(1));
+        hub.dispatch_event(portal_update(1, portal_type));
+        assert!(plays(&hub).is_empty());
+
+        // A realm's map-load portal is recorded but silent; a later portal fires.
+        let mut realm = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&realm, dungeon, 0.5);
+        realm.dispatch_event(map_changed("Realm of the Mad God", "NexusPortal.Mesa", 100));
+        realm.dispatch_event(portal_update(1, portal_type));
+        assert!(plays(&realm).is_empty());
+        assert!(realm.portal_spawns.contains_key(&1));
+
+        realm.map_entered_at = Some(Instant::now() - PORTAL_MAP_SETTLE - Duration::from_secs(1));
+        realm.dispatch_event(portal_update(2, portal_type));
+        assert_eq!(
+            plays(&realm),
+            vec![(EventSound::Adept, format!("event:dungeon:{dungeon}"), 0.5)]
+        );
     }
 }

@@ -970,8 +970,6 @@ pub struct CombatHistoryPanel {
     detail_scroll_offset: f32,
     /// A pending PgUp / PgDn scroll applied to the next frame's fight card.
     detail_scroll_delta: Option<f32>,
-    /// Last rendered fight-card viewport size, reused by image clips.
-    clip_viewport: egui::Vec2,
     /// Cached distinct bosses/dungeons for search autocomplete.
     autocomplete: AutocompleteCache,
     /// Whether the search suggestion popup is open.
@@ -1044,7 +1042,6 @@ impl Default for CombatHistoryPanel {
             show_performance: false,
             detail_scroll_offset: 0.0,
             detail_scroll_delta: None,
-            clip_viewport: egui::Vec2::ZERO,
             autocomplete: AutocompleteCache::default(),
             search_popup_open: false,
             search_selected_index: None,
@@ -3083,6 +3080,10 @@ impl CombatHistoryPanel {
             ctx.clip.as_ref().map(|clip| &clip.target),
             Some(crate::image_clip::ClipTarget::CombatSingle { fight_id: id }) if *id == fight_id
         );
+        let is_o3 = self
+            .detail
+            .as_ref()
+            .is_some_and(|fight| fight.boss_object_type == O3_BOSS_TYPE);
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -3109,7 +3110,9 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
-                ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                if is_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
                 if !clip_mode {
                     ui.separator();
                     crate::image_clip::clip_button_labeled(
@@ -3338,14 +3341,15 @@ impl CombatHistoryPanel {
             clip_content_width = Some(table_width);
             self.render_boss_loot(ui, ctx, &FightSelection::Single(fight_id), None, loot_x);
         });
-        if let Some(clip) = ctx.clip.as_mut() {
-            clip.report.viewport_rect = scroll_out.inner_rect;
-            clip.report.viewport_size = scroll_out.inner_rect.size();
-            clip.report.content_size = scroll_out.content_size;
-            clip.report.applied_offset = scroll_out.state.offset;
-            clip.report.content_width = clip_content_width;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
         } else {
-            self.clip_viewport = scroll_out.inner_rect.size();
             self.detail_scroll_offset = scroll_out.state.offset.y;
         }
         if let Some((name, icon, tex1, tex2)) = player_click {
@@ -5464,6 +5468,11 @@ impl CombatHistoryPanel {
             _ => None,
         };
         let clip_mode = clip_phase_id.is_some();
+        let has_o3 = self.encounter.as_ref().is_some_and(|enc| {
+            enc.phases
+                .iter()
+                .any(|phase| phase.boss_object_type == O3_BOSS_TYPE)
+        });
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -5490,7 +5499,9 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
-                ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                if has_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
             });
         });
         if go_back {
@@ -6046,14 +6057,15 @@ impl CombatHistoryPanel {
                 }
             }
         });
-        if let Some(clip) = ctx.clip.as_mut() {
-            clip.report.viewport_rect = scroll_out.inner_rect;
-            clip.report.viewport_size = scroll_out.inner_rect.size();
-            clip.report.content_size = scroll_out.content_size;
-            clip.report.applied_offset = scroll_out.state.offset;
-            clip.report.content_width = clip_content_width;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
         } else {
-            self.clip_viewport = scroll_out.inner_rect.size();
             self.detail_scroll_offset = scroll_out.state.offset.y;
         }
         if let Some((name, icon, tex1, tex2)) = player_click {

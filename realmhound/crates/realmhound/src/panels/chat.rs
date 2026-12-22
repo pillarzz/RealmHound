@@ -267,7 +267,8 @@ impl ChatMessage {
 
         // Parse boss spawn JSON first (needed to filter Oryx messages)
         let (mut text, mut boss_id) = Self::parse_boss_spawn_text(&packet.text);
-        let is_jotunn = Self::is_jotunn_announcement(&packet.name, &packet.text);
+        let is_jotunn = chat_type == ChatType::Announcement
+            && Self::is_jotunn_announcement(&packet.name, &packet.text);
         if is_jotunn && boss_id.is_none() {
             boss_id = Some(JOTUNN_BOSS_ID);
             text = "Jotunn".to_string();
@@ -2341,13 +2342,23 @@ mod tests {
 
     #[test]
     fn jotunn_announcement_resolves_to_boss_call() {
-        for name in ["Jotunn", "#Jotunn", "The Jotunn"] {
-            let packet = make_packet(name, "", "Come face me in the Runic Tundra!");
+        for (name, object_id) in [("#Jotunn", 100), ("Jotunn", -1), ("The Jotunn", -1)] {
+            let mut packet = make_packet(name, "", "Come face me in the Runic Tundra!");
+            packet.object_id = object_id;
             let msg = ChatMessage::from_text_packet(&packet)
                 .unwrap_or_else(|| panic!("{name} announcement should be kept"));
             assert_eq!(msg.boss_id, Some(JOTUNN_BOSS_ID), "{name}");
             assert_eq!(msg.text, "Jotunn", "{name}");
         }
+    }
+
+    #[test]
+    fn jotunn_player_chat_cannot_spoof_announcement() {
+        let packet = make_packet("Jotunn", "", "Come face me in the Runic Tundra!");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "Come face me in the Runic Tundra!");
     }
 
     #[test]

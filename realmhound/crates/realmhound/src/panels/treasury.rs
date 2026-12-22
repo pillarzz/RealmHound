@@ -6,13 +6,14 @@
 
 use crate::ui_ext::HoverTooltipExt;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::{self, collapsing_header::CollapsingState, Color32, RichText, ScrollArea};
 use realmhound_core::assets::{
-    get_asset_manager, AssetManager, ItemCategorizer, ItemCategory, ItemSubCategory, ObjectAsset,
+    get_asset_manager, AssetManager, ItemCategorizer, ItemCategory, ItemSubCategory,
 };
 use realmhound_core::vault::{
-    CachedCharacter, CachedPet, CharacterCache, CharacterItem, LiveVaultData, LiveVaultItem,
+    AccountData, CachedCharacter, CachedPet, CharacterCache, CharacterItem, LiveVaultItem,
     LiveVaultStorage,
 };
 
@@ -21,7 +22,7 @@ use crate::panels::character_card::{
 };
 use crate::panels::pet_card::PetCardWidget;
 use crate::panels::{AppAction, Panel, PanelContext};
-use crate::rendering::sprite_renderer::enchant_slot_buffer;
+use crate::rendering::sprite_renderer::{enchant_slot_buffer, BatchedSlot};
 use crate::rendering::SpriteRenderer;
 use crate::shadcn_ui::Shadcn;
 use crate::tab_icons::{get_treasury_section_icon, TAB_ICON_SIZE};
@@ -222,7 +223,7 @@ impl TreasuryAggregator {
     pub fn rebuild(
         &mut self,
         character_cache: Option<&CharacterCache>,
-        live_vault_data: Option<&LiveVaultData>,
+        vaults: Option<(&LiveVaultStorage, &LiveVaultStorage)>,
         scope: StorageScope,
     ) {
         self.totals.clear();
@@ -274,10 +275,10 @@ impl TreasuryAggregator {
         }
 
         // --- Vault storage (regular + seasonal, all types) ---
-        if let Some(data) = live_vault_data {
+        if let Some((regular, seasonal)) = vaults {
             let storages = [
-                (scope.includes_regular(), &data.regular),
-                (scope.includes_seasonal(), &data.seasonal),
+                (scope.includes_regular(), regular),
+                (scope.includes_seasonal(), seasonal),
             ];
             for (include, storage) in storages {
                 if !include {
@@ -524,14 +525,13 @@ type TreasuryFilterKey = (
 
 /// Panel displaying all owned items from all storage locations.
 ///
-/// Follows the same data-forwarding pattern as `VaultPanel`: the app pushes
-/// cloned `LiveVaultData` via `set_live_vault_data()` and a cloned
-/// `CharacterCache` via `set_character_cache()` whenever either changes.
+/// Shares `Arc<AccountData>` with `RealmHoundApp` (zero deep-copy) and uses an
+/// inventory fingerprint so live fame/stat/gold ticks do not rebuild totals.
 pub struct TreasuryPanel {
-    /// Live vault data (regular + seasonal storage).
-    live_vault_data: Option<LiveVaultData>,
-    /// Character cache snapshot (characters + pets).
-    character_cache: Option<CharacterCache>,
+    /// Shared account snapshot (characters + pets + regular/seasonal vaults).
+    account_data: Option<Arc<AccountData>>,
+    /// 64-bit fingerprint of owned items/enchants across characters, pets, and vaults.
+    inventory_fingerprint: u64,
     /// Section display order configured through Settings.
     section_order: Vec<TreasurySection>,
     /// Aggregated item totals across all storage locations.
@@ -586,8 +586,8 @@ pub struct TreasuryPanel {
     /// Dirty flag: set when sort mode or custom category order changes.
     /// Cleared by the app after persisting to settings.
     sort_settings_dirty: bool,
-    /// Cached item categorizer (built lazily from AssetManager).
-    categorizer: Option<ItemCategorizer>,
+    /// Cached item categorizer (shared Arc from AssetManager).
+    categorizer: Option<Arc<ItemCategorizer>>,
 
     // --- Per-frame caches (invalidated on data/filter changes) ---
     /// Cached filtered totals for display in the header row.
@@ -615,8 +615,8 @@ impl TreasuryPanel {
     pub fn new() -> Self {
         let order = TreasurySection::default_order();
         Self {
-            live_vault_data: None,
-            character_cache: None,
+            account_data: None,
+            inventory_fingerprint: 0,
             section_order: order,
             aggregator: TreasuryAggregator::new(),
             dirty: true,
@@ -661,22 +661,98 @@ impl TreasuryPanel {
         }
     }
 
-    /// Update the live vault data snapshot.
-    ///
-    /// Called by the app whenever `LiveVaultData` changes (same 3 call sites
-    /// that already forward to `VaultPanel`).
-    pub fn set_live_vault_data(&mut self, data: LiveVaultData) {
-        self.live_vault_data = Some(data);
-        self.dirty = true;
+    /// Fast 64-bit FNV-1a fingerprint of all owned items & enchant counts
+    /// across characters, pets, and vaults. Ignores live fame/HP/stats/gold so
+    /// combat ticks do not trigger `TreasuryAggregator::rebuild()`.
+    fn compute_inventory_fingerprint(data: &AccountData) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let hash_char_items = |h: &mut u64, items: &[CharacterItem]| {
+            mix(h, items.len() as u64);
+            for it in items {
+                mix(h, it.item_id as u32 as u64);
+                mix(
+                    h,
+                    ((it.stack_count as u64) << 16)
+                        | ((it.enchant_ids.len() as u64) << 8)
+                        | ((it.empty_enchant_slots as u64) << 4)
+                        | (it.locked_enchant_slots as u64),
+                );
+            }
+        };
+        mix(&mut h, data.characters.characters.len() as u64);
+        for c in &data.characters.characters {
+            mix(
+                &mut h,
+                ((c.char_id as u32 as u64) << 1) | (c.seasonal as u64),
+            );
+            hash_char_items(&mut h, &c.equipment);
+            hash_char_items(&mut h, &c.inventory);
+            hash_char_items(&mut h, &c.backpack);
+            hash_char_items(&mut h, &c.backpack_ext);
+            hash_char_items(&mut h, &c.belt);
+        }
+        for pets in [
+            &data.characters.regular_pets,
+            &data.characters.seasonal_pets,
+        ] {
+            mix(&mut h, pets.len() as u64);
+            // Combine per-pet sub-hashes via wrapping_add so HashMap iteration order
+            // never causes spurious fingerprint mismatches.
+            let mut pets_acc: u64 = 0;
+            for pet in pets.values() {
+                if !pet.has_inventory() {
+                    continue;
+                }
+                let mut ph: u64 = 0xcbf29ce484222325;
+                mix(&mut ph, pet.instance_id as u32 as u64);
+                mix(&mut ph, pet.inventory_slots as u32 as u64);
+                for it in &pet.inventory {
+                    mix(
+                        &mut ph,
+                        ((it.item_id as u32 as u64) << 8) | (it.stack_count as u64),
+                    );
+                }
+                pets_acc = pets_acc.wrapping_add(ph);
+            }
+            mix(&mut h, pets_acc);
+        }
+        for storage in [&data.regular_vault, &data.seasonal_vault] {
+            for list in [
+                &storage.vault_items,
+                &storage.material_items,
+                &storage.gift_items,
+                &storage.potion_items,
+                &storage.spoils_items,
+            ] {
+                mix(&mut h, list.len() as u64);
+                for it in list {
+                    mix(&mut h, it.item_id as u32 as u64);
+                    mix(
+                        &mut h,
+                        ((it.enchant_ids.len() as u64) << 8)
+                            | ((it.empty_enchant_slots as u64) << 4)
+                            | (it.locked_enchant_slots as u64),
+                    );
+                }
+            }
+        }
+        h
     }
 
-    /// Update the character cache snapshot.
-    ///
-    /// Called by the app whenever the character cache is modified (character
-    /// list refresh, equipment update, etc.).
-    pub fn set_character_cache(&mut self, cache: CharacterCache) {
-        self.character_cache = Some(cache);
-        self.dirty = true;
+    /// Update the shared `AccountData` snapshot (zero-copy `Arc`).
+    /// Only invalidates the aggregator when owned items/enchants actually changed.
+    pub fn set_account_data(&mut self, data: Arc<AccountData>) {
+        let fp = Self::compute_inventory_fingerprint(&data);
+        let first = self.account_data.is_none();
+        self.account_data = Some(data);
+        if first || fp != self.inventory_fingerprint {
+            self.inventory_fingerprint = fp;
+            self.dirty = true;
+        }
     }
 
     /// Replace all active Treasury filters with an OR-set of `item_ids` and
@@ -833,31 +909,59 @@ impl TreasuryPanel {
         )
     }
 
+    /// Zero-allocation check whether current filter state matches `cached_filter_key`.
+    fn filter_matches_cached_key(&self) -> bool {
+        let (
+            ref cached_items,
+            ref cached_text,
+            cached_cat,
+            cached_sub,
+            cached_props,
+            cached_sort,
+            ref cached_order,
+            ref cached_dungeons,
+        ) = self.cached_filter_key;
+        self.active_category == cached_cat
+            && self.active_subcategory == cached_sub
+            && self.props == cached_props
+            && self.sort_mode == cached_sort
+            && self.active_text_filter == *cached_text
+            && self.custom_category_order == *cached_order
+            && self.active_item_filters.len() == cached_items.len()
+            && self.active_dungeon_filters.len() == cached_dungeons.len()
+            && cached_items
+                .iter()
+                .all(|id| self.active_item_filters.contains(id))
+            && cached_dungeons
+                .iter()
+                .all(|id| self.active_dungeon_filters.contains(id))
+    }
+
     /// Rebuild the aggregator if data has changed since last render.
     fn rebuild_if_dirty(&mut self) {
-        // Build the categorizer lazily from the global asset manager.
-        // Must happen before cache rebuild so category-based sorting works.
+        // Obtain the shared categorizer lazily from the global asset manager.
         if self.categorizer.is_none() {
-            if let Some(cz) = get_asset_manager().build_categorizer() {
+            if let Some(cz) = get_asset_manager().categorizer() {
                 self.categorizer = Some(cz);
-                // Categorizer just became available -- invalidate so caches
-                // are rebuilt with correct category ranks.
                 self.display_cache_valid = false;
             }
         }
 
         if self.dirty {
-            self.aggregator.rebuild(
-                self.character_cache.as_ref(),
-                self.live_vault_data.as_ref(),
-                self.storage_scope,
-            );
+            let (chars, vaults) = match self.account_data.as_deref() {
+                Some(data) => (
+                    Some(&data.characters),
+                    Some((&data.regular_vault, &data.seasonal_vault)),
+                ),
+                None => (None, None),
+            };
+            self.aggregator.rebuild(chars, vaults, self.storage_scope);
             self.dirty = false;
             self.display_cache_valid = false;
         }
 
-        // Invalidate display cache when filters change
-        if self.filter_key() != self.cached_filter_key {
+        // Invalidate display cache when filters change (zero-alloc fast path)
+        if self.display_cache_valid && !self.filter_matches_cached_key() {
             self.display_cache_valid = false;
         }
 
@@ -939,20 +1043,20 @@ impl TreasuryPanel {
                     .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             }
             TreasurySortMode::ByFeedPower => {
-                // Flat sort by feed power descending
-                self.cached_display_totals.sort_by(|a, b| {
-                    let fp_a = am.get_object(a.0).map(|o| o.feed_power).unwrap_or(0);
-                    let fp_b = am.get_object(b.0).map(|o| o.feed_power).unwrap_or(0);
-                    fp_b.cmp(&fp_a).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0))
-                });
+                // Flat sort by feed power descending (precompute key once per item)
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let fp = am.get_object(id).map(|o| o.feed_power).unwrap_or(0);
+                        (std::cmp::Reverse(fp), std::cmp::Reverse(count), id)
+                    });
             }
             TreasurySortMode::ByFameBonus => {
-                // Flat sort by fame bonus descending
-                self.cached_display_totals.sort_by(|a, b| {
-                    let fb_a = am.get_object(a.0).map(|o| o.fame_bonus).unwrap_or(0);
-                    let fb_b = am.get_object(b.0).map(|o| o.fame_bonus).unwrap_or(0);
-                    fb_b.cmp(&fb_a).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0))
-                });
+                // Flat sort by fame bonus descending (precompute key once per item)
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let fb = am.get_object(id).map(|o| o.fame_bonus).unwrap_or(0);
+                        (std::cmp::Reverse(fb), std::cmp::Reverse(count), id)
+                    });
             }
             TreasurySortMode::Default => {
                 // Smart sort: group by category, then within each subcategory:
@@ -963,83 +1067,39 @@ impl TreasuryPanel {
                 let cat_rank: HashMap<ItemCategory, usize> =
                     order.iter().enumerate().map(|(i, &c)| (c, i)).collect();
 
-                self.cached_display_totals.sort_by(|a, b| {
-                    let obj_a = am.get_object(a.0);
-                    let obj_b = am.get_object(b.0);
-
-                    // Get categories
-                    let (cat_a, sub_a) = categorizer
-                        .as_ref()
-                        .map(|cz| cz.get(a.0))
-                        .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
-                    let (cat_b, sub_b) = categorizer
-                        .as_ref()
-                        .map(|cz| cz.get(b.0))
-                        .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
-
-                    // Primary: category order
-                    let cat_ord = cat_rank
-                        .get(&cat_a)
-                        .unwrap_or(&usize::MAX)
-                        .cmp(cat_rank.get(&cat_b).unwrap_or(&usize::MAX));
-                    if cat_ord != std::cmp::Ordering::Equal {
-                        return cat_ord;
-                    }
-
-                    // Secondary: subcategory order
-                    let sub_ord = (sub_a as usize).cmp(&(sub_b as usize));
-                    if sub_ord != std::cmp::Ordering::Equal {
-                        return sub_ord;
-                    }
-
-                    // Within same subcategory: tiered > UT > ST
-                    // Rarity rank: 0 = tiered, 1 = UT, 2 = ST, 3 = other
-                    let rarity_rank = |obj: &Option<ObjectAsset>| -> i32 {
-                        match obj {
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let obj = am.get_object(id);
+                        let (cat, sub) = categorizer
+                            .as_ref()
+                            .map(|cz| cz.get(id))
+                            .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
+                        let cat_idx = *cat_rank.get(&cat).unwrap_or(&usize::MAX);
+                        let sub_idx = sub as usize;
+                        let rarity_rank: i32 = match &obj {
                             Some(o) if o.is_tiered() => 0,
                             Some(o) if o.is_ut() => 1,
                             Some(o) if o.is_st() => 2,
                             _ => 3,
-                        }
-                    };
-                    let rank_a = rarity_rank(&obj_a);
-                    let rank_b = rarity_rank(&obj_b);
-                    let rank_ord = rank_a.cmp(&rank_b);
-                    if rank_ord != std::cmp::Ordering::Equal {
-                        return rank_ord;
-                    }
-
-                    // Within same rarity:
-                    // - Tiered: by tier ascending (T0 < T14)
-                    // - UT/ST: by fame bonus descending
-                    if rank_a == 0 {
-                        // Tiered: sort by tier ascending
-                        let tier_a = obj_a.as_ref().and_then(|o| o.get_tier()).unwrap_or(99);
-                        let tier_b = obj_b.as_ref().and_then(|o| o.get_tier()).unwrap_or(99);
-                        let tier_ord = tier_a.cmp(&tier_b);
-                        if tier_ord != std::cmp::Ordering::Equal {
-                            return tier_ord;
-                        }
-                    } else {
-                        // UT/ST: sort by fame bonus descending (high fame first)
-                        let fb_a = obj_a.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                        let fb_b = obj_b.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                        let fb_ord = fb_b.cmp(&fb_a);
-                        if fb_ord != std::cmp::Ordering::Equal {
-                            return fb_ord;
-                        }
-                        // Secondary: feed power descending
-                        let fp_a = obj_a.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        let fp_b = obj_b.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        let fp_ord = fp_b.cmp(&fp_a);
-                        if fp_ord != std::cmp::Ordering::Equal {
-                            return fp_ord;
-                        }
-                    }
-
-                    // Fallback: count descending, then item_id for stability
-                    b.1.cmp(&a.1).then(a.0.cmp(&b.0))
-                });
+                        };
+                        let (primary_sub, secondary_sub) = if rarity_rank == 0 {
+                            let tier = obj.as_ref().and_then(|o| o.get_tier()).unwrap_or(99) as i32;
+                            (tier, 0i32)
+                        } else {
+                            let fb = obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
+                            let fp = obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
+                            (-fb, -fp)
+                        };
+                        (
+                            cat_idx,
+                            sub_idx,
+                            rarity_rank,
+                            primary_sub,
+                            secondary_sub,
+                            std::cmp::Reverse(count),
+                            id,
+                        )
+                    });
             }
             TreasurySortMode::ByCategory | TreasurySortMode::Custom => {
                 // Group by category in the chosen order, count descending within each group
@@ -1047,23 +1107,19 @@ impl TreasuryPanel {
                     TreasurySortMode::Custom => &self.custom_category_order,
                     _ => ItemCategory::all(),
                 };
-                // Build a lookup: category -> position index
                 let cat_rank: HashMap<ItemCategory, usize> =
                     order.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-                let cat_for_item = |item_id: i32| -> usize {
-                    if let Some(ref cz) = categorizer {
-                        let (cat, _) = cz.get(item_id);
-                        *cat_rank.get(&cat).unwrap_or(&usize::MAX)
-                    } else {
-                        usize::MAX
-                    }
-                };
-                self.cached_display_totals.sort_by(|a, b| {
-                    cat_for_item(a.0)
-                        .cmp(&cat_for_item(b.0))
-                        .then(b.1.cmp(&a.1))
-                        .then(a.0.cmp(&b.0))
-                });
+                self.cached_display_totals
+                    .sort_by_cached_key(|&(id, count)| {
+                        let rank = categorizer
+                            .as_ref()
+                            .map(|cz| {
+                                let (cat, _) = cz.get(id);
+                                *cat_rank.get(&cat).unwrap_or(&usize::MAX)
+                            })
+                            .unwrap_or(usize::MAX);
+                        (rank, std::cmp::Reverse(count), id)
+                    });
             }
         }
 
@@ -1083,6 +1139,18 @@ impl TreasuryPanel {
         }
 
         self.display_cache_valid = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bench_apply_filter_and_rebuild(
+        &mut self,
+        text_filter: Option<String>,
+        sort_mode: TreasurySortMode,
+    ) {
+        self.active_text_filter = text_filter;
+        self.sort_mode = sort_mode;
+        self.display_cache_valid = false;
+        self.rebuild_if_dirty();
     }
 
     /// Render the full Treasury panel: sticky header + scrollable body.
@@ -1193,10 +1261,7 @@ impl TreasuryPanel {
     /// Render the scrollable body sections.
     fn render_body(&mut self, ui: &mut egui::Ui, sprite_renderer: &mut SpriteRenderer) {
         realmhound_core::prof_function!();
-        let has_chars = self.character_cache.is_some();
-        let has_vault = self.live_vault_data.is_some();
-
-        if !has_chars && !has_vault {
+        if self.account_data.is_none() {
             crate::panels::empty_state(
                 ui,
                 "No data loaded yet.",
@@ -1432,28 +1497,84 @@ impl TreasuryPanel {
         realmhound_core::prof_function!();
         if !self.aggregator.is_empty() {
             // Use cached display totals (rebuilt only when data/filters change)
-            // Wrapping item cells (no horizontal scroll -- items wrap to next row)
             let display_count = self.cached_display_totals.len();
+            if display_count == 0 {
+                return;
+            }
 
-            // Clone filters to avoid borrow issues when mutating after click
-            let active_filters_snapshot = self.active_item_filters.clone();
+            const CELL_SIZE: f32 = 32.0;
+            const SPACING: f32 = 5.0;
+            const PITCH: f32 = CELL_SIZE + SPACING;
+
+            let available_width = ui.available_width();
+            let cols = ((available_width + SPACING) / PITCH).floor().max(1.0) as usize;
+            let total_rows = display_count.div_ceil(cols);
+            let total_height = total_rows as f32 * PITCH - SPACING;
+
+            let clip = ui.clip_rect();
+            let top_y = ui.cursor().top();
+            let first_row =
+                (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize).min(total_rows);
+            let last_row =
+                (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize).min(total_rows);
+
+            let active_filters = &self.active_item_filters;
             let mut clicked_item: Option<i32> = None;
 
-            ui.horizontal_wrapped(|ui: &mut egui::Ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                for idx in 0..display_count {
-                    let (item_id, count) = self.cached_display_totals[idx];
-                    if Self::render_totals_cell(
-                        ui,
-                        item_id,
-                        count,
-                        &active_filters_snapshot,
-                        sprite_renderer,
-                    ) {
-                        clicked_item = Some(item_id);
+            if first_row >= last_row {
+                ui.allocate_space(egui::vec2(available_width.max(CELL_SIZE), total_height));
+            } else {
+                let mut batch: Vec<BatchedSlot> = Vec::with_capacity((last_row - first_row) * cols);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(SPACING, SPACING);
+                    if first_row > 0 {
+                        ui.add_space(first_row as f32 * PITCH);
                     }
-                }
-            });
+                    for row in first_row..last_row {
+                        let row_start = row * cols;
+                        let row_end = (row_start + cols).min(display_count);
+                        ui.push_id(row, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(SPACING, SPACING);
+                                for idx in row_start..row_end {
+                                    let (item_id, count) = self.cached_display_totals[idx];
+                                    let is_active = active_filters.contains(&item_id);
+                                    let (rect, response) = ui
+                                        .push_id(item_id, |ui| {
+                                            ui.allocate_exact_size(
+                                                egui::vec2(CELL_SIZE, CELL_SIZE),
+                                                egui::Sense::click(),
+                                            )
+                                        })
+                                        .inner;
+                                    if response.clicked() {
+                                        clicked_item = Some(item_id);
+                                    }
+                                    if ui.is_rect_visible(rect) {
+                                        batch.push(BatchedSlot {
+                                            rect,
+                                            response,
+                                            item_id,
+                                            enchant_buf: [0; 4],
+                                            enchant_count: 0,
+                                            size: CELL_SIZE,
+                                            highlight: false,
+                                            clickable: true,
+                                            dim: false,
+                                            totals_count: Some((count, is_active)),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    if last_row < total_rows {
+                        let remaining_rows = total_rows - last_row;
+                        ui.add_space(remaining_rows as f32 * PITCH - SPACING);
+                    }
+                });
+                sprite_renderer.paint_batched_slots(ui, &batch);
+            }
 
             // Handle click outside the closure to avoid borrow conflicts
             if let Some(item_id) = clicked_item {
@@ -1471,109 +1592,6 @@ impl TreasuryPanel {
                 self.search_selected_index = None;
             }
         }
-    }
-
-    /// Render a single totals cell: item sprite with count overlay (bottom-left).
-    /// Returns true if the cell was clicked.
-    fn render_totals_cell(
-        ui: &mut egui::Ui,
-        item_id: i32,
-        count: u32,
-        active_filters: &HashSet<i32>,
-        sprite_renderer: &mut SpriteRenderer,
-    ) -> bool {
-        realmhound_core::prof_scope!("totals_cell");
-        const CELL_SIZE: f32 = 32.0;
-        // Total cell width = sprite only (no padding for compact layout)
-        const CELL_OUTER: f32 = CELL_SIZE;
-        let is_active = active_filters.contains(&item_id);
-
-        let mut clicked = false;
-
-        // allocate_ui reserves a fixed width so horizontal_wrapped can measure
-        // and break to the next row correctly
-        ui.allocate_ui(egui::vec2(CELL_OUTER, CELL_OUTER), |ui| {
-            ui.push_id(item_id, |ui| {
-                // Highlight frame when this cell is the active filter
-                let frame = if is_active {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(60, 60, 80))
-                        .stroke(egui::Stroke::new(2.0_f32, Color32::from_rgb(120, 140, 255)))
-                        .corner_radius(2.0)
-                } else {
-                    egui::Frame::NONE
-                        .fill(crate::ui_colors::slot_fill(ui.visuals()))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            crate::ui_colors::slot_stroke(ui.visuals()),
-                        ))
-                        .corner_radius(2.0)
-                };
-
-                let frame_resp = frame.show(ui, |ui| {
-                    ui.set_min_width(CELL_SIZE);
-                    ui.set_max_width(CELL_SIZE);
-
-                    // Clickable item sprite at 32x32
-                    let response = {
-                        realmhound_core::prof_scope!("totals_cell_sprite");
-                        sprite_renderer.render_item_tile_clickable_sized(
-                            ui,
-                            item_id,
-                            None,
-                            &[],
-                            CELL_SIZE,
-                        )
-                    };
-                    if response.clicked() {
-                        clicked = true;
-                    }
-                    let rect = response.rect;
-                    rect
-                });
-
-                // Draw count overlay on bottom-right of the sprite rect
-                let sprite_rect = frame_resp.inner;
-                let count_text = format!("x{}", count);
-                let font = egui::FontId::proportional(12.0);
-                let text_pos = egui::pos2(sprite_rect.right() - 1.0, sprite_rect.bottom() - 1.0);
-                let text_color = if is_active {
-                    Color32::from_rgb(120, 140, 255)
-                } else {
-                    Color32::WHITE
-                };
-
-                // Shadow outline for readability (8 offsets for thicker outline)
-                let painter = ui.painter();
-                for &(dx, dy) in &[
-                    (1.0_f32, 0.0_f32),
-                    (-1.0, 0.0),
-                    (0.0, 1.0),
-                    (0.0, -1.0),
-                    (1.0, 1.0),
-                    (-1.0, -1.0),
-                    (1.0, -1.0),
-                    (-1.0, 1.0),
-                ] {
-                    painter.text(
-                        egui::pos2(text_pos.x + dx, text_pos.y + dy),
-                        egui::Align2::RIGHT_BOTTOM,
-                        &count_text,
-                        font.clone(),
-                        Color32::BLACK,
-                    );
-                }
-                painter.text(
-                    text_pos,
-                    egui::Align2::RIGHT_BOTTOM,
-                    &count_text,
-                    font,
-                    text_color,
-                );
-            });
-        });
-
-        clicked
     }
 
     /// Render the search bar with autocomplete suggestions.
@@ -1626,13 +1644,11 @@ impl TreasuryPanel {
                 self.active_text_filter = None;
             }
 
-            // Build search results: match item names in the aggregator.
-            // Stackable variants (e.g. "Schematic x10", "Schematic x50") are
-            // merged into a single entry using the base name and combined count.
-            let search_lower = self.search_text.to_lowercase();
+            // Build search results only when the popup is open.
             let mut results: Vec<(i32, String, u32)> = Vec::new();
 
-            if !self.search_text.is_empty() {
+            if self.search_popup_open && !self.search_text.is_empty() {
+                let search_lower = self.search_text.to_lowercase();
                 let am = get_asset_manager();
                 // Track which base_ids we've already added
                 let mut seen_bases: std::collections::HashSet<i32> =
@@ -1819,17 +1835,21 @@ impl TreasuryPanel {
             self.dungeon_search_selected_index = None;
         }
 
-        // Build suggestions (categories matching the query, not already selected).
-        let query_lower = self.dungeon_search_text.to_lowercase();
-        let results: Vec<usize> = categories
-            .iter()
-            .enumerate()
-            .filter(|(_, cat)| {
-                !self.active_dungeon_filters.contains(&cat.icon_index)
-                    && cat.matches_query(&query_lower)
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // Build suggestions only when the popup is open.
+        let results: Vec<usize> = if self.dungeon_search_popup_open {
+            let query_lower = self.dungeon_search_text.to_lowercase();
+            categories
+                .iter()
+                .enumerate()
+                .filter(|(_, cat)| {
+                    !self.active_dungeon_filters.contains(&cat.icon_index)
+                        && cat.matches_query(&query_lower)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let total_results = results.len();
 
         // Enter: apply selected (or first) suggestion.
@@ -2706,10 +2726,10 @@ impl TreasuryPanel {
         match section {
             TreasurySection::SeasonalCharacters | TreasurySection::RegularCharacters => {
                 let seasonal = matches!(section, TreasurySection::SeasonalCharacters);
-                self.character_cache
-                    .as_ref()
-                    .map(|cache| {
-                        cache
+                self.account_data
+                    .as_deref()
+                    .map(|data| {
+                        data.characters
                             .characters
                             .iter()
                             .filter(|c| {
@@ -2722,13 +2742,13 @@ impl TreasuryPanel {
             }
             TreasurySection::SeasonalPetInventories | TreasurySection::RegularPetInventories => {
                 let seasonal = matches!(section, TreasurySection::SeasonalPetInventories);
-                self.character_cache
-                    .as_ref()
-                    .map(|cache| {
+                self.account_data
+                    .as_deref()
+                    .map(|data| {
                         let pets = if seasonal {
-                            &cache.seasonal_pets
+                            &data.characters.seasonal_pets
                         } else {
-                            &cache.regular_pets
+                            &data.characters.regular_pets
                         };
                         pets.values()
                             .filter(|p| p.has_inventory())
@@ -2773,10 +2793,10 @@ impl TreasuryPanel {
         match section {
             TreasurySection::SeasonalCharacters | TreasurySection::RegularCharacters => {
                 let seasonal = matches!(section, TreasurySection::SeasonalCharacters);
-                self.character_cache
-                    .as_ref()
-                    .map(|cache| {
-                        cache
+                self.account_data
+                    .as_deref()
+                    .map(|data| {
+                        data.characters
                             .characters
                             .iter()
                             .filter(|c| c.seasonal == seasonal)
@@ -2787,13 +2807,13 @@ impl TreasuryPanel {
             }
             TreasurySection::SeasonalPetInventories | TreasurySection::RegularPetInventories => {
                 let seasonal = matches!(section, TreasurySection::SeasonalPetInventories);
-                self.character_cache
-                    .as_ref()
-                    .map(|cache| {
+                self.account_data
+                    .as_deref()
+                    .map(|data| {
                         let pets = if seasonal {
-                            &cache.seasonal_pets
+                            &data.characters.seasonal_pets
                         } else {
-                            &cache.regular_pets
+                            &data.characters.regular_pets
                         };
                         pets.values()
                             .filter(|p| p.has_inventory())
@@ -2830,21 +2850,21 @@ impl TreasuryPanel {
 
     /// Get a reference to the vault items for a given vault-type section.
     fn vault_section_items(&self, section: TreasurySection) -> Option<&[LiveVaultItem]> {
-        let data = self.live_vault_data.as_ref()?;
+        let data = self.account_data.as_deref()?;
         let (storage, accessor): (
             &LiveVaultStorage,
             fn(&LiveVaultStorage) -> &Vec<LiveVaultItem>,
         ) = match section {
-            TreasurySection::SeasonalVault => (&data.seasonal, |s| &s.vault_items),
-            TreasurySection::SeasonalMaterials => (&data.seasonal, |s| &s.material_items),
-            TreasurySection::SeasonalPotionRack => (&data.seasonal, |s| &s.potion_items),
-            TreasurySection::SeasonalGiftChests => (&data.seasonal, |s| &s.gift_items),
+            TreasurySection::SeasonalVault => (&data.seasonal_vault, |s| &s.vault_items),
+            TreasurySection::SeasonalMaterials => (&data.seasonal_vault, |s| &s.material_items),
+            TreasurySection::SeasonalPotionRack => (&data.seasonal_vault, |s| &s.potion_items),
+            TreasurySection::SeasonalGiftChests => (&data.seasonal_vault, |s| &s.gift_items),
             // Seasonal spoils are stored in REGULAR vault (they're rewards from seasonal mode)
-            TreasurySection::SeasonalSpoils => (&data.regular, |s| &s.spoils_items),
-            TreasurySection::RegularVault => (&data.regular, |s| &s.vault_items),
-            TreasurySection::RegularMaterials => (&data.regular, |s| &s.material_items),
-            TreasurySection::RegularPotionRack => (&data.regular, |s| &s.potion_items),
-            TreasurySection::RegularGiftChest => (&data.regular, |s| &s.gift_items),
+            TreasurySection::SeasonalSpoils => (&data.regular_vault, |s| &s.spoils_items),
+            TreasurySection::RegularVault => (&data.regular_vault, |s| &s.vault_items),
+            TreasurySection::RegularMaterials => (&data.regular_vault, |s| &s.material_items),
+            TreasurySection::RegularPotionRack => (&data.regular_vault, |s| &s.potion_items),
+            TreasurySection::RegularGiftChest => (&data.regular_vault, |s| &s.gift_items),
             _ => return None,
         };
         Some(accessor(storage))
@@ -2989,8 +3009,8 @@ impl TreasuryPanel {
         filter_items: &HashSet<i32>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
-        let cache = match &self.character_cache {
-            Some(c) => c,
+        let cache = match self.account_data.as_deref() {
+            Some(d) => &d.characters,
             None => {
                 Self::render_no_data(ui, "Fetch characters to populate.");
                 return;
@@ -3016,48 +3036,103 @@ impl TreasuryPanel {
         }
 
         let card_width = CARD_CONTENT_WIDTH + CARD_PADDING * 2.0 + 4.0; // +4 for stroke (2px each side)
+        let available_width = ui.available_width();
+        let cards_per_row = ((available_width + CARD_SPACING) / (card_width + CARD_SPACING))
+            .floor()
+            .max(1.0) as usize;
+        let total_rows = chars.len().div_ceil(cards_per_row);
+        let row_width =
+            cards_per_row.min(chars.len()) as f32 * (card_width + CARD_SPACING) - CARD_SPACING;
 
-        // Horizontal wrapping grid with fixed-width cards (same as Characters tab)
-        ui.horizontal_wrapped(|ui| {
+        let mut layout_sig: u64 = 0xcbf29ce484222325;
+        for c in &chars {
+            let has_label = cache.custom_labels.contains_key(&c.char_id) as u64;
+            let bits = ((c.char_id as u32 as u64) << 4)
+                | ((c.has_backpack as u64) << 2)
+                | ((c.has_extender as u64) << 1)
+                | has_label;
+            layout_sig ^= bits;
+            layout_sig = layout_sig.wrapping_mul(0x100000001b3);
+        }
+
+        let heights_id = egui::Id::new(("treasury_char_row_heights", seasonal));
+        let mut cached_heights: Vec<f32> = ui
+            .ctx()
+            .data(|d| d.get_temp::<(usize, usize, u64, Vec<f32>)>(heights_id))
+            .filter(|(cpr, n, sig, _)| {
+                *cpr == cards_per_row && *n == chars.len() && *sig == layout_sig
+            })
+            .map(|(_, _, _, h)| h)
+            .unwrap_or_else(|| vec![0.0; total_rows]);
+
+        let clip = ui.clip_rect();
+        let fill = crate::ui_colors::card_fill(ui.visuals());
+        let stroke_color = crate::ui_colors::card_stroke(ui.visuals());
+
+        ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
-            for char in &chars {
-                let custom_label = cache.custom_labels.get(&char.char_id).map(|s| s.as_str());
+            for row in 0..total_rows {
+                let row_top = ui.cursor().top();
+                let known_h = cached_heights[row];
+                // Skip rows completely outside the clip rect once their height is measured.
+                if known_h > 0.0 && (row_top + known_h < clip.min.y || row_top > clip.max.y) {
+                    ui.allocate_space(egui::vec2(row_width, known_h));
+                    continue;
+                }
 
-                // Card frame (same style as Characters panel but no drag/context menu)
-                let fill = crate::ui_colors::card_fill(ui.visuals());
-                let stroke_color = crate::ui_colors::card_stroke(ui.visuals());
+                let row_start = row * cards_per_row;
+                let row_end = (row_start + cards_per_row).min(chars.len());
+                let resp = ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
+                        for char in &chars[row_start..row_end] {
+                            let custom_label =
+                                cache.custom_labels.get(&char.char_id).map(|s| s.as_str());
 
-                // allocate_ui reserves fixed width so horizontal_wrapped can measure
-                // and break to the next row correctly (same pattern as Characters tab)
-                ui.allocate_ui(egui::vec2(card_width, ui.available_height()), |ui| {
-                    egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                        .corner_radius(8.0)
-                        .inner_margin(CARD_PADDING)
-                        .show(ui, |ui| {
-                            ui.set_min_width(CARD_CONTENT_WIDTH);
-                            ui.set_max_width(CARD_CONTENT_WIDTH);
+                            ui.push_id(char.char_id, |ui| {
+                                ui.allocate_ui(
+                                    egui::vec2(card_width, ui.available_height()),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(fill)
+                                            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                                            .corner_radius(8.0)
+                                            .inner_margin(CARD_PADDING)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(CARD_CONTENT_WIDTH);
+                                                ui.set_max_width(CARD_CONTENT_WIDTH);
 
-                            ui.vertical(|ui| {
-                                // Pass all filters for highlight (OR logic)
-                                let clicked = CharacterCardWidget::compact()
-                                    .with_highlights(filter_items)
-                                    .clickable()
-                                    .render(
-                                        ui,
-                                        char,
-                                        false, // not live (totals is a static view)
-                                        custom_label,
-                                        sprite_renderer,
-                                    );
-                                if let Some(id) = clicked {
-                                    self.pending_item_click.set(Some(id));
-                                }
+                                                ui.vertical(|ui| {
+                                                    let clicked = CharacterCardWidget::compact()
+                                                        .with_highlights(filter_items)
+                                                        .clickable()
+                                                        .render(
+                                                            ui,
+                                                            char,
+                                                            false, // not live (totals is a static view)
+                                                            custom_label,
+                                                            sprite_renderer,
+                                                        );
+                                                    if let Some(id) = clicked {
+                                                        self.pending_item_click.set(Some(id));
+                                                    }
+                                                });
+                                            });
+                                    },
+                                );
                             });
-                        });
+                        }
+                    })
                 });
+                cached_heights[row] = resp.inner.response.rect.height();
             }
+        });
+
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                heights_id,
+                (cards_per_row, chars.len(), layout_sig, cached_heights),
+            )
         });
     }
 
@@ -3075,8 +3150,8 @@ impl TreasuryPanel {
         filter_items: &HashSet<i32>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
-        let cache = match &self.character_cache {
-            Some(c) => c,
+        let cache = match self.account_data.as_deref() {
+            Some(d) => &d.characters,
             None => {
                 Self::render_no_data(ui, "Fetch characters to populate.");
                 return;
@@ -3144,7 +3219,7 @@ impl TreasuryPanel {
         highlight_items: &HashSet<i32>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
-        let data = match &self.live_vault_data {
+        let data = match self.account_data.as_deref() {
             Some(d) => d,
             None => {
                 Self::render_no_data(ui, "Capture vault data to populate.");
@@ -3153,9 +3228,9 @@ impl TreasuryPanel {
         };
 
         let storage = if seasonal {
-            &data.seasonal
+            &data.seasonal_vault
         } else {
-            &data.regular
+            &data.regular_vault
         };
         let items = accessor(storage);
 
@@ -3166,7 +3241,7 @@ impl TreasuryPanel {
 
         // When category/shiny/text filter is active, pass filter params to grid renderer
         let category_filter: Option<&ItemCategorizer> = if self.active_category.is_some() {
-            self.categorizer.as_ref()
+            self.categorizer.as_deref()
         } else {
             None
         };
@@ -3312,96 +3387,119 @@ impl TreasuryPanel {
             true
         };
 
-        let cell_size = 38.0 + 8.0; // item_size + grid spacing
-        let single_column_width = 8.0 * cell_size;
-        let column_gap = 16.0;
+        const ITEM_SIZE: f32 = 38.0;
+        const SPACING: f32 = 8.0;
+        const PITCH: f32 = ITEM_SIZE + SPACING; // 46.0
+        const COLUMN_GAP: f32 = 16.0;
+        let single_column_width = 8.0 * PITCH - SPACING;
         let available_width = ui.available_width();
 
         // Calculate how many 8-wide columns fit side by side
-        let max_cols = ((available_width + column_gap) / (single_column_width + column_gap))
+        let max_cols = ((available_width + COLUMN_GAP) / (single_column_width + COLUMN_GAP))
             .floor()
             .max(1.0) as usize;
 
-        let total_rows = (items.len() + 7) / 8;
+        let total_rows = items.len().div_ceil(8);
+        if total_rows == 0 {
+            return;
+        }
 
-        if max_cols <= 1 || total_rows <= 1 {
-            // Single column: simple grid
-            egui::Grid::new(grid_id)
-                .num_columns(8)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    for (idx, item) in items.iter().enumerate() {
-                        if item_visible(item) {
-                            let highlight = !highlight_items.is_empty()
-                                && highlight_items
-                                    .iter()
-                                    .any(|&id| get_asset_manager().items_match(item.item_id, id));
-                            Self::render_vault_item_slot(
-                                ui,
-                                item,
-                                highlight,
-                                !highlight_items.is_empty(),
-                                true,
-                                click_sink,
-                                sprite_renderer,
-                            );
-                        } else {
-                            sprite_renderer.render_empty_slot(ui, 38.0);
-                        }
-                        if (idx + 1) % 8 == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
+        let num_cols = if max_cols <= 1 || total_rows <= 1 {
+            1
         } else {
-            // Multi-column: distribute rows evenly across columns
-            let rows_per_col = (total_rows + max_cols - 1) / max_cols;
-            let items_per_col = rows_per_col * 8;
+            max_cols
+        };
+        let rows_per_col = total_rows.div_ceil(num_cols);
+        let items_per_col = rows_per_col * 8;
+        let active_cols = items.len().div_ceil(items_per_col).max(1);
+        let total_width =
+            active_cols as f32 * single_column_width + (active_cols - 1) as f32 * COLUMN_GAP;
+        let total_height = rows_per_col as f32 * PITCH - SPACING;
 
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                let mut offset = 0;
-                let mut col_idx = 0;
-                while offset < items.len() {
-                    let end = (offset + items_per_col).min(items.len());
-                    let col_items = &items[offset..end];
+        let clip = ui.clip_rect();
+        let top_y = ui.cursor().top();
+        let first_row =
+            (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize).min(rows_per_col);
+        let last_row = (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize).min(rows_per_col);
 
-                    egui::Grid::new(format!("{}_{}", grid_id, col_idx))
-                        .num_columns(8)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            for (idx, item) in col_items.iter().enumerate() {
-                                if item_visible(item) {
-                                    let highlight = !highlight_items.is_empty()
-                                        && highlight_items.iter().any(|&id| {
-                                            get_asset_manager().items_match(item.item_id, id)
-                                        });
-                                    Self::render_vault_item_slot(
-                                        ui,
-                                        item,
-                                        highlight,
-                                        !highlight_items.is_empty(),
-                                        true,
-                                        click_sink,
-                                        sprite_renderer,
-                                    );
-                                } else {
-                                    sprite_renderer.render_empty_slot(ui, 38.0);
-                                }
-                                if (idx + 1) % 8 == 0 {
-                                    ui.end_row();
+        if first_row >= last_row {
+            ui.allocate_space(egui::vec2(total_width, total_height));
+            return;
+        }
+
+        let mut batch: Vec<BatchedSlot> =
+            Vec::with_capacity((last_row - first_row) * active_cols * 8);
+        let search_active = !highlight_items.is_empty();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(SPACING, SPACING);
+            if first_row > 0 {
+                ui.add_space(first_row as f32 * PITCH);
+            }
+            for row in first_row..last_row {
+                ui.push_id((grid_id, row), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(SPACING, SPACING);
+                        for col in 0..active_cols {
+                            if col > 0 {
+                                ui.add_space(COLUMN_GAP - SPACING);
+                            }
+                            let row_start = col * items_per_col + row * 8;
+                            for slot_in_row in 0..8 {
+                                let idx = row_start + slot_in_row;
+                                if let Some(item) = items.get(idx) {
+                                    if item_visible(item) && !item.is_empty() {
+                                        let highlight = search_active
+                                            && highlight_items
+                                                .iter()
+                                                .any(|&id| am.items_match(item.item_id, id));
+                                        let (rect, response) = ui
+                                            .push_id(idx, |ui| {
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(ITEM_SIZE, ITEM_SIZE),
+                                                    egui::Sense::click(),
+                                                )
+                                            })
+                                            .inner;
+                                        if response.clicked() {
+                                            click_sink.set(Some(item.item_id));
+                                        }
+                                        if ui.is_rect_visible(rect) {
+                                            let (enchant_buf, enchant_count) = enchant_slot_buffer(
+                                                &item.enchant_ids,
+                                                item.empty_enchant_slots,
+                                                item.locked_enchant_slots,
+                                            );
+                                            batch.push(BatchedSlot {
+                                                rect,
+                                                response,
+                                                item_id: item.item_id,
+                                                enchant_buf,
+                                                enchant_count,
+                                                size: ITEM_SIZE,
+                                                highlight,
+                                                clickable: true,
+                                                dim: search_active && !highlight,
+                                                totals_count: None,
+                                            });
+                                        }
+                                    } else {
+                                        sprite_renderer.render_empty_slot(ui, ITEM_SIZE);
+                                    }
+                                } else if col + 1 < active_cols {
+                                    // Keep subsequent columns aligned when an earlier column ends early.
+                                    ui.allocate_space(egui::vec2(ITEM_SIZE, ITEM_SIZE));
                                 }
                             }
-                        });
-
-                    if end < items.len() {
-                        ui.add_space(column_gap);
-                    }
-
-                    offset = end;
-                    col_idx += 1;
-                }
-            });
-        }
+                        }
+                    });
+                });
+            }
+            if last_row < rows_per_col {
+                let remaining = rows_per_col - last_row;
+                ui.add_space(remaining as f32 * PITCH - SPACING);
+            }
+        });
+        sprite_renderer.paint_batched_slots(ui, &batch);
     }
 
     /// Render a single vault item slot.

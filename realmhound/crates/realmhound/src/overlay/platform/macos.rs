@@ -1,8 +1,11 @@
 //! macOS overlay promotion via AppKit.
 //!
 //! AppKit requests all-Spaces/fullscreen-auxiliary participation and an elevated
-//! window level, which winit cannot express. Native Full Screen behavior remains
-//! unverified; windowed or borderless fullscreen is the recommended game mode.
+//! window level, which winit cannot express.
+//!
+//! Native Full Screen is unsupported: the window server keeps a regular app's
+//! windows off another app's Full Screen Space regardless of collection
+//! behavior or level. Play windowed or in borderless fullscreen instead.
 //!
 //! All AppKit window mutation must happen on the AppKit main thread. eframe's
 //! update callback runs inside the winit event loop, which winit pins to the
@@ -46,33 +49,99 @@ fn number(
 }
 
 fn window_visible(info: &NSDictionary<NSString, AnyObject>) -> Result<bool, String> {
-    Ok(number(info, ns_string!("kCGWindowLayer"))?.as_isize() == 0
-        && number(info, ns_string!("kCGWindowIsOnscreen"))?.as_bool()
-        && number(info, ns_string!("kCGWindowAlpha"))?.as_f64() > 0.0)
+    if number(info, ns_string!("kCGWindowLayer"))?.as_isize() != 0
+        || number(info, ns_string!("kCGWindowAlpha"))?.as_f64() <= 0.0
+    {
+        return Ok(false);
+    }
+
+    match info.objectForKey(ns_string!("kCGWindowIsOnscreen")) {
+        None => Ok(false),
+        Some(value) => value
+            .downcast::<NSNumber>()
+            .map(|onscreen| onscreen.as_bool())
+            .map_err(|_| {
+                "Cannot inspect linked macOS window metadata: kCGWindowIsOnscreen.".to_string()
+            }),
+    }
+}
+
+/// Native Full Screen's titlebar strip is 44pt tall; no playable game window is
+/// this short.
+const STRIP_MAX_HEIGHT: f64 = 64.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    number: isize,
+    width: f64,
+    height: f64,
+}
+
+fn candidate(info: &NSDictionary<NSString, AnyObject>) -> Result<Candidate, String> {
+    let bounds = info
+        .objectForKey(ns_string!("kCGWindowBounds"))
+        .and_then(|value| value.downcast::<NSDictionary>().ok())
+        .ok_or_else(|| {
+            "Cannot inspect linked macOS window metadata: kCGWindowBounds.".to_string()
+        })?;
+    // SAFETY: kCGWindowBounds is documented as a CFDictionary keyed by strings.
+    let bounds = unsafe { Retained::cast_unchecked::<NSDictionary<NSString, AnyObject>>(bounds) };
+    Ok(Candidate {
+        number: number(info, ns_string!("kCGWindowNumber"))?.as_isize(),
+        width: number(&bounds, ns_string!("Width"))?.as_f64(),
+        height: number(&bounds, ns_string!("Height"))?.as_f64(),
+    })
+}
+
+/// Strips (the Full Screen titlebar while the menu bar is revealed, 0x0 or
+/// 1x1 helpers) are never the game. Any other tie is ambiguous and fails closed,
+/// naming the candidates so the log shows what blocked attachment.
+fn select_game_window(candidates: &[Candidate]) -> Result<Option<isize>, String> {
+    let windows: Vec<_> = candidates
+        .iter()
+        .filter(|window| window.height > STRIP_MAX_HEIGHT)
+        .collect();
+    match windows.as_slice() {
+        [] => Ok(None),
+        [window] => Ok(Some(window.number)),
+        _ => {
+            let list = candidates
+                .iter()
+                .map(|window| {
+                    format!(
+                        "#{} {}x{}",
+                        window.number, window.width as i64, window.height as i64
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "Multiple windows belong to the linked client; overlay remains hidden. Candidates: {list}."
+            ))
+        }
+    }
 }
 
 /// Window-server metadata avoids Accessibility and window-title permissions.
-/// Multiple visible normal-level windows are ambiguous, so fail closed.
 pub(crate) fn game_window(pid: u32) -> Result<Option<isize>, String> {
-    let mut windows = Vec::new();
+    let mut candidates = Vec::new();
     for info in game_windows()?.iter() {
         if number(&info, ns_string!("kCGWindowOwnerPID"))?.as_isize() != pid as isize
             || !window_visible(&info)?
         {
             continue;
         }
-        windows.push(number(&info, ns_string!("kCGWindowNumber"))?.as_isize());
+        candidates.push(candidate(&info)?);
     }
-    match windows.as_slice() {
-        [] => Ok(None),
-        [window] => Ok(Some(*window)),
-        _ => {
-            Err("Multiple windows belong to the linked client; overlay remains hidden.".to_string())
-        }
-    }
+    select_game_window(&candidates)
 }
 
-pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>, String> {
+pub(crate) fn game_window_active(
+    window: isize,
+    pid: u32,
+) -> Result<Option<super::WindowFocus>, String> {
+    use super::WindowFocus;
+
     for info in game_windows()?.iter() {
         if number(&info, ns_string!("kCGWindowNumber"))?.as_isize() != window {
             continue;
@@ -83,15 +152,20 @@ pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>
         // Minimized/hidden windows and windows on an inactive Space are not
         // on screen. Names and pixels are intentionally never requested.
         if !window_visible(&info)? {
-            return Ok(Some(false));
+            return Ok(Some(WindowFocus::Inactive));
         }
         let foreground = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .ok_or_else(|| "Cannot inspect the foreground macOS application.".to_string())?;
         let foreground_pid = foreground.processIdentifier() as u32;
-        return Ok(Some(
-            foreground_pid == pid || foreground_pid == std::process::id(),
-        ));
+        let focus = if foreground_pid == pid {
+            WindowFocus::Game
+        } else if foreground_pid == std::process::id() {
+            WindowFocus::App
+        } else {
+            WindowFocus::Inactive
+        };
+        return Ok(Some(focus));
     }
     Ok(None)
 }
@@ -110,6 +184,10 @@ impl Process {
             pid,
             start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         })
+    }
+
+    pub fn image_name(&self) -> Option<String> {
+        None
     }
 
     pub fn is_alive(&self) -> Result<bool, String> {
@@ -284,6 +362,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_window_selection_ignores_strips_and_fails_closed_on_ties() {
+        let window = |number, width, height| Candidate {
+            number,
+            width,
+            height,
+        };
+        let game = window(504, 1920.0, 1080.0);
+        let titlebar = window(689, 1920.0, 44.0);
+        assert_eq!(select_game_window(&[]), Ok(None));
+        assert_eq!(select_game_window(&[game]), Ok(Some(504)));
+        assert_eq!(select_game_window(&[titlebar, game]), Ok(Some(504)));
+        assert_eq!(
+            select_game_window(&[window(7, 1.0, 1.0), game]),
+            Ok(Some(504))
+        );
+        assert_eq!(select_game_window(&[titlebar]), Ok(None));
+        assert_eq!(
+            select_game_window(&[window(149, 1800.0, 1126.0), window(151, 1800.0, 1169.0)]),
+            Err(
+                "Multiple windows belong to the linked client; overlay remains hidden. \
+                 Candidates: #149 1800x1126, #151 1800x1169."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn window_server_visibility_requires_visible_normal_window_metadata() {
         for (onscreen, alpha, layer, expected) in [
             (true, 1.0, 0, true),
@@ -306,6 +411,14 @@ mod tests {
         }
         let missing = NSDictionary::<NSString, AnyObject>::new();
         assert!(window_visible(&missing).is_err());
+        // Off-screen windows omit the optional on-screen key entirely.
+        let alpha = NSNumber::new_f64(1.0);
+        let layer = NSNumber::new_isize(0);
+        let offscreen: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+            &[ns_string!("kCGWindowAlpha"), ns_string!("kCGWindowLayer")],
+            &[&*alpha, &*layer],
+        );
+        assert_eq!(window_visible(&offscreen), Ok(false));
         let invalid: Retained<NSDictionary<NSString, AnyObject>> =
             NSDictionary::from_slices(&[ns_string!("kCGWindowLayer")], &[ns_string!("unknown")]);
         assert!(window_visible(&invalid).is_err());

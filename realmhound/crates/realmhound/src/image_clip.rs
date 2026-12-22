@@ -207,8 +207,16 @@ impl ImageClipController {
     }
 
     pub fn record_report(&mut self, report: ClipReport) {
-        if let Some(active) = &mut self.active {
-            active.last_report = Some(report);
+        if report.viewport_rect.is_positive() {
+            if let Some(active) = &mut self.active {
+                active.last_report = Some(report);
+            }
+        } else if self.active.is_some() {
+            // The active panel did not render this clip target (e.g. the user
+            // navigated away or switched tabs mid-capture). Cancel cleanly
+            // instead of stitching a default/empty report or reporting that
+            // the image is too large.
+            self.fail("Image copy cancelled: the view changed during capture");
         }
     }
 
@@ -835,7 +843,8 @@ pub fn rect_from_origin(x: f32, y: f32, w: f32, h: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::{
-        tile_offsets, ClipReport, ClipTarget, ColorImage, PixelRect, Rect, StitchState, Vec2,
+        tile_offsets, ClipReport, ClipTarget, ColorImage, ImageClipController, PixelRect, Rect,
+        StitchState, Vec2,
     };
     use crate::panels::vault::{VaultSubTab, VaultTopTab};
     use eframe::egui::Color32;
@@ -846,6 +855,25 @@ mod tests {
         assert_eq!(tile_offsets(500, 500), vec![0, 500]);
         assert_eq!(tile_offsets(900, 500), vec![0, 500, 900]);
         assert_eq!(tile_offsets(1200, 500), vec![0, 500, 1000, 1200]);
+    }
+
+    #[test]
+    fn missing_clip_report_cancels_capture_cleanly() {
+        let mut controller = ImageClipController::default();
+        controller.active = Some(super::ActiveClip {
+            target: ClipTarget::Exaltations,
+            generation: 1,
+            render_offset: Vec2::ZERO,
+            last_report: None,
+            stitch: None,
+            last_progress: std::time::Instant::now(),
+        });
+        controller.record_report(ClipReport::default());
+        assert!(!controller.is_capturing());
+        let (message, _, ok) = controller.status.as_ref().expect("cancel status");
+        assert!(!*ok);
+        assert!(message.contains("cancelled"), "{message}");
+        assert!(!message.contains("too large"), "{message}");
     }
 
     #[test]

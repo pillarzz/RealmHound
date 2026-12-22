@@ -537,8 +537,6 @@ pub struct CharactersPanel {
     /// columns ("Show stats breakdown" toggle). Off by default -- only the
     /// bright Total column shows and the card shrinks to that width.
     stats_show_breakdown: bool,
-    /// Last rendered stats scroll viewport size, reused by image clips.
-    clip_viewport: egui::Vec2,
 }
 
 impl CharactersPanel {
@@ -617,7 +615,6 @@ impl CharactersPanel {
             stats_block_order: [0, 1, 2, 3, 4, 5, 6],
             stats_dragging_block: None,
             stats_show_breakdown: false,
-            clip_viewport: egui::Vec2::ZERO,
         }
     }
 
@@ -2756,10 +2753,7 @@ impl CharactersPanel {
                 clip.report.content_height =
                     Some((measured_bottom - scroll_out.inner_rect.top() + offset.y).max(1.0));
             }
-        } else {
-            self.clip_viewport = scroll_out.inner_rect.size();
         }
-        let _ = clip_mode;
         if clip_mode {
             return;
         }

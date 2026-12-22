@@ -168,6 +168,13 @@ pub fn canonical_dungeon_name(raw: &str) -> Option<&'static str> {
         return None;
     }
     let normalized = get_dungeon_registry().normalize(trimmed);
+    let base = normalized
+        .strip_suffix(" Portal")
+        .unwrap_or(&normalized)
+        .trim();
+    if is_excluded(&normalized) || is_excluded(base) {
+        return None;
+    }
     if let Some(name) = exact_eligible_name(&normalized) {
         return Some(name);
     }
@@ -345,6 +352,9 @@ mod tests {
         );
         assert_eq!(canonical_dungeon_name("Vault Portal"), None);
         assert_eq!(canonical_dungeon_name("Santa's Workshop"), None);
+        assert_eq!(canonical_dungeon_name("Santa's Workshop Portal"), None);
+        assert_eq!(canonical_dungeon_name("Wine Cellar Portal"), None);
+        assert_eq!(canonical_dungeon_name("Oryx's Castle"), None);
     }
 
     #[test]

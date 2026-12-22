@@ -61,8 +61,15 @@ fn strip_unrendered_chat_tags(text: &str) -> Cow<'_, str> {
             return Cow::Owned(out);
         };
         let inner = &after_open[..close];
-        if is_unrendered_chat_tag(inner) {
+        if !inner.contains('<') && is_unrendered_chat_tag(inner) {
             rest = &after_open[close + 1..];
+        } else if let Some(next_open) = inner.find('<') {
+            // This '<' cannot open a tag: another '<' appears before the
+            // next '>'. Keep the literal prefix and resume scanning at the
+            // nested '<' so a valid tag after it (e.g. "1 < 2 DS<j>C") is
+            // still stripped.
+            out.push_str(&rest[open..open + 1 + next_open]);
+            rest = &after_open[next_open..];
         } else {
             out.push_str(&rest[open..open + 1 + close + 1]);
             rest = &after_open[close + 1..];
@@ -419,6 +426,10 @@ mod tests {
         // Unmatched angle brackets are ordinary rendered text.
         assert!(contains_word("a < j", "j"));
         assert_eq!(strip_unrendered_chat_tags("a < b > c"), "a < b > c");
+        // An unmatched '<' before a real tag must not swallow the real tag.
+        assert_eq!(strip_unrendered_chat_tags("1 < 2 DS<j>C"), "1 < 2 DSC");
+        assert!(!contains_word("1 < 2 DS<j>C", "j"));
+        assert!(!pings_for("1 < 2 DS<j>C", None, "j").custom_chat);
     }
 
     #[test]

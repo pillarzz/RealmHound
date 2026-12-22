@@ -279,6 +279,10 @@ foreground-app metadata, without reading window titles or capturing pixels.
 Denied or missing metadata hides overlays. Native macOS/Windows interaction
 and permission behavior still require validation on those operating systems.
 
+Native macOS Full Screen (the green window button or ⌃⌘F) is not supported:
+macOS does not let the overlays appear over another app's Full Screen Space,
+so they stay hidden. Play windowed or in borderless fullscreen instead.
+
 ### Build
 
 ```sh

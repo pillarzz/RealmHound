@@ -1270,6 +1270,8 @@ pub struct LiveFeedPanel {
     entry_ids: VecDeque<u64>,
     next_entry_id: u64,
     measured_heights: HashMap<u64, f32>,
+    /// Last `available_width` (rounded to whole px) used to measure row heights.
+    measured_width_px: i32,
     /// Cached filtered indices & measured row heights so `entry_passes_filter`
     /// (which locks `AssetManager`) is not re-evaluated 2-3x per frame and
     /// off-screen feed cards are skipped via `ScrollArea::show_viewport`.
@@ -1550,6 +1552,7 @@ impl LiveFeedPanel {
             entry_ids: VecDeque::with_capacity(MAX_FEED_ENTRIES),
             next_entry_id: 1,
             measured_heights: HashMap::new(),
+            measured_width_px: 0,
             layout_cache: None,
             // Realm status bar state
             server_name: None,
@@ -2806,10 +2809,24 @@ impl LiveFeedPanel {
         }
     }
 
-    fn refresh_layout_cache(&mut self) {
+    fn refresh_layout_cache(&mut self, avail_w_px: i32) {
+        let width_changed = avail_w_px != self.measured_width_px;
+        if width_changed {
+            self.measured_width_px = avail_w_px;
+            self.measured_heights.clear();
+        }
         let key = self.current_filter_key();
-        if self.layout_cache.as_ref().is_some_and(|c| c.key == key) {
-            return;
+        if let Some(cache) = self.layout_cache.as_mut() {
+            if cache.key == key {
+                if width_changed {
+                    for (slot, &idx) in cache.row_heights.iter_mut().zip(&cache.visible_indices) {
+                        if let Some(entry) = self.entries.get(idx) {
+                            *slot = Self::estimated_entry_height(entry);
+                        }
+                    }
+                }
+                return;
+            }
         }
         let mut visible_indices = Vec::with_capacity(self.entries.len());
         let mut row_heights = Vec::with_capacity(self.entries.len());
@@ -3757,7 +3774,8 @@ impl LiveFeedPanel {
         G: Fn(i32) -> Option<(i32, u32, u32)>,
     {
         // Entry visibility under the current filters, cached across frames.
-        self.refresh_layout_cache();
+        let avail_w_px = ui.available_width().round() as i32;
+        self.refresh_layout_cache(avail_w_px);
         let mut visible_count = self
             .layout_cache
             .as_ref()
@@ -3940,7 +3958,7 @@ impl LiveFeedPanel {
             || self.show_dms_filter != dm_filter_before
         {
             self.pending_filter_settings_save = true;
-            self.refresh_layout_cache();
+            self.refresh_layout_cache(avail_w_px);
             visible_count = self
                 .layout_cache
                 .as_ref()
@@ -4082,7 +4100,7 @@ impl LiveFeedPanel {
             self.needs_scroll_to_top = false;
         }
 
-        self.refresh_layout_cache();
+        self.refresh_layout_cache(avail_w_px);
         let mut layout_cache = self.layout_cache.take();
         let item_spacing_y = ui.spacing().item_spacing.y;
 

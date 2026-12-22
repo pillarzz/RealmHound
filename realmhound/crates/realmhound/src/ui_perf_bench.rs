@@ -1,8 +1,8 @@
-//! Headless `--release` benchmark harness for issue #143 (gameplay CPU/FPS overhead).
+//! Headless `--release` UI performance benchmark harness.
 //!
-//! Run in release mode to measure baseline and post-optimization numbers:
+//! Run in release mode to measure widget bar, Live Feed, and overlay frame times:
 //! ```text
-//! cargo test -p RealmHound --release perf_143_benchmark -- --ignored --nocapture
+//! cargo test -p RealmHound --release ui_perf_benchmark -- --ignored --nocapture
 //! ```
 //!
 //! Recorded `--release` before/after measurements on `perf/143-gameplay-cpu-overhead`:
@@ -196,7 +196,7 @@ fn make_raw_input() -> egui::RawInput {
 
 #[test]
 #[ignore]
-fn perf_143_benchmark() {
+fn ui_perf_benchmark() {
     let account_data = synthetic_account_data(20, 500);
     let labels: HashMap<i32, String> = HashMap::new();
     let mission_view = MissionView::default();

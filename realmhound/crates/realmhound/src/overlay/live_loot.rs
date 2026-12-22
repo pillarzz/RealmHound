@@ -150,6 +150,7 @@ impl LiveLootOverlay {
     pub(super) fn reset(&mut self) {
         self.counts.clear();
         self.recent.clear();
+        self.worker_reset_pending = true;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -180,7 +181,6 @@ impl LiveLootOverlay {
     ) {
         if std::mem::take(&mut self.reset_requested) {
             self.reset();
-            self.worker_reset_pending = true;
         }
 
         let visible: Vec<(LootBagType, u32)> = BAG_ORDER
@@ -624,6 +624,8 @@ mod tests {
         overlay.reset();
         assert!(overlay.counts.is_empty());
         assert!(overlay.recent.is_empty());
+        assert!(overlay.take_worker_reset());
+        assert!(!overlay.take_worker_reset());
     }
 
     #[test]

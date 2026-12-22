@@ -3348,6 +3348,7 @@ impl PacketProcessor {
                     .update_seasonal_status(char_id, is_seasonal);
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::CrucibleStatusReceived { char_id, is_active } => {
                 self.account_data

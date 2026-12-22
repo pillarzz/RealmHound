@@ -148,6 +148,7 @@ impl VaultPanel {
                 continue;
             };
             let Some(pet_instance_id) = cached.pet_instance_id else {
+                api_char.pet = None;
                 continue;
             };
             let same_instance =
@@ -213,8 +214,8 @@ impl VaultPanel {
         }
     }
 
-    /// Check for completed API fetch.
-    pub fn check_api_result(&mut self) {
+    /// Check for completed API fetch. Returns `true` when transitioning to `Loaded`.
+    pub fn check_api_result(&mut self) -> bool {
         if let Some(rx) = &self.api_result_rx {
             match rx.try_recv() {
                 Ok(Ok((account_data, xml))) => {
@@ -227,6 +228,7 @@ impl VaultPanel {
                         cached_at: Some(SystemTime::now()),
                     };
                     self.api_result_rx = None;
+                    return true;
                 }
                 Ok(Err(e)) => {
                     tracing::error!("[VAULT] API error: {}", e);
@@ -243,6 +245,7 @@ impl VaultPanel {
                 }
             }
         }
+        false
     }
 
     /// Start fetching account data from the API.
@@ -323,7 +326,11 @@ impl VaultPanel {
         api_refresh_allowed: bool,
     ) {
         self.token_captured_at = token_captured_at;
-        self.check_api_result();
+        if self.check_api_result() {
+            if let Some(cache) = character_cache {
+                self.sync_pets_from_account_data(cache);
+            }
+        }
 
         // Update state if token became available and we have no data
         if access_token.is_some() && matches!(self.fetch_state, VaultFetchState::NoToken) {

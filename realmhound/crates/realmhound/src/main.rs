@@ -47,7 +47,7 @@ mod ui_ext;
 mod virtual_list;
 
 #[cfg(test)]
-mod perf_143_bench;
+mod ui_perf_bench;
 
 #[cfg(test)]
 mod test_support {

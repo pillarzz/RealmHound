@@ -538,7 +538,6 @@ impl WindowRuntime {
 #[cfg(any(windows, target_os = "linux"))]
 struct ChromePoller {
     shared: Arc<(Mutex<ChromePollState>, Condvar)>,
-    stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -546,9 +545,11 @@ struct ChromePoller {
 #[derive(Default)]
 struct ChromePollState {
     slots: [Option<ChromeTarget>; 2],
+    stopped: bool,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone)]
 struct ChromeTarget {
     client: egui::Rect,
     hits: HitRegions,
@@ -562,7 +563,6 @@ impl Default for ChromePoller {
     fn default() -> Self {
         Self {
             shared: Arc::new((Mutex::new(ChromePollState::default()), Condvar::new())),
-            stop: Arc::new(AtomicBool::new(false)),
             join: None,
         }
     }
@@ -575,51 +575,82 @@ impl ChromePoller {
             return;
         }
         let shared = Arc::clone(&self.shared);
-        let stop = Arc::clone(&self.stop);
         let ctx = ctx.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name("overlay-chrome-poller".into())
             .spawn(move || {
                 let (lock, cvar) = &*shared;
-                while !stop.load(Ordering::Relaxed) {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    // Sleep until at least one locked overlay is active.
-                    while !stop.load(Ordering::Relaxed) && guard.slots.iter().all(Option::is_none) {
-                        guard = match cvar.wait(guard) {
+                loop {
+                    let snapshot = {
+                        let mut guard = match lock.lock() {
                             Ok(g) => g,
                             Err(_) => return,
                         };
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let mut changed = false;
-                    for target in guard.slots.iter_mut().flatten() {
-                        let over =
-                            platform::cursor_position(target.pixels_per_point, target.zoom_factor)
-                                .is_some_and(|(x, y)| {
-                                    target
-                                        .hits
-                                        .contains_in_viewport(target.client, egui::pos2(x, y))
-                                });
-                        if over != target.last_over {
-                            target.last_over = over;
-                            changed = true;
+                        // Sleep until at least one locked overlay is active or shutdown begins.
+                        while !guard.stopped && guard.slots.iter().all(Option::is_none) {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.stopped {
+                            return;
+                        }
+                        guard.slots.clone()
+                    };
+
+                    // Query OS cursor position outside the lock so X11 IPC does
+                    // not block the UI thread's `update_slot` calls.
+                    let mut results: [Option<bool>; 2] = [None, None];
+                    for (idx, target) in snapshot.iter().enumerate() {
+                        if let Some(target) = target {
+                            let over = platform::cursor_position(
+                                target.pixels_per_point,
+                                target.zoom_factor,
+                            )
+                            .is_some_and(|(x, y)| {
+                                target
+                                    .hits
+                                    .contains_in_viewport(target.client, egui::pos2(x, y))
+                            });
+                            results[idx] = Some(over);
                         }
                     }
-                    drop(guard);
+
+                    let (changed, should_wait) = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        if guard.stopped {
+                            return;
+                        }
+                        let mut changed = false;
+                        for (slot, over) in guard.slots.iter_mut().zip(results) {
+                            if let (Some(target), Some(over)) = (slot.as_mut(), over) {
+                                if over != target.last_over {
+                                    target.last_over = over;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        (changed, guard.slots.iter().any(Option::is_some))
+                    };
+
                     if changed {
                         ctx.request_repaint();
                     }
-                    // Wait for the next poll interval (or an early wake on shutdown).
-                    let guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    let _ = cvar.wait_timeout(guard, CHROME_POLL_INTERVAL);
+                    if should_wait {
+                        // Wait for the next poll interval (or an early wake on shutdown).
+                        let guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        if guard.stopped {
+                            return;
+                        }
+                        let _ = cvar.wait_timeout(guard, CHROME_POLL_INTERVAL);
+                    }
                 }
             })
         {
@@ -653,9 +684,11 @@ impl ChromePoller {
 #[cfg(any(windows, target_os = "linux"))]
 impl Drop for ChromePoller {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let (_, cvar) = &*self.shared;
-        cvar.notify_all();
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stopped = true;
+            cvar.notify_all();
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -1936,6 +1969,18 @@ mod tests {
         assert!(runtime.promotion_failed_since.is_none());
         assert!(!runtime.promotion_warned);
         assert!(runtime.next_promotion_retry.is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn chrome_poller_drops_cleanly_when_idle() {
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            let mut poller = super::ChromePoller::default();
+            poller.ensure_started(&ctx);
+            poller.clear_all();
+            drop(poller);
+        }
     }
 }
 

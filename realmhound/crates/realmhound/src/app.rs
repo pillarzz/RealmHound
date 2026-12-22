@@ -909,9 +909,6 @@ pub struct RealmHoundApp {
     /// Owned-snapshot epoch: last (char_view_gen, account_generation) cloned into
     /// `account_data` from the worker snapshot.
     owned_account_epoch: (u64, u64),
-    /// Monotonic revision bumped whenever `account_data` is re-cloned. Exposed as
-    /// `PanelContext::account_epoch` for use as a memo key.
-    account_data_revision: u64,
     owned_inventory_epoch: (u64, u64),
     inventory_revision: u64,
     /// Owned-snapshot epoch: last vault_view_gen cloned into `live_vault_data`.
@@ -1418,7 +1415,6 @@ impl RealmHoundApp {
             last_char_view_gen: u64::MAX,                         // Force initial sync
             last_vault_view_gen: u64::MAX,                        // Force initial sync
             owned_account_epoch: (u64::MAX, u64::MAX),
-            account_data_revision: 0,
             owned_inventory_epoch: (u64::MAX, u64::MAX),
             inventory_revision: 0,
             owned_vault_gen: u64::MAX,
@@ -1793,7 +1789,6 @@ impl RealmHoundApp {
         if epoch != self.owned_account_epoch {
             self.account_data = Arc::clone(&snap.account_data);
             self.owned_account_epoch = epoch;
-            self.account_data_revision = self.account_data_revision.wrapping_add(1);
             self.vault_panel
                 .sync_pets_from_account_data(&self.account_data.characters);
         }
@@ -8405,6 +8400,9 @@ impl RealmHoundApp {
             ui.add_space(8.0);
             if shadcn.btn(ui, "🔄 Reset session tally").clicked() {
                 self.overlays.reset_live_loot();
+                if self.overlays.take_live_loot_reset() {
+                    self.worker.send_control(ControlMsg::ResetLiveLoot);
+                }
             }
         });
 
@@ -10592,15 +10590,6 @@ impl RealmHoundApp {
                 self.update_panel.render_indicator(ui, &self.update_checker, &shadcn);
 
                 // Refresh button - fetches character/vault data from Realm API
-                // Check for API results (needed since panel may not be visible)
-                if let Some(data) = self.characters_panel.check_api_result() {
-                    let scope = AccountOperationScope {
-                        account_key: self.account.account_key(),
-                        expected_account_id: self.account.account_id().clone(),
-                        generation: self.account_op_generations.next_character(),
-                    };
-                    self.worker.send_control(ControlMsg::ApplyApiAccountData(data, scope));
-                }
                 let has_token = self.captured_access_token.is_some();
                 let is_loading = self.characters_panel.is_loading();
                 // Withhold refresh until the game client has been relaunched
@@ -10637,10 +10626,7 @@ impl RealmHoundApp {
                     self.start_account_refresh();
                 }
 
-                // Surface refresh failures from any tab (the button is always
-                // visible, but panel errors only render on their own tab). Poll
-                // the vault globally since its own poll runs only when visible.
-                self.vault_panel.check_api_result();
+                // Surface refresh failures from any tab (polled globally in update()).
                 let refresh_error = self
                     .characters_panel
                     .fetch_error()
@@ -11278,7 +11264,10 @@ impl eframe::App for RealmHoundApp {
             self.worker
                 .send_control(ControlMsg::ApplyApiAccountData(data, scope));
         }
-        self.vault_panel.check_api_result();
+        if self.vault_panel.check_api_result() {
+            self.vault_panel
+                .sync_pets_from_account_data(&self.account_data.characters);
+        }
 
         // Update checker (runs on startup and every 2 hours)
         self.poll_compat_sweep();

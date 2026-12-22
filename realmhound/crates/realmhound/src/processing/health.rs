@@ -438,44 +438,22 @@ impl HealthMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::processing::contract::{UiPayload, UiUpdate};
-    use crate::processing::ui_channel;
-
-    fn update(seq: u64) -> UiUpdate {
-        UiUpdate {
-            seq,
-            #[cfg(feature = "latency-diagnostics")]
-            enqueued_at: None,
-            payload: UiPayload::LootBatchAdded,
-        }
-    }
 
     #[test]
     fn drop_injection_reports_queue_depth_and_drops() {
-        let (tx, rx) = ui_channel::channel(3);
-        // Inject two overflow drops: sending five into a cap-three queue keeps
-        // the newest three and reports the two evicted oldest updates.
-        for seq in 0..5 {
-            tx.send(update(seq)).ok();
-        }
-        assert_eq!(rx.dropped(), 2);
-        assert_eq!(rx.len(), 3);
-
         let counters = Arc::new(HealthCounters::new());
         let mut monitor = HealthMonitor::new(counters.clone());
         let now = Instant::now();
-        assert!(monitor
-            .record_frame(now, 3, false, rx.len(), rx.dropped())
-            .is_none());
+        assert!(monitor.record_frame(now, 3, false, 3, 2).is_none());
 
-        let snapshot = counters.snapshot(rx.len(), rx.dropped());
+        let snapshot = counters.snapshot(3, 2);
         assert_eq!(snapshot.queue_depth, 3);
         assert_eq!(snapshot.queue_drops, 2);
         assert_eq!(snapshot.drain_frames, 1);
         assert_eq!(snapshot.drained_updates, 3);
 
         let summary = monitor
-            .record_frame(now + LOG_INTERVAL, 2, false, 0, rx.dropped())
+            .record_frame(now + LOG_INTERVAL, 2, false, 0, 2)
             .unwrap();
         assert_eq!(summary.frames, 2);
         assert_eq!(summary.drained_updates, 5);

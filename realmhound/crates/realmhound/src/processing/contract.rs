@@ -1,14 +1,10 @@
 //! Contract types shared between the packet `PacketProcessor` and the UI.
 //!
-//! In Session 1 these types are exchanged synchronously (the UI drives the
-//! processor from `update()` and applies the returned updates immediately).
-//! Session 2 moves the processor onto a worker thread and wires these same
-//! types through channels, so the shapes are designed to be fully self-contained
-//! (the UI never re-reads live model state to interpret an update).
-//!
-//! Some fields/variants (e.g. `UiUpdate::seq`, `ViewState` connection fields,
-//! `ControlMsg::ClearIgnored`/`SetLootTrackingSettings`) are part of the
-//! Session 2 contract and are not yet consumed in the single-threaded path.
+//! All UI-facing state flows through [`ModelSnapshot`] / [`ViewState`] (single
+//! latest-value pointer swap with monotonic revisions). Worker-only side
+//! effects (audio, chat log persistence, automatic clipboard callouts, exalt
+//! fetches) are returned as [`WorkerAction`]s and executed directly on the
+//! worker thread without entering any UI queue.
 #![allow(dead_code)]
 
 use realmhound_core::{
@@ -24,7 +20,6 @@ use realmhound_core::{
     stream::CaptureHealth,
     thanks::AreaUnlockKind,
     vault::{AccountData, LiveVaultData},
-    GameEvent,
 };
 
 use crate::panels::chat::ChatMessage;
@@ -32,37 +27,18 @@ use crate::processing::mission_tracker::MissionView;
 use crate::sound::{EventSound, SoundType};
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
-#[cfg(feature = "latency-diagnostics")]
-use std::time::Instant;
 
 // ---------------------------------------------------------------------------
-// UiUpdate (worker -> UI, single ordered stream, monotonic `seq`)
+// WorkerAction (processor -> worker thread, never sent to the UI)
 // ---------------------------------------------------------------------------
 
-/// A single, fully-resolved update emitted by the processor for the UI.
+/// A worker-local side effect emitted by [`super::PacketProcessor`].
 ///
-/// `seq` is a monotonically increasing sequence number establishing a total
-/// order over the stream. In Session 1 the updates are returned (and applied)
-/// in order, so `seq` is informational; Session 2's threaded channel relies on
-/// it for ordering.
-pub struct UiUpdate {
-    /// Monotonic sequence number.
-    pub seq: u64,
-    /// Monotonic timestamp recorded at worker-to-UI queue insertion.
-    #[cfg(feature = "latency-diagnostics")]
-    pub enqueued_at: Option<Instant>,
-    /// The update payload.
-    pub payload: UiPayload,
-}
-
-/// The payload of a [`UiUpdate`].
-pub enum UiPayload {
-    /// Re-broadcast a domain event. No panel consumes it any more; every panel
-    /// that matters is driven by the snapshot. Kept as the replay signal the
-    /// processor's buffering tests assert on.
-    Broadcast(GameEvent),
-
-    /// Automatic clipboard work, consumed by the worker before UI delivery.
+/// Consumed directly on the worker thread (audio sink, chat log file,
+/// clipboard, one-shot HTTP fetches). UI state is published exclusively via
+/// [`ModelSnapshot`].
+pub enum WorkerAction {
+    /// Automatic clipboard work for a newly entered dungeon.
     DungeonCallout {
         display_name: String,
         modifiers: Vec<String>,
@@ -70,38 +46,10 @@ pub enum UiPayload {
         origin: Option<DungeonOrigin>,
     },
 
-    /// A resolved chat message to append (whisper direction already tagged).
-    Chat(ChatMessage),
-    /// An encounter/boss callout for the live feed.
-    BossCall { boss_id: i32, text: String },
+    /// A resolved chat message to append to the persisted chat log.
+    ChatLog(ChatMessage),
 
-    /// A Keyper seasonal-event cue for the live feed. `towers` = true when a
-    /// crystal-tower wave appeared, false when The Keyper boss spawned. Carries
-    /// its own Live Feed entry + sound (independent of the realm-event system).
-    KeyperEvent { towers: bool },
-
-    /// A processed loot drop (already recorded to the DB by the processor).
-    PushLoot(ProcessedLootDrop),
-    /// At least one loot drop was recorded this batch (refresh autocomplete).
-    LootBatchAdded,
-
-    /// A dungeon key was popped nearby (public portal open). Carries the opener
-    /// name, the dungeon key's object id (for the sprite), and the resolved
-    /// dungeon name. Drives the key-open Live Feed entry.
-    KeyPop {
-        opener: String,
-        key_id: i32,
-        dungeon_name: String,
-        thankable: bool,
-    },
-
-    /// A special "area unlock" to show in the Live Feed. Covers single-item pops
-    /// (Wine Cellar Incantation, Vial of Pure Darkness) and the combined Lost
-    /// Halls Rune monuments (shown on Oryx's Sanctuary entry). `contributions`
-    /// pairs each popped item's object id (for the sprite) with its popper name;
-    /// `thanks` carries the non-local contributors as `(rune type, popper)` (the
-    /// rune type is empty for single-item pops) so the panel can assemble the
-    /// current custom "thank you" message at render time.
+    /// Automatic clipboard "thank you" work for an area unlock (inc/vial/runes).
     AreaUnlock {
         title: String,
         kind: AreaUnlockKind,
@@ -109,32 +57,11 @@ pub enum UiPayload {
         thanks: Vec<(String, String)>,
     },
 
-    /// A pet inventory slot changed (forward to the vault panel's API copy).
-    UpdateVaultPetSlot {
-        pet_instance_id: i32,
-        seasonal: bool,
-        slot: usize,
-        item_id: i32,
-        stack_count: u8,
-    },
-
-    /// The active pet changed (forward to the vault panel's API copy so its
-    /// character keeps the correct pet instance id for live inventory updates).
-    SetVaultActivePet { char_id: i32, instance_id: i32 },
-
-    /// An access token was captured from a Hello packet.
+    /// An access token was captured from a Hello packet (triggers exalt fetch).
     AccessTokenCaptured(String),
 
-    /// A sound should be played (App owns the `SoundEngine` this session).
+    /// A sound should be played on the dedicated audio thread.
     Audio(AudioCommand),
-
-    /// Oryx "MY MINIONS HAVE FAILED ME" detected while in dungeon.
-    OryxLagWarning,
-
-    /// A stored Combat History card changed without a new fight being recorded
-    /// (a loot bag completing an escaped fight or an encounter run), which the
-    /// panel's fight-count poll cannot see. The open view re-reads its summaries.
-    CombatHistoryChanged,
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +159,8 @@ pub enum ControlMsg {
     },
     /// Replace the worker's watchlist snapshot after a UI edit.
     SetWatchlist(realmhound_core::watchlist::Watchlist),
+    /// Clear the worker-owned Live Loot overlay session tally and recent list.
+    ResetLiveLoot,
 }
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -396,6 +325,13 @@ pub struct ViewState {
     pub ignored_count: usize,
     /// Generation of the character view (bumps on any character-cache change).
     pub char_view_gen: u64,
+    /// Generation of owned inventories (character items/enchants, pet
+    /// inventories, vaults, character add/remove/death, API refresh). Does NOT
+    /// bump on fame, stat, blood-ritual, or dust ticks.
+    pub inventory_gen: u64,
+    /// Generation of cosmetic/forge unlocks (wardrobe skins/emotes/pet skins
+    /// and forge blueprints). Does NOT bump on fame, stat, or dust ticks.
+    pub unlocks_gen: u64,
     /// Generation of the vault view (bumps on any live-vault change).
     pub vault_view_gen: u64,
     /// `AccountData` generation (drives totals character-cache resync).
@@ -436,6 +372,13 @@ pub struct ViewState {
     pub live_event_rev: u64,
     /// Bumps when the worker-side Live Feed context changes.
     pub feed_rev: u64,
+    /// Bumps when stored Combat History cards change without a new fight row
+    /// (e.g. a loot bag completing an escaped fight or historical repair).
+    pub combat_history_rev: u64,
+    /// Bumps when one or more loot drops were recorded or repaired.
+    pub loot_history_rev: u64,
+    /// Bumps on every live loot drop or Live Loot overlay reset.
+    pub live_loot_rev: u64,
     /// Remaining loot-drop-boost seconds for the live player, if a boost is
     /// active. Server-driven (already paused by the game in safe areas), shown
     /// on the live character card.
@@ -456,6 +399,8 @@ impl ViewState {
             account_verified: false,
             ignored_count: 0,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
             account_generation: 0,
             capture_health: CaptureHealth::Healthy,
@@ -476,6 +421,9 @@ impl ViewState {
             quest_rev: 0,
             live_event_rev: 0,
             feed_rev: 0,
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot_rev: 0,
             loot_boost_secs: None,
             // Nothing heard yet, so nothing may be counted down.
             map_pauses_boost_timers: true,
@@ -838,6 +786,57 @@ impl SelectedIdentity {
     }
 }
 
+/// Worker-owned session Live Loot tally and bounded recent drop list.
+///
+/// Maintained independently of `LiveEventWindow` (500-event cap) so long
+/// minimized sessions can never lose loot counts or recent drops to eviction.
+#[derive(Debug, Clone, Default)]
+pub struct LiveLootSnapshot {
+    /// Base bag id -> session count (boosted variants folded into base).
+    pub counts: std::collections::HashMap<i32, u32>,
+    /// Newest-first bounded list of recent drops (capped at 100).
+    pub recent: std::collections::VecDeque<ProcessedLootDrop>,
+    /// Monotonic revision bumped on every drop or reset.
+    pub rev: u64,
+}
+
+impl LiveLootSnapshot {
+    pub const MAX_RECENT: usize = 100;
+
+    fn base_bag_id(bag: LootBagType) -> i32 {
+        match bag {
+            LootBagType::BoostedWhite => LootBagType::White,
+            LootBagType::BoostedOrange => LootBagType::Orange,
+            LootBagType::BoostedRed => LootBagType::Red,
+            LootBagType::BoostedGold => LootBagType::Gold,
+            LootBagType::BoostedEgg => LootBagType::Egg,
+            LootBagType::BoostedBlue => LootBagType::Blue,
+            LootBagType::BoostedTeal => LootBagType::Teal,
+            LootBagType::BoostedPurple => LootBagType::Purple,
+            LootBagType::BoostedPink => LootBagType::Pink,
+            LootBagType::BoostedBrown => LootBagType::Brown,
+            other => other,
+        }
+        .id()
+    }
+
+    pub fn push(&mut self, drop: ProcessedLootDrop) {
+        *self
+            .counts
+            .entry(Self::base_bag_id(drop.bag_type))
+            .or_insert(0) += 1;
+        self.recent.push_front(drop);
+        self.recent.truncate(Self::MAX_RECENT);
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub fn reset(&mut self) {
+        self.counts.clear();
+        self.recent.clear();
+        self.rev = self.rev.wrapping_add(1);
+    }
+}
+
 /// Immutable model state published by the worker as an `Arc`.
 ///
 /// Publishing builds the next snapshot outside the lock and swaps the pointer;
@@ -882,6 +881,8 @@ pub struct ModelSnapshot {
     pub live_events: Arc<LiveEventWindow>,
     /// Worker-owned Live Feed context (location, score, discovery, anchors).
     pub feed: Arc<FeedContext>,
+    /// Worker-owned lossless session Live Loot tallies & recent list.
+    pub live_loot: Arc<LiveLootSnapshot>,
 }
 
 impl ModelSnapshot {
@@ -908,11 +909,13 @@ impl ModelSnapshot {
             quests: None,
             live_events: Arc::new(LiveEventWindow::default()),
             feed: Arc::new(FeedContext::default()),
+            live_loot: Arc::new(LiveLootSnapshot::default()),
         }
     }
 
     /// Build the next immutable snapshot, reusing unchanged domain `Arc`s.
     /// `None` means "unchanged", so the previous `Arc` is cloned cheaply.
+    #[allow(clippy::too_many_arguments)]
     pub fn next(
         &self,
         view: ViewState,
@@ -927,6 +930,7 @@ impl ModelSnapshot {
         quests: Option<Arc<QuestView>>,
         live_events: Option<Arc<LiveEventWindow>>,
         feed: Option<Arc<FeedContext>>,
+        live_loot: Option<Arc<LiveLootSnapshot>>,
     ) -> Self {
         Self {
             selected_identity: self.selected_identity.clone(),
@@ -942,6 +946,7 @@ impl ModelSnapshot {
             quests: quests.or_else(|| self.quests.clone()),
             live_events: live_events.unwrap_or_else(|| self.live_events.clone()),
             feed: feed.unwrap_or_else(|| self.feed.clone()),
+            live_loot: live_loot.unwrap_or_else(|| self.live_loot.clone()),
             live_fights: Vec::new(),
         }
     }
@@ -989,6 +994,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert!(Arc::ptr_eq(&next.live_vault_data, &old_vault));
@@ -1015,10 +1021,12 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(Arc::ptr_eq(with_token.token.as_ref().unwrap(), &token));
         let reused = with_token.next(
             ViewState::new(None, None),
+            None,
             None,
             None,
             None,

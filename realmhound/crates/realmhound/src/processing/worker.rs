@@ -7,13 +7,11 @@
 //!
 //! Communication:
 //! - capture -> worker: a [`PacketReceiver`] handed in via [`ControlMsg::StartCapture`].
-//! - worker -> UI: an ordered [`UiUpdate`] channel + a shared latest-value
-//!   [`ModelSnapshot`].
+//! - worker -> UI: a shared latest-value [`ModelSnapshot`] (pointer swap).
 //! - UI -> worker: a [`ControlMsg`] channel (edits, lifecycle, shutdown).
 //! - worker -> audio: an [`AudioSender`] (audio commands are routed here, never
 //!   forwarded to the UI).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,21 +21,15 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use realmhound_core::account::AccountContext;
 use realmhound_core::capture::PacketReceiver;
-use realmhound_core::settings::{BanlistWarningMode, PartySettings, WatchlistWarningMode};
-use realmhound_core::watchlist::{PlayerStatus, Watchlist};
-use realmhound_core::{GameEvent, Settings};
+use realmhound_core::watchlist::Watchlist;
+use realmhound_core::Settings;
 
 use crate::audio::AudioSender;
-use crate::sound::SoundType;
 
 use super::chat_log::ChatLogWriter;
-use super::contract::{
-    AudioCommand, ControlMsg, LiveEventView, ModelSnapshot, PartyView, SelectedIdentity,
-    ShutdownReport, UiPayload, UiUpdate,
-};
+use super::contract::{ControlMsg, ModelSnapshot, SelectedIdentity, ShutdownReport, WorkerAction};
 use super::health::{CaptureState, HealthCounters};
 use super::processor::PacketProcessor;
-use super::ui_channel::{self, UiReceiver, UiSender};
 
 /// How long the worker blocks waiting for packets before looping to service
 /// control messages and periodic tasks.
@@ -165,8 +157,6 @@ pub struct WorkerHandle {
     control_tx: Sender<ControlMsg>,
     /// One-shot activation/cancel signal for the staged worker.
     start_tx: Sender<StartSignal>,
-    /// Worker -> UI ordered update stream (bounded, drop-oldest on overflow).
-    pub ui_rx: UiReceiver,
     /// Shared latest-value model snapshot (pointer swap, immutable).
     pub snapshot: Arc<Mutex<Arc<ModelSnapshot>>>,
     /// Always-on health counters shared with the UI.
@@ -253,7 +243,6 @@ pub fn spawn(
 
     let (control_tx, control_rx) = channel::<ControlMsg>();
     let (start_tx, start_rx) = channel::<StartSignal>();
-    let (ui_tx, ui_rx) = ui_channel::channel(ui_channel::DEFAULT_BOUND);
     let (done_tx, done_rx) = channel::<ShutdownReport>();
     let health = Arc::new(HealthCounters::new());
     let settings = processor.settings_handle();
@@ -261,6 +250,7 @@ pub fn spawn(
         account.storage_root().path().join("watchlist.txt"),
         Some(account.persistence().watchlist_detections().to_path_buf()),
     );
+    processor.set_watchlist(watchlist);
     let chat_log = ChatLogWriter::new(account.persistence().chat_logs().to_path_buf());
 
     let selected_identity =
@@ -275,14 +265,11 @@ pub fn spawn(
 
     let worker = Worker {
         processor,
-        ui_tx,
         audio_tx,
         snapshot: snapshot.clone(),
         health: health.clone(),
         chat_log,
         settings,
-        watchlist,
-        party_alert_tracker: PartyAlertTracker::default(),
         auto_callout: None,
         exalts_fetched: false,
         wake: WakeThrottle::default(),
@@ -309,6 +296,7 @@ pub fn spawn(
         pub_quest_rev: u64::MAX,
         pub_live_event_rev: u64::MAX,
         pub_feed_rev: u64::MAX,
+        pub_live_loot_rev: u64::MAX,
         #[cfg(feature = "latency-diagnostics")]
         latency: LatencyDiagnostics::default(),
     };
@@ -320,7 +308,6 @@ pub fn spawn(
     Ok(WorkerHandle {
         control_tx,
         start_tx,
-        ui_rx,
         snapshot,
         health,
         shutdown_done: done_rx,
@@ -330,7 +317,6 @@ pub fn spawn(
 
 struct Worker {
     processor: PacketProcessor,
-    ui_tx: UiSender,
     audio_tx: AudioSender,
     snapshot: Arc<Mutex<Arc<ModelSnapshot>>>,
     /// Always-on health counters shared with the UI.
@@ -339,10 +325,6 @@ struct Worker {
     chat_log: ChatLogWriter,
     /// Shared settings for worker-side side effects.
     settings: Arc<RwLock<Settings>>,
-    /// Watchlist snapshot for worker-side kick/join alerts.
-    watchlist: Watchlist,
-    /// Per-party-stay dedup state for banlist/watchlist Live Feed alerts.
-    party_alert_tracker: PartyAlertTracker,
     /// Automatic dungeon callout currently on the clipboard.
     auto_callout: Option<AutoCallout>,
     /// One-shot exalt stats fetch, triggered by the first released token.
@@ -376,6 +358,7 @@ struct Worker {
     pub_quest_rev: u64,
     pub_live_event_rev: u64,
     pub_feed_rev: u64,
+    pub_live_loot_rev: u64,
     #[cfg(feature = "latency-diagnostics")]
     latency: LatencyDiagnostics,
 }
@@ -615,10 +598,10 @@ impl Worker {
             #[cfg(feature = "latency-diagnostics")]
             let packet_count = packets.len();
 
-            // 3. Run the pipeline and dispatch the resulting updates.
+            // 3. Run the pipeline and execute worker-local side effects.
             let missions_changed = self.processor.expire_mission_cooldowns();
             let identity_changed = self.processor.tick_identity();
-            if !packets.is_empty() || capture_closed || self.processor.has_pending_updates() {
+            if !packets.is_empty() || capture_closed || self.processor.has_pending_actions() {
                 self.live_combat.pending = true;
                 // Inject queue-drop count into capture metrics.
                 if let Some(rx) = &self.receiver {
@@ -627,24 +610,21 @@ impl Worker {
 
                 #[cfg(feature = "latency-diagnostics")]
                 let process_started = Instant::now();
-                let mut updates = self.processor.process_available(packets);
+                let mut actions = self.processor.process_available(packets);
                 if capture_closed {
                     self.processor.on_capture_stop();
-                    updates.extend(self.processor.process_available(Vec::new()));
+                    actions.extend(self.processor.process_available(Vec::new()));
                 }
                 #[cfg(feature = "latency-diagnostics")]
                 {
                     segments.process = process_started.elapsed();
                 }
-                // Wake hints are paint-only: every UI update wakes the throttled
-                // UI, regardless of the active tab.
-                let mut had_ui_updates = false;
                 #[cfg(feature = "latency-diagnostics")]
                 let dispatch_started = Instant::now();
-                for update in updates {
-                    match update.payload {
-                        UiPayload::Audio(cmd) => self.audio_tx.send(cmd),
-                        UiPayload::DungeonCallout {
+                for action in actions {
+                    match action {
+                        WorkerAction::Audio(cmd) => self.audio_tx.send(cmd),
+                        WorkerAction::DungeonCallout {
                             display_name,
                             modifiers,
                             grade,
@@ -657,7 +637,7 @@ impl Worker {
                                 origin.as_ref(),
                             );
                         }
-                        UiPayload::AreaUnlock {
+                        WorkerAction::AreaUnlock {
                             title,
                             kind,
                             contributions,
@@ -680,82 +660,15 @@ impl Worker {
                                 }
                             }
                         }
-                        payload => {
-                            if let UiPayload::Chat(message) = &payload {
-                                if let Err(error) = self.chat_log.append(message) {
-                                    tracing::warn!("[CHAT] failed to write log: {error}");
-                                    self.health
-                                        .record_persistence_failure(format!("chat log: {error}"));
-                                }
+                        WorkerAction::ChatLog(message) => {
+                            if let Err(error) = self.chat_log.append(&message) {
+                                tracing::warn!("[CHAT] failed to write log: {error}");
+                                self.health
+                                    .record_persistence_failure(format!("chat log: {error}"));
                             }
-                            if let UiPayload::AccessTokenCaptured(token) = &payload {
-                                self.fetch_exalts_once(token);
-                            }
-                            if let UiPayload::Broadcast(event) = &payload {
-                                if let GameEvent::PartyActionReceived {
-                                    player_id,
-                                    action_id: 2 | 6,
-                                } = event
-                                {
-                                    self.party_alert_tracker.on_member_left_by_id(*player_id);
-                                }
-                                let party_rev = self.processor.party_rev();
-                                if party_rev != self.party_alert_tracker.last_party_rev {
-                                    let party_view = self.processor.party_view();
-                                    self.party_alert_tracker.sync_party(&party_view);
-                                }
-                                if matches!(
-                                    event,
-                                    GameEvent::PartyListReceived(_)
-                                        | GameEvent::PartyMemberJoined(_)
-                                        | GameEvent::PartyJoinRequestResponse(_)
-                                ) {
-                                    let local_leader = self.processor.party_view().is_local_leader;
-                                    let (party_settings, banlist_sound, watchlist_sound) = self
-                                        .settings
-                                        .read()
-                                        .map(|s| {
-                                            (
-                                                s.party.clone(),
-                                                s.sound.banlist_check,
-                                                s.sound.watchlist_check,
-                                            )
-                                        })
-                                        .unwrap_or_default();
-                                    let outcome = party_alerts(
-                                        &self.watchlist,
-                                        &party_settings,
-                                        &mut self.party_alert_tracker,
-                                        event,
-                                        local_leader,
-                                    );
-                                    for alert in outcome.alerts {
-                                        self.processor.record_live_event(alert);
-                                    }
-                                    if outcome.banlist_alerted && banlist_sound {
-                                        self.audio_tx
-                                            .send(AudioCommand::Play(SoundType::BanlistCheck));
-                                    }
-                                    if outcome.watchlist_alerted && watchlist_sound {
-                                        self.audio_tx
-                                            .send(AudioCommand::Play(SoundType::WatchlistCheck));
-                                    }
-                                }
-                            }
-                            had_ui_updates = true;
-                            if self
-                                .ui_tx
-                                .send(UiUpdate {
-                                    seq: update.seq,
-                                    #[cfg(feature = "latency-diagnostics")]
-                                    enqueued_at: None,
-                                    payload,
-                                })
-                                .is_err()
-                            {
-                                // UI gone; nothing more to do.
-                                return;
-                            }
+                        }
+                        WorkerAction::AccessTokenCaptured(token) => {
+                            self.fetch_exalts_once(&token);
                         }
                     }
                 }
@@ -763,8 +676,7 @@ impl Worker {
                 {
                     segments.dispatch = dispatch_started.elapsed();
                 }
-                // Scalar view state (header/status bar + generation-driven tab
-                // resyncs) is always global, so any change always wakes the UI.
+                // Only wake the UI when visible snapshot state actually changed.
                 #[cfg(feature = "latency-diagnostics")]
                 let snapshot_started = Instant::now();
                 let view_changed = self.publish_snapshot();
@@ -772,7 +684,7 @@ impl Worker {
                 {
                     segments.snapshot = snapshot_started.elapsed();
                 }
-                if had_ui_updates || view_changed {
+                if view_changed {
                     self.wake.request(&self.ctx);
                 }
             } else if missions_changed || identity_changed {
@@ -1196,7 +1108,7 @@ impl Worker {
                 self.next_maintenance.get_or_insert_with(Instant::now);
             }
             ControlMsg::SetWatchlist(watchlist) => {
-                self.watchlist = watchlist;
+                self.processor.set_watchlist(watchlist);
             }
             ControlMsg::SetLiveDemand(demand) => {
                 self.wake.set_demand(demand);
@@ -1337,11 +1249,9 @@ impl Worker {
         self.last_health_log = Instant::now();
         let counters = self.health.snapshot(0, 0);
         tracing::info!(
-            "[HEALTH][WORKER] ui_backlog={} ui_drops={} capture={} persistence_failures={} \
+            "[HEALTH][WORKER] capture={} persistence_failures={} \
              live_window_events={} live_window_evictions={} audio_stale_drops={} \
              audio_full_drops={}",
-            self.ui_tx.len(),
-            self.ui_tx.dropped(),
             counters.capture.label(),
             counters.persistence_failures,
             self.processor.live_event_window().events.len(),
@@ -1379,6 +1289,8 @@ impl Worker {
         let live_events_changed = live_event_rev != self.pub_live_event_rev;
         let feed_rev = view.feed_rev;
         let feed_changed = feed_rev != self.pub_feed_rev;
+        let live_loot_rev = view.live_loot_rev;
+        let live_loot_changed = live_loot_rev != self.pub_live_loot_rev;
         let view_changed = self.pub_view.as_ref() != Some(&view);
 
         let lock_started = Instant::now();
@@ -1423,6 +1335,7 @@ impl Worker {
             .flatten();
         let live_events = live_events_changed.then(|| Arc::new(self.processor.live_event_window()));
         let feed = feed_changed.then(|| Arc::new(self.processor.feed_context()));
+        let live_loot = live_loot_changed.then(|| Arc::new(self.processor.live_loot_snapshot()));
         let next = previous
             .next(
                 view.clone(),
@@ -1437,6 +1350,7 @@ impl Worker {
                 quests,
                 live_events,
                 feed,
+                live_loot,
             )
             .with_live_fights(live_fights);
         let lock_started = Instant::now();
@@ -1459,165 +1373,10 @@ impl Worker {
         self.pub_quest_rev = quest_rev;
         self.pub_live_event_rev = live_event_rev;
         self.pub_feed_rev = feed_rev;
+        self.pub_live_loot_rev = live_loot_rev;
         self.pub_view = Some(view);
         view_changed || live_combat_changed
     }
-}
-
-/// Tracks players already warned in the current party stay for "Only once" mode.
-#[derive(Default)]
-struct PartyAlertTracker {
-    last_party_rev: u64,
-    party_id: Option<i32>,
-    member_names: HashMap<i16, String>,
-    alerted_banned: HashSet<String>,
-    alerted_watched: HashSet<String>,
-}
-
-impl PartyAlertTracker {
-    fn clear(&mut self) {
-        self.party_id = None;
-        self.member_names.clear();
-        self.alerted_banned.clear();
-        self.alerted_watched.clear();
-    }
-
-    fn on_member_left_by_id(&mut self, player_id: i16) {
-        if let Some(name) = self.member_names.remove(&player_id) {
-            self.alerted_banned.remove(&name);
-            self.alerted_watched.remove(&name);
-        }
-    }
-
-    fn sync_party(&mut self, party: &PartyView) {
-        self.last_party_rev = party.rev;
-        if party.members.is_empty() && party.party_id == 0 {
-            self.clear();
-            return;
-        }
-        if party.party_id != 0 && self.party_id != Some(party.party_id) {
-            self.party_id = Some(party.party_id);
-            self.member_names.clear();
-            self.alerted_banned.clear();
-            self.alerted_watched.clear();
-        }
-        self.member_names.clear();
-        for m in &party.members {
-            self.member_names.insert(m.player_id, m.name.clone());
-        }
-        let current: HashSet<&str> = party.members.iter().map(|m| m.name.as_str()).collect();
-        self.alerted_banned.retain(|n| current.contains(n.as_str()));
-        self.alerted_watched
-            .retain(|n| current.contains(n.as_str()));
-    }
-}
-
-#[derive(Default)]
-struct PartyAlertOutcome {
-    alerts: Vec<LiveEventView>,
-    banlist_alerted: bool,
-    watchlist_alerted: bool,
-}
-
-/// Banlist and watchlist alerts carried by a party event.
-fn party_alerts(
-    watchlist: &Watchlist,
-    party_settings: &PartySettings,
-    tracker: &mut PartyAlertTracker,
-    event: &GameEvent,
-    local_leader: bool,
-) -> PartyAlertOutcome {
-    let mut outcome = PartyAlertOutcome::default();
-    if !party_settings.mod_tools {
-        return outcome;
-    }
-
-    let check_member =
-        |name: &str, tracker: &mut PartyAlertTracker, out: &mut PartyAlertOutcome| match watchlist
-            .check_player(name)
-        {
-            PlayerStatus::Banned => match party_settings.banlist_warning {
-                BanlistWarningMode::Off => {}
-                BanlistWarningMode::OnEveryPortalChange => {
-                    tracker.alerted_banned.insert(name.to_string());
-                    out.alerts.push(LiveEventView::KickAlert {
-                        name: name.to_string(),
-                    });
-                    out.banlist_alerted = true;
-                }
-                BanlistWarningMode::OnlyOnce => {
-                    if tracker.alerted_banned.insert(name.to_string()) {
-                        out.alerts.push(LiveEventView::KickAlert {
-                            name: name.to_string(),
-                        });
-                        out.banlist_alerted = true;
-                    }
-                }
-            },
-            PlayerStatus::Watched => match party_settings.watchlist_warning {
-                WatchlistWarningMode::Off => {}
-                WatchlistWarningMode::OnlyOnce => {
-                    if tracker.alerted_watched.insert(name.to_string()) {
-                        out.alerts.push(LiveEventView::WatchAlert {
-                            name: name.to_string(),
-                        });
-                        out.watchlist_alerted = true;
-                    }
-                }
-            },
-            PlayerStatus::Normal => {}
-        };
-
-    match event {
-        GameEvent::PartyListReceived(info) => {
-            if info.party_id != 0 && tracker.party_id != Some(info.party_id) {
-                tracker.party_id = Some(info.party_id);
-                tracker.member_names.clear();
-                tracker.alerted_banned.clear();
-                tracker.alerted_watched.clear();
-            }
-            tracker.member_names.clear();
-            for p in &info.party_players {
-                tracker.member_names.insert(p.id, p.name.clone());
-            }
-            let current: HashSet<&str> =
-                info.party_players.iter().map(|p| p.name.as_str()).collect();
-            tracker
-                .alerted_banned
-                .retain(|n| current.contains(n.as_str()));
-            tracker
-                .alerted_watched
-                .retain(|n| current.contains(n.as_str()));
-            for player in &info.party_players {
-                check_member(&player.name, tracker, &mut outcome);
-            }
-        }
-        GameEvent::PartyMemberJoined(member) => {
-            tracker
-                .member_names
-                .insert(member.player_id, member.name.clone());
-            check_member(&member.name, tracker, &mut outcome);
-        }
-        GameEvent::PartyJoinRequestResponse(response) if local_leader && response.state == 1 => {
-            match watchlist.check_player(&response.player_name) {
-                PlayerStatus::Banned if party_settings.banlist_warning.is_enabled() => {
-                    outcome.alerts.push(LiveEventView::JoinRequestAlert {
-                        name: response.player_name.clone(),
-                    });
-                    outcome.banlist_alerted = true;
-                }
-                PlayerStatus::Watched if party_settings.watchlist_warning.is_enabled() => {
-                    outcome.alerts.push(LiveEventView::WatchJoinRequestAlert {
-                        name: response.player_name.clone(),
-                    });
-                    outcome.watchlist_alerted = true;
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-    outcome
 }
 
 /// Build the automatic dungeon callout, if one should be copied.
@@ -1700,7 +1459,12 @@ fn build_auto_callout(
 
 #[cfg(test)]
 mod tests {
+    use super::super::contract::LiveEventView;
+    use super::super::party_alerts::{party_alerts, PartyAlertTracker};
     use super::*;
+    use realmhound_core::settings::{BanlistWarningMode, PartySettings, WatchlistWarningMode};
+    use realmhound_core::watchlist::PlayerStatus;
+    use realmhound_core::GameEvent;
 
     #[test]
     fn party_alerts_follow_the_worker_watchlist() {
@@ -2344,18 +2108,14 @@ mod staging_tests {
             None,
         )
         .with_live_fights(vec![held.clone()]);
-        let (ui_tx, _ui_rx) = ui_channel::channel(ui_channel::DEFAULT_BOUND);
         let mut worker = Worker {
             settings: processor.settings_handle(),
             pub_view: Some(processor.view_state()),
             processor,
-            ui_tx,
             audio_tx: AudioSender::disconnected(),
             snapshot: Arc::new(Mutex::new(Arc::new(snapshot))),
             health: Arc::new(HealthCounters::new()),
             chat_log: ChatLogWriter::new(account.persistence().chat_logs().to_path_buf()),
-            watchlist: Watchlist::new(),
-            party_alert_tracker: PartyAlertTracker::default(),
             auto_callout: None,
             exalts_fetched: false,
             wake: WakeThrottle::default(),
@@ -2386,6 +2146,7 @@ mod staging_tests {
             pub_quest_rev: u64::MAX,
             pub_live_event_rev: u64::MAX,
             pub_feed_rev: u64::MAX,
+            pub_live_loot_rev: u64::MAX,
             #[cfg(feature = "latency-diagnostics")]
             latency: LatencyDiagnostics::default(),
         };

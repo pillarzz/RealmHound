@@ -35,7 +35,7 @@ use crate::processing::contract::relaunch_preflight;
 use crate::processing::health::CaptureState;
 use crate::processing::{
     spawn_worker, AccountOperationScope, AudioCommand, ControlMsg, HealthMonitor, PacketProcessor,
-    UiPayload, UiUpdate, ViewState, WorkerHandle,
+    ViewState, WorkerHandle,
 };
 use crate::rendering::{EmbeddedIcon, SpriteRenderer};
 use crate::sound::{custom_sounds_dir, SoundType};
@@ -60,8 +60,6 @@ use realmhound_core::{
 };
 use std::fs;
 use std::sync::{Arc, RwLock};
-#[cfg(feature = "latency-diagnostics")]
-use std::time::Duration;
 use std::time::Instant;
 
 // MainAccountStatus is now in realmhound_core::session
@@ -655,9 +653,10 @@ fn run_count_field(ui: &mut egui::Ui, value: &mut u32) -> bool {
 #[derive(PartialEq)]
 struct TaskbarCacheSig {
     mission_gen: u64,
-    account_revision: u64,
+    inventory_revision: u64,
     quests_revision: u64,
     live_char_id: Option<i32>,
+    current_char: Option<(i32, i32, u32, u32, bool, bool, [i32; 4])>,
     hidden_missions: std::collections::HashSet<i64>,
     taskbar: realmhound_core::settings::TaskbarSettings,
 }
@@ -809,6 +808,9 @@ pub struct RealmHoundApp {
     owned_live_event_rev: u64,
     owned_live_event_seq: u64,
     owned_feed_rev: u64,
+    owned_combat_history_rev: u64,
+    owned_loot_history_rev: u64,
+    owned_live_loot_rev: u64,
     owned_feed_seq: u64,
     /// Handle to the packet-processing worker thread (owns the model: session,
     /// reassembler, router, loot tracker, account/vault data).
@@ -825,8 +827,6 @@ pub struct RealmHoundApp {
     audio_tx: AudioSender,
     /// Always-on UI pipeline health (frame gap, drains, queue, capture).
     health: HealthMonitor,
-    #[cfg(feature = "latency-diagnostics")]
-    latency_last_ui_warn: Option<Instant>,
     /// Shared snapshot of the worker model, refreshed via zero-copy `Arc::clone`.
     account_data: Arc<AccountData>,
     /// Shared snapshot of live vault data.
@@ -912,6 +912,8 @@ pub struct RealmHoundApp {
     /// Monotonic revision bumped whenever `account_data` is re-cloned. Exposed as
     /// `PanelContext::account_epoch` for use as a memo key.
     account_data_revision: u64,
+    owned_inventory_epoch: (u64, u64),
+    inventory_revision: u64,
     /// Owned-snapshot epoch: last vault_view_gen cloned into `live_vault_data`.
     owned_vault_gen: u64,
     /// Owned snapshot of the seasonal mission tracker view.
@@ -1220,7 +1222,8 @@ impl RealmHoundApp {
             seasonal: account_data.seasonal_vault.clone(),
         };
 
-        let mut characters_panel = CharactersPanel::with_cache(account_data.characters.clone());
+        let mut characters_panel =
+            CharactersPanel::with_account_data(Arc::new(account_data.clone()));
         if let Ok(s) = settings.read() {
             characters_panel.apply_settings(&s.characters);
         }
@@ -1366,6 +1369,9 @@ impl RealmHoundApp {
             owned_live_event_rev: 0,
             owned_live_event_seq: 0,
             owned_feed_rev: 0,
+            owned_combat_history_rev: 0,
+            owned_loot_history_rev: 0,
+            owned_live_loot_rev: 0,
             owned_feed_seq: 0,
             worker,
             overlays,
@@ -1373,8 +1379,6 @@ impl RealmHoundApp {
             health,
             audio,
             audio_tx,
-            #[cfg(feature = "latency-diagnostics")]
-            latency_last_ui_warn: None,
             account_data: init_account,
             live_vault_data: init_vault,
             live_char_id: init_live_char,
@@ -1415,6 +1419,8 @@ impl RealmHoundApp {
             last_vault_view_gen: u64::MAX,                        // Force initial sync
             owned_account_epoch: (u64::MAX, u64::MAX),
             account_data_revision: 0,
+            owned_inventory_epoch: (u64::MAX, u64::MAX),
+            inventory_revision: 0,
             owned_vault_gen: u64::MAX,
             mission_view: crate::processing::MissionView::default(),
             owned_mission_gen: 0,
@@ -1734,141 +1740,17 @@ impl RealmHoundApp {
         std::process::exit(1);
     }
 
-    /// Drain pending worker [`UiUpdate`]s and apply them to the UI panels.
-    ///
-    /// Returns `true` if the per-frame cap was hit (more may remain), so the
-    /// caller can request another repaint to keep draining.
-    fn drain_ui_updates(&mut self, _ctx: &egui::Context) -> bool {
+    /// Record UI frame cadence in the always-on health monitor.
+    fn record_ui_frame_health(&mut self, ctx: &egui::Context) {
         let frame_started = Instant::now();
-        #[cfg(feature = "latency-diagnostics")]
-        let mut oldest_wait = Duration::ZERO;
-
-        // Take a bounded number per frame to avoid stalling the UI if a huge
-        // backlog arrives; the rest are applied next frame.
-        let mut applied = 0usize;
-        while applied < 4096 {
-            match self.worker.ui_rx.try_recv() {
-                Some(update) => {
-                    #[cfg(feature = "latency-diagnostics")]
-                    if let Some(enqueued_at) = update.enqueued_at {
-                        oldest_wait = oldest_wait.max(frame_started.duration_since(enqueued_at));
-                    }
-                    self.apply_update(update);
-                    applied += 1;
-                }
-                None => break,
-            }
-        }
-        let queue_depth = self.worker.ui_rx.len();
-        let queue_drops = self.worker.ui_rx.dropped();
-        let summary = self.health.record_frame(
-            frame_started,
-            applied,
-            applied == 4096,
-            queue_depth,
-            queue_drops,
-        );
-        #[cfg(feature = "latency-diagnostics")]
-        if oldest_wait >= Duration::from_millis(500)
-            && self
-                .latency_last_ui_warn
-                .is_none_or(|last| frame_started.duration_since(last) >= Duration::from_secs(2))
-        {
-            self.latency_last_ui_warn = Some(frame_started);
-            let (focused, minimized) = _ctx.input(|input| {
-                (
-                    input.viewport().focused.unwrap_or(false),
-                    input.viewport().minimized,
-                )
-            });
-            let minimized = minimized
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            tracing::warn!(
-                "[LATENCY][UI] oldest_queued_ms={} queue_remaining={} frame_gap_ms={} \
-                 active_tab={} viewport_focused={} viewport_minimized={}",
-                oldest_wait.as_millis(),
-                queue_depth,
-                self.health.last_frame_gap().as_millis(),
-                self.active_tab.name(),
-                focused,
-                minimized
-            );
-        }
-        if let Some(summary) = summary {
-            let (focused, minimized) = _ctx.input(|input| {
+        if let Some(summary) = self.health.record_frame(frame_started, 0, false, 0, 0) {
+            let (focused, minimized) = ctx.input(|input| {
                 (
                     input.viewport().focused.unwrap_or(false),
                     input.viewport().minimized,
                 )
             });
             summary.emit(self.active_tab.name(), focused, minimized);
-        }
-        applied == 4096
-    }
-
-    /// Apply a single processor [`UiUpdate`] to the UI panels.
-    fn apply_update(&mut self, update: UiUpdate) {
-        match update.payload {
-            UiPayload::DungeonCallout { .. } => {}
-            UiPayload::Broadcast(_) => {
-                // Every state-bearing panel is driven by the snapshot.
-            }
-            UiPayload::Chat(_) => {
-                // Chat is written worker-side; DMs come from the live-event window.
-            }
-            UiPayload::BossCall { .. } | UiPayload::KeyperEvent { .. } => {
-                // The worker's live-event window drives these feed entries.
-            }
-            UiPayload::OryxLagWarning => {
-                // The worker's live-event window drives the warning entry.
-            }
-            UiPayload::CombatHistoryChanged => {
-                self.combat_panel.invalidate_cards();
-            }
-            UiPayload::PushLoot(drop) => {
-                // The worker's live-event window drives the feed entry; the loot
-                // overlay tally and history view still consume the drop here.
-                self.overlays.push_live_loot(&drop);
-                self.loot_panel.mark_history_dirty();
-            }
-            UiPayload::LootBatchAdded => {
-                self.loot_panel.invalidate_autocomplete_cache();
-                self.loot_panel.mark_history_dirty();
-            }
-            UiPayload::KeyPop { .. } | UiPayload::AreaUnlock { .. } => {
-                // The worker's live-event window drives these feed entries.
-            }
-            UiPayload::UpdateVaultPetSlot {
-                pet_instance_id,
-                seasonal,
-                slot,
-                item_id,
-                stack_count,
-            } => {
-                self.vault_panel.update_pet_inventory_slot(
-                    pet_instance_id,
-                    seasonal,
-                    slot,
-                    item_id,
-                    stack_count,
-                );
-            }
-            UiPayload::SetVaultActivePet {
-                char_id,
-                instance_id,
-            } => {
-                self.vault_panel.set_active_pet(char_id, instance_id);
-            }
-            UiPayload::AccessTokenCaptured(_) => {
-                // Token value, capture time and binding come from the snapshot;
-                // this update is only the wake hint. Tokens are never persisted.
-            }
-            UiPayload::Audio(cmd) => {
-                // The worker routes audio directly to the audio thread, so this
-                // arm is normally unreachable; forward as a safety net.
-                self.audio_tx.send(cmd);
-            }
         }
     }
 
@@ -1912,6 +1794,26 @@ impl RealmHoundApp {
             self.account_data = Arc::clone(&snap.account_data);
             self.owned_account_epoch = epoch;
             self.account_data_revision = self.account_data_revision.wrapping_add(1);
+            self.vault_panel
+                .sync_pets_from_account_data(&self.account_data.characters);
+        }
+        let inv_epoch = (snap.view.inventory_gen, snap.view.vault_view_gen);
+        if inv_epoch != self.owned_inventory_epoch {
+            self.owned_inventory_epoch = inv_epoch;
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+        }
+        if snap.view.combat_history_rev != self.owned_combat_history_rev {
+            self.owned_combat_history_rev = snap.view.combat_history_rev;
+            self.combat_panel.invalidate_cards();
+        }
+        if snap.view.loot_history_rev != self.owned_loot_history_rev {
+            self.owned_loot_history_rev = snap.view.loot_history_rev;
+            self.loot_panel.invalidate_autocomplete_cache();
+            self.loot_panel.mark_history_dirty();
+        }
+        if snap.view.live_loot_rev != self.owned_live_loot_rev {
+            self.owned_live_loot_rev = snap.view.live_loot_rev;
+            self.overlays.sync_live_loot(&snap.live_loot);
         }
         if snap.view.vault_view_gen != self.owned_vault_gen {
             self.live_vault_data = Arc::clone(&snap.live_vault_data);
@@ -1981,9 +1883,15 @@ impl RealmHoundApp {
             merged.sort_by_key(|(seq, is_live, index)| (*seq, *is_live, *index));
             for (_, is_live, index) in merged {
                 if is_live {
-                    self.owned_live_event_seq = snap.live_events.events[index].seq;
-                    self.live_feed_panel
-                        .apply_live_event(&snap.live_events.events[index]);
+                    let entry = &snap.live_events.events[index];
+                    self.owned_live_event_seq = entry.seq;
+                    if matches!(
+                        entry.event,
+                        crate::processing::contract::LiveEventView::Loot(_)
+                    ) {
+                        self.loot_panel.mark_history_dirty();
+                    }
+                    self.live_feed_panel.apply_live_event(entry);
                 } else {
                     let entry = &snap.feed.events[index];
                     if entry.seq > self.owned_feed_seq {
@@ -8596,7 +8504,7 @@ impl RealmHoundApp {
         // its chest reward sprite as a claimable cue (mirrors the Missions gift).
         let quest_chest: Option<i32> = if tab == ActiveTab::Quests {
             self.quest_panel
-                .claimable_chest_icon(&self.account_data, self.account_data_revision)
+                .claimable_chest_icon(&self.account_data, self.inventory_revision)
         } else {
             None
         };
@@ -9228,16 +9136,35 @@ impl RealmHoundApp {
         // data, account/mark counts, the quest list/display state, the live
         // character, or Taskbar settings. Otherwise reuse the cache so the row
         // and its tooltips are not reprojected on every (hover-driven) repaint.
+        let current_char_sig = self.live_char_id.and_then(|id| {
+            let c = self.account_data.characters.find_character(id)?;
+            let mut eq = [-1i32; 4];
+            for (i, item) in c.equipment.iter().take(4).enumerate() {
+                eq[i] = item.item_id;
+            }
+            Some((
+                c.skin,
+                c.class_id as i32,
+                c.tex1,
+                c.tex2,
+                c.seasonal,
+                c.crucible_active,
+                eq,
+            ))
+        });
         let sig = TaskbarCacheSig {
             mission_gen: self.owned_mission_gen,
-            account_revision: self.account_data_revision,
+            inventory_revision: self.inventory_revision,
             quests_revision: self.quest_panel.quests_revision(),
             live_char_id: self.live_char_id,
+            current_char: current_char_sig,
             hidden_missions: self.missions_panel.hidden_mission_ids().clone(),
             taskbar: taskbar.clone(),
         };
         if self.taskbar_cache_sig.as_ref() != Some(&sig) {
-            let quest_tasks = self.quest_panel.taskbar_quest_tasks(&self.account_data);
+            let quest_tasks = self
+                .quest_panel
+                .taskbar_quest_tasks(&self.account_data, self.inventory_revision);
             let current_char =
                 crate::panels::missions::current_char_from(&self.account_data, self.live_char_id);
             self.taskbar_items_cache = crate::panels::taskbar::build_taskbar_items(
@@ -9904,15 +9831,19 @@ impl RealmHoundApp {
                 return;
             }
         };
-        let Some(data) = self.characters_panel.current_char_widget(id, is_live) else {
+        let Some(chip) = self.characters_panel.current_char_chip(id) else {
             Self::widget_chip(ui, bg, border, "Character", label_color, "—", value_color)
                 .hover_tip("Character data not loaded. Press Refresh.");
             return;
         };
 
-        let seasonal = data.bonus.seasonal;
-        let crucible = data.bonus.crucible_active;
-        let blood_ritual = data.bonus.blood_ritual_active;
+        let sprite_id = chip.sprite_id;
+        let tex1 = chip.tex1;
+        let tex2 = chip.tex2;
+        let label = chip.label.into_owned();
+        let seasonal = chip.seasonal;
+        let crucible = chip.crucible;
+        let blood_ritual = chip.blood_ritual;
         let resp = egui::Frame::NONE
             .fill(bg)
             .stroke(egui::Stroke::new(1.0_f32, border))
@@ -9931,25 +9862,16 @@ impl RealmHoundApp {
                         }
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        if !self.sprite_renderer.draw_dyed_outlined_character_sprite(
-                            ui,
-                            data.sprite_id,
-                            rect,
-                            6,
-                            data.tex1,
-                            data.tex2,
-                        ) {
+                        if !self
+                            .sprite_renderer
+                            .draw_dyed_outlined_character_sprite(ui, sprite_id, rect, 6, tex1, tex2)
+                        {
                             self.sprite_renderer
-                                .draw_sprite_in_rect(ui, data.sprite_id, rect);
+                                .draw_sprite_in_rect(ui, sprite_id, rect);
                         }
                         // Bright white label when live, dimmed default when stale.
                         let lbl_color = if is_live { Color32::WHITE } else { label_color };
-                        ui.label(
-                            RichText::new(&data.label)
-                                .size(12.0)
-                                .strong()
-                                .color(lbl_color),
-                        );
+                        ui.label(RichText::new(&label).size(12.0).strong().color(lbl_color));
                         // Seasonal (green) / Crucible (red) markers.
                         if seasonal {
                             let (r, _) =
@@ -9985,27 +9907,34 @@ impl RealmHoundApp {
             })
             .response;
 
-        let derived = data.derived;
-        let bonus = data.bonus;
-        let maxed = data.maxed;
-        let identity = data.identity;
-        let show_breakdown = self.characters_panel.stats_show_breakdown();
-        let (td, td_text) = self.characters_panel.target_def_fields_mut();
+        // Compute derived_stats / decode_pcstats / dead_fame_total lazily only
+        // when the hover popup is actually open (memoized across hover frames).
+        let char_view_gen = self.view_state.char_view_gen;
+        let chars_panel = &mut self.characters_panel;
         let sr = &mut self.sprite_renderer;
         resp.on_hover_ui(|ui| {
+            let Some(data) = chars_panel.current_char_hover(id, is_live, char_view_gen) else {
+                return;
+            };
+            if data.bonus.account_dust_boost.is_some() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            let show_breakdown = chars_panel.stats_show_breakdown();
+            let (td, td_text) = chars_panel.target_def_fields_mut();
             ui.set_max_width(320.0);
             crate::panels::derived_stats::render_readout(
                 ui,
                 sr,
-                &derived,
+                &data.derived,
                 td,
                 td_text,
-                &maxed,
-                &bonus,
+                &data.maxed,
+                &data.bonus,
                 false,
                 false,
                 show_breakdown,
-                Some(&identity),
+                Some(&data.identity),
             );
         });
     }
@@ -10778,21 +10707,18 @@ impl RealmHoundApp {
         );
 
         // Resync stateful panels from the App-owned snapshots when their
-        // generation counters change (avoids cloning every frame).
+        // generation counters change (zero-copy Arc::clone).
         let char_view_gen = self.view_state.char_view_gen;
+        let inventory_gen = self.view_state.inventory_gen;
+        let unlocks_gen = self.view_state.unlocks_gen;
         let vault_view_gen = self.view_state.vault_view_gen;
-        let account_generation = self.view_state.account_generation;
 
-        // Characters mirror: refresh from the canonical cache on change. Not
-        // gated on the active tab -- the Current-Character widget lives in the
-        // Widget Bar (visible on every tab) and needs live gear/stat updates
-        // regardless of which tab is open. The generation-counter guard already
-        // prevents cloning on unchanged frames.
+        // Characters mirror: zero-copy Arc::clone from the canonical snapshot.
         if char_view_gen != self.last_char_view_gen {
             self.last_char_view_gen = char_view_gen;
             let live_char_id = self.live_char_id;
             self.characters_panel
-                .sync_from(&self.account_data.characters, live_char_id);
+                .sync_from_account(Arc::clone(&self.account_data), live_char_id);
         }
         // Loot-boost seconds ride outside the character-cache generation (they
         // change every tick). Observe the live value each frame, attributing it
@@ -10805,18 +10731,17 @@ impl RealmHoundApp {
             self.view_state.map_pauses_boost_timers,
         );
 
-        // Vault live-vault data: resync on change.
+        // Vault live-vault data: zero-copy Arc::clone on change.
         if vault_view_gen != self.last_vault_view_gen {
             self.last_vault_view_gen = vault_view_gen;
             self.vault_panel
-                .set_live_vault_data((*self.live_vault_data).clone());
+                .set_live_vault_data(Arc::clone(&self.live_vault_data));
         }
 
-        // Sync shared AccountData to treasury panel when tab is active and epoch changed.
-        // Zero-copy Arc::clone; TreasuryPanel checks its inventory fingerprint so
-        // fame/stat-only ticks do not trigger an aggregator rebuild.
+        // Sync shared AccountData to treasury panel when tab is active and
+        // inventory/vault changed (ignores fame/stat/dust ticks).
         if self.active_tab == ActiveTab::Treasury {
-            let treasury_epoch = (account_generation, char_view_gen, vault_view_gen);
+            let treasury_epoch = (inventory_gen, vault_view_gen, 0);
             if treasury_epoch != self.treasury_cache_epoch {
                 self.treasury_cache_epoch = treasury_epoch;
                 self.treasury_panel
@@ -10824,12 +10749,14 @@ impl RealmHoundApp {
             }
         }
 
-        // Build shared context for panel rendering (zero-copy borrow of custom_labels)
-        let owned_rarities_epoch = (account_generation, char_view_gen, vault_view_gen);
+        // Build shared context for panel rendering (zero-copy borrow of custom_labels).
+        // Key owned_rarities on inventory_gen/vault_view_gen and owned_unlocks on
+        // unlocks_gen so fame/stat/dust ticks never trigger full-account rebuilds.
+        let owned_rarities_epoch = (inventory_gen, vault_view_gen, 0);
         self.sprite_renderer
             .update_owned_rarities(&self.account_data, owned_rarities_epoch);
         self.sprite_renderer
-            .update_owned_unlocks(&self.account_data);
+            .update_owned_unlocks_with_gen(&self.account_data, unlocks_gen);
 
         let api_refresh_allowed = self.client_relaunched_today();
         let mut ctx = PanelContext {
@@ -10840,7 +10767,7 @@ impl RealmHoundApp {
             loot_database: self.loot_reader.as_ref(),
             combat_database: self.combat_reader.as_ref(),
             account_data: &self.account_data,
-            account_epoch: self.account_data_revision,
+            account_epoch: self.inventory_revision,
             shadcn: &shadcn,
             client_launch_unix: self.client_launch_unix,
             account_verified: self.view_state.account_verified,
@@ -11028,10 +10955,7 @@ impl RealmHoundApp {
 
     /// Render the status bar.
     fn render_status_bar(&mut self, ui: &mut egui::Ui) {
-        let health = self
-            .health
-            .counters()
-            .snapshot(self.worker.ui_rx.len(), self.worker.ui_rx.dropped());
+        let health = self.health.counters().snapshot(0, 0);
         ui.horizontal(|ui| {
             // The party leader crown and party status indicator are part of the
             // moderation tools, so they only appear when those are enabled.
@@ -11199,15 +11123,6 @@ impl RealmHoundApp {
                 }
             });
 
-            // Surface UI-update-channel overflow as an anomaly
-            let dropped = self.worker.ui_rx.dropped();
-            if dropped > 0 {
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(format!("[!] Dropped {} updates", dropped))
-                        .color(egui::Color32::from_rgb(255, 100, 100)),
-                );
-            }
             if health.persistence_failures > 0 {
                 ui.separator();
                 ui.label(
@@ -11318,10 +11233,8 @@ impl eframe::App for RealmHoundApp {
         // Poll the capture manager for the auto-detected interface name.
         self.capture.poll_detected_interface();
 
-        // Drain worker UI updates and refresh the App-owned model snapshots.
-        if self.drain_ui_updates(ctx) {
-            ctx.request_repaint();
-        }
+        // Record UI frame health and refresh the App-owned model snapshots.
+        self.record_ui_frame_health(ctx);
         self.refresh_snapshot();
 
         // Account data is never auto-refreshed on launch: any unsolicited API
@@ -11350,6 +11263,22 @@ impl eframe::App for RealmHoundApp {
             &self.live_fights,
             self.main_connection,
         );
+        if self.overlays.take_live_loot_reset() {
+            self.worker.send_control(ControlMsg::ResetLiveLoot);
+        }
+
+        // Poll in-flight API refreshes even while minimized so a completed
+        // Refresh is never left sitting in its channel until restore.
+        if let Some(data) = self.characters_panel.check_api_result() {
+            let scope = AccountOperationScope {
+                account_key: self.account.account_key(),
+                expected_account_id: self.account.account_id().clone(),
+                generation: self.account_op_generations.next_character(),
+            };
+            self.worker
+                .send_control(ControlMsg::ApplyApiAccountData(data, scope));
+        }
+        self.vault_panel.check_api_result();
 
         // Update checker (runs on startup and every 2 hours)
         self.poll_compat_sweep();
@@ -11358,98 +11287,103 @@ impl eframe::App for RealmHoundApp {
         // Clear season/battlepass end dates once their reset instant passes.
         self.expire_due_season_resets();
 
-        // Check if any modal is open
-        let modal_open = self.modals.any_blocking_open() || self.update_panel.is_details_open();
+        let main_minimized = ctx.input(|input| input.viewport().minimized == Some(true));
 
-        // Bottom status bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            if modal_open {
-                ui.disable();
+        if !main_minimized {
+            // Check if any modal is open
+            let modal_open = self.modals.any_blocking_open() || self.update_panel.is_details_open();
+
+            // Bottom status bar
+            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                ui.add_space(2.0);
+                if modal_open {
+                    ui.disable();
+                }
+                self.render_status_bar(ui);
+                ui.add_space(2.0);
+            });
+
+            // Main content - disable interaction when modal is open
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
+                self.render_content(ui);
+            });
+
+            if let Some(watchlist) = self.party_panel.take_watchlist_update() {
+                self.worker
+                    .send_control(ControlMsg::SetWatchlist(watchlist));
             }
-            self.render_status_bar(ui);
-            ui.add_space(2.0);
-        });
-
-        // Main content - disable interaction when modal is open
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if modal_open {
-                ui.disable();
-            }
-            self.render_content(ui);
-        });
-
-        if let Some(watchlist) = self.party_panel.take_watchlist_update() {
-            self.worker
-                .send_control(ControlMsg::SetWatchlist(watchlist));
         }
 
         // A minimized window never paints, so stop the worker waking it, unless
         // an attached overlay still needs updates to prepare or paint itself.
-        let live_demand =
-            ctx.input(|input| input.viewport().minimized != Some(true)) || overlays_active;
+        let live_demand = !main_minimized || overlays_active;
         if self.live_demand != Some(live_demand) {
             self.live_demand = Some(live_demand);
             self.worker
                 .send_control(ControlMsg::SetLiveDemand(live_demand));
         }
 
-        // About window (modal)
-        if self.modals.show_about {
-            self.render_about_window(ctx);
-        }
-
-        // Settings modal
-        if self.modals.show_settings {
-            self.render_settings_modal(ctx);
-        }
-
-        // Update details window (modal)
-        self.update_panel.render_details_window(
-            ctx,
-            &self.update_checker,
-            &self.self_updater,
-            &self.shadcn,
-        );
-        if self.update_panel.take_relaunch_request() {
-            self.pending_relaunch = Some(RelaunchReason::Updated);
-        }
-
-        // Capture startup failures are shown once and remain in the status bar
-        // after dismissal, so a helper problem is never silent.
-        if let Some(error) = self.capture_start_error.clone() {
-            let mut open = true;
-            egui::Window::new("Capture problem")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(255, 200, 100)));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Retry").clicked() {
-                            self.capture_start_error = None;
-                            self.capture.refresh_interfaces();
-                            self.start_capture();
-                        }
-                        if ui.button("Dismiss").clicked() {
-                            self.capture_start_error = None;
-                        }
-                    });
-                });
-            if !open {
-                self.capture_start_error = None;
+        if !main_minimized {
+            // About window (modal)
+            if self.modals.show_about {
+                self.render_about_window(ctx);
             }
-        }
 
-        // Changelog window (modal)
-        if self.modals.show_changelog {
-            self.render_changelog_window(ctx);
-        }
+            // Settings modal
+            if self.modals.show_settings {
+                self.render_settings_modal(ctx);
+            }
 
-        // Exit confirmation dialog (modal)
-        if self.modals.show_exit_confirm {
-            self.render_exit_confirm(ctx);
+            // Update details window (modal)
+            self.update_panel.render_details_window(
+                ctx,
+                &self.update_checker,
+                &self.self_updater,
+                &self.shadcn,
+            );
+            if self.update_panel.take_relaunch_request() {
+                self.pending_relaunch = Some(RelaunchReason::Updated);
+            }
+
+            // Capture startup failures are shown once and remain in the status bar
+            // after dismissal, so a helper problem is never silent.
+            if let Some(error) = self.capture_start_error.clone() {
+                let mut open = true;
+                egui::Window::new("Capture problem")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(error).color(Color32::from_rgb(255, 200, 100)));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry").clicked() {
+                                self.capture_start_error = None;
+                                self.capture.refresh_interfaces();
+                                self.start_capture();
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                self.capture_start_error = None;
+                            }
+                        });
+                    });
+                if !open {
+                    self.capture_start_error = None;
+                }
+            }
+
+            // Changelog window (modal)
+            if self.modals.show_changelog {
+                self.render_changelog_window(ctx);
+            }
+
+            // Exit confirmation dialog (modal)
+            if self.modals.show_exit_confirm {
+                self.render_exit_confirm(ctx);
+            }
         }
 
         // Handle close request

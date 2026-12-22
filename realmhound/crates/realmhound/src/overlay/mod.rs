@@ -29,10 +29,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use realmhound_core::combat::LiveFightSnapshot;
+#[cfg(test)]
 use realmhound_core::loot::ProcessedLootDrop;
 use realmhound_core::settings::{OverlaySettings, OverlayWindowSettings, Settings};
 use realmhound_core::stream::ConnectionKey;
@@ -160,6 +163,58 @@ pub(super) fn scroll_rows<R>(
         .id_salt(id_salt)
         .auto_shrink([false, false]);
     styled_scroll(ui, area, add_contents)
+}
+
+/// Virtualized fixed-row-height variant of [`scroll_rows`], preserving the
+/// overlay's custom scrollbar colors.
+pub(super) fn scroll_rows_virtual<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    row_height: f32,
+    total_rows: usize,
+    add_contents: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let content_style = ui.style().clone();
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        visuals.extreme_bg_color = SCROLL_TRACK;
+        visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
+        visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
+        visuals.widgets.active.bg_fill = SCROLL_HANDLE_DRAG;
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, total_rows, |ui, range| {
+                ui.set_style(content_style);
+                add_contents(ui, range)
+            })
+    })
+    .inner
+}
+
+/// Viewport-culled variant of [`scroll_rows`], preserving the overlay's custom
+/// scrollbar colors.
+pub(super) fn scroll_viewport<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    add_contents: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let content_style = ui.style().clone();
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        visuals.extreme_bg_color = SCROLL_TRACK;
+        visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
+        visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
+        visuals.widgets.active.bg_fill = SCROLL_HANDLE_DRAG;
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_style(content_style);
+                add_contents(ui, viewport)
+            })
+    })
+    .inner
 }
 
 /// Show `area` with a scrollbar that is visible against the backdrop. Only the
@@ -474,6 +529,139 @@ impl WindowRuntime {
     }
 }
 
+/// Background cursor hit-tester for locked overlays on Windows and Linux.
+///
+/// Instead of waking the UI thread at 10 Hz (`CHROME_POLL_INTERVAL`) just to
+/// check whether the pointer entered/left a locked overlay's interactive
+/// chrome, this thread polls `platform::cursor_position` off the UI thread and
+/// calls `ctx.request_repaint()` only when `over_chrome` flips.
+#[cfg(any(windows, target_os = "linux"))]
+struct ChromePoller {
+    shared: Arc<(Mutex<ChromePollState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Default)]
+struct ChromePollState {
+    slots: [Option<ChromeTarget>; 2],
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+struct ChromeTarget {
+    client: egui::Rect,
+    hits: HitRegions,
+    pixels_per_point: f32,
+    zoom_factor: f32,
+    last_over: bool,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Default for ChromePoller {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(ChromePollState::default()), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            join: None,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl ChromePoller {
+    fn ensure_started(&mut self, ctx: &egui::Context) {
+        if self.join.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let stop = Arc::clone(&self.stop);
+        let ctx = ctx.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("overlay-chrome-poller".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    // Sleep until at least one locked overlay is active.
+                    while !stop.load(Ordering::Relaxed) && guard.slots.iter().all(Option::is_none) {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut changed = false;
+                    for target in guard.slots.iter_mut().flatten() {
+                        let over =
+                            platform::cursor_position(target.pixels_per_point, target.zoom_factor)
+                                .is_some_and(|(x, y)| {
+                                    target
+                                        .hits
+                                        .contains_in_viewport(target.client, egui::pos2(x, y))
+                                });
+                        if over != target.last_over {
+                            target.last_over = over;
+                            changed = true;
+                        }
+                    }
+                    drop(guard);
+                    if changed {
+                        ctx.request_repaint();
+                    }
+                    // Wait for the next poll interval (or an early wake on shutdown).
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    let _ = cvar.wait_timeout(guard, CHROME_POLL_INTERVAL);
+                }
+            })
+        {
+            self.join = Some(handle);
+        }
+    }
+
+    fn update_slot(&mut self, ctx: &egui::Context, slot: usize, target: Option<ChromeTarget>) {
+        if target.is_some() {
+            self.ensure_started(ctx);
+        }
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            let was_empty = guard.slots.iter().all(Option::is_none);
+            let is_some = target.is_some();
+            guard.slots[slot] = target;
+            if was_empty && is_some {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    fn clear_all(&mut self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.slots = [None, None];
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for ChromePoller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (_, cvar) = &*self.shared;
+        cvar.notify_all();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// Owns both overlay windows and the state they render from.
 pub struct OverlayManager {
     live_combat_window: WindowRuntime,
@@ -483,6 +671,8 @@ pub struct OverlayManager {
     /// The game client the overlays attach to.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     game: game::GameWindow,
+    #[cfg(any(windows, target_os = "linux"))]
+    chrome_poller: ChromePoller,
     /// Only an attached, expanded Live Combat window needs worker projections.
     live_combat_demand: Arc<AtomicBool>,
     /// Set once if the backend turned out not to support real child windows, so
@@ -505,6 +695,8 @@ impl OverlayManager {
             live_loot: live_loot::LiveLootOverlay::default(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             game: game::GameWindow::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            chrome_poller: ChromePoller::default(),
             live_combat_demand: Arc::new(AtomicBool::new(false)),
             embedded_warned: false,
         }
@@ -514,13 +706,16 @@ impl OverlayManager {
         self.live_combat_demand.clone()
     }
 
-    /// Record a loot drop for the Live Loot overlay's counters and recent list.
-    ///
-    /// Called for every drop regardless of whether the overlay is open, so
-    /// opening it mid-session shows the totals so far rather than starting from
-    /// zero.
-    pub fn push_live_loot(&mut self, drop: &ProcessedLootDrop) {
-        self.live_loot.push(drop);
+    /// Sync the Live Loot overlay's counters and recent list from the worker's
+    /// lossless `LiveLootSnapshot`.
+    pub fn sync_live_loot(&mut self, snap: &crate::processing::contract::LiveLootSnapshot) {
+        self.live_loot.sync_from_snapshot(snap);
+    }
+
+    /// Take whether the user clicked the Live Loot overlay's Reset button, so
+    /// the app can forward `ControlMsg::ResetLiveLoot` to the worker.
+    pub fn take_live_loot_reset(&mut self) -> bool {
+        self.live_loot.take_worker_reset()
     }
 
     /// Clear the Live Loot tallies (new session / user reset).
@@ -595,6 +790,8 @@ impl OverlayManager {
             self.live_combat_demand.store(false, Ordering::Relaxed);
             self.live_combat_window.closed();
             self.live_loot_window.closed();
+            #[cfg(any(windows, target_os = "linux"))]
+            self.chrome_poller.clear_all();
             return false;
         }
         let mut cfg = s.overlays.clone();
@@ -663,6 +860,8 @@ impl OverlayManager {
                 entered_game,
                 sprites,
                 &mut content,
+                #[cfg(any(windows, target_os = "linux"))]
+                (&mut self.chrome_poller, 0),
             );
             let active = attached && !embedded && cfg.live_combat.visible;
             overlays_active |= active;
@@ -670,6 +869,8 @@ impl OverlayManager {
             self.warn_if_embedded(embedded);
         } else {
             self.live_combat_window.closed();
+            #[cfg(any(windows, target_os = "linux"))]
+            self.chrome_poller.update_slot(ctx, 0, None);
         }
 
         if let Some((bag_filters, item_filters)) = loot_filters {
@@ -687,11 +888,15 @@ impl OverlayManager {
                 entered_game,
                 sprites,
                 &mut content,
+                #[cfg(any(windows, target_os = "linux"))]
+                (&mut self.chrome_poller, 1),
             );
             overlays_active |= attached && !embedded && cfg.live_loot.visible;
             self.warn_if_embedded(embedded);
         } else {
             self.live_loot_window.closed();
+            #[cfg(any(windows, target_os = "linux"))]
+            self.chrome_poller.update_slot(ctx, 1, None);
         }
 
         if cfg.live_combat != before.live_combat
@@ -748,7 +953,7 @@ pub(super) trait OverlayContent {
 /// cannot answer "is the pointer on the scrollbar". The regions are therefore
 /// collected from the real layout each frame and hit-tested against the OS
 /// cursor.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct HitRegions(Vec<egui::Rect>);
 
 impl HitRegions {
@@ -783,11 +988,14 @@ fn show_window(
     entered_game: bool,
     sprites: &mut SpriteRenderer,
     content: &mut dyn OverlayContent,
+    #[cfg(any(windows, target_os = "linux"))] poller: (&mut ChromePoller, usize),
 ) -> bool {
     let builder = runtime.builder_for(cfg);
     let id = runtime.id;
     let title = runtime.title;
     let mut embedded = false;
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut poll_target: Option<ChromeTarget> = None;
 
     ctx.show_viewport_immediate(id, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
@@ -848,9 +1056,23 @@ fn show_window(
         // and its tabs and scrollbars must stay usable without unlocking first.
         // Pass-through is dropped while the pointer is over any of them.
         let over_chrome = cfg.locked && pointer_over_interactive(ctx, &hits);
+        #[cfg(any(windows, target_os = "linux"))]
         if cfg.locked {
-            // No mouse events arrive while passing through, so the pointer has
-            // to be polled rather than waited for.
+            if let Some(client) = ctx.input(|i| i.viewport().inner_rect.or(i.viewport().outer_rect))
+            {
+                poll_target = Some(ChromeTarget {
+                    client,
+                    hits,
+                    pixels_per_point: ctx.pixels_per_point(),
+                    zoom_factor: ctx.zoom_factor(),
+                    last_over: over_chrome,
+                });
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        if cfg.locked {
+            // macOS AppKit cursor queries require the main thread, so keep
+            // polling on the UI thread there.
             ctx.request_repaint_after(CHROME_POLL_INTERVAL);
         }
         if platform::continue_drag() {
@@ -863,6 +1085,9 @@ fn show_window(
         // window instead. Last, so this frame's chrome clicks are included.
         runtime.sync_native(ctx, cfg, cfg.locked && !over_chrome, attached, entered_game);
     });
+
+    #[cfg(any(windows, target_os = "linux"))]
+    poller.0.update_slot(ctx, poller.1, poll_target);
 
     // Windows rewrites extended styles when queued visibility/style commands
     // are applied. Restore no-activation before returning to the event loop.
@@ -1712,4 +1937,110 @@ mod tests {
         assert!(!runtime.promotion_warned);
         assert!(runtime.next_promotion_retry.is_none());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_overlays_headless(
+    fights: &[Arc<LiveFightSnapshot>],
+    drops: &[ProcessedLootDrop],
+) -> (f64, f64, usize, f64, f64, usize) {
+    use crate::panels::loot_filters::{LootFilters, PropertyFilters};
+
+    let make_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(260.0, 220.0),
+        )),
+        ..Default::default()
+    };
+    let pct = |sorted: &[f64], p: usize| -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        sorted[(sorted.len() * p / 100).min(sorted.len() - 1)]
+    };
+
+    let mut sprites = SpriteRenderer::new();
+
+    // LiveCombatOverlay (60 participants, max_rows = 0 -> all shown)
+    let ctx_c = egui::Context::default();
+    let mut combat = live_combat::LiveCombatOverlay::default();
+    let mut c_times = Vec::with_capacity(200);
+    let mut c_draws = 0usize;
+    for frame in 0..205 {
+        let mut show_ms = 0.0;
+        let out = ctx_c.run(make_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut hits = HitRegions::default();
+                let mut follow = true;
+                let mut share_bars = true;
+                let mut content = live_combat::LiveCombatContent {
+                    overlay: &mut combat,
+                    fights,
+                    follow: &mut follow,
+                    share_bars: &mut share_bars,
+                    class_icons: true,
+                    tracking_any: true,
+                    max_rows: 0,
+                };
+                let t0 = Instant::now();
+                content.body(ui, &mut sprites, &mut hits);
+                show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            });
+        });
+        let clipped = ctx_c.tessellate(out.shapes, out.pixels_per_point);
+        if frame >= 5 {
+            c_times.push(show_ms);
+            c_draws = clipped
+                .iter()
+                .filter(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_)))
+                .count();
+        }
+    }
+    c_times.sort_by(|a, b| a.total_cmp(b));
+
+    // LiveLootOverlay (100 drops)
+    let ctx_l = egui::Context::default();
+    let mut loot = live_loot::LiveLootOverlay::default();
+    for d in drops {
+        loot.push(d);
+    }
+    let filters = LootFilters::default();
+    let properties = PropertyFilters::default();
+    let mut l_times = Vec::with_capacity(200);
+    let mut l_draws = 0usize;
+    for frame in 0..205 {
+        let mut show_ms = 0.0;
+        let out = ctx_l.run(make_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut hits = HitRegions::default();
+                let mut content = live_loot::LiveLootContent {
+                    overlay: &mut loot,
+                    filters: &filters,
+                    properties: &properties,
+                };
+                let t0 = Instant::now();
+                content.body(ui, &mut sprites, &mut hits);
+                show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            });
+        });
+        let clipped = ctx_l.tessellate(out.shapes, out.pixels_per_point);
+        if frame >= 5 {
+            l_times.push(show_ms);
+            l_draws = clipped
+                .iter()
+                .filter(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_)))
+                .count();
+        }
+    }
+    l_times.sort_by(|a, b| a.total_cmp(b));
+
+    (
+        pct(&c_times, 50),
+        pct(&c_times, 95),
+        c_draws,
+        pct(&l_times, 50),
+        pct(&l_times, 95),
+        l_draws,
+    )
 }

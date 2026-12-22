@@ -4,7 +4,7 @@ use crate::ui_ext::HoverTooltipExt;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, TextFormat, Ui};
-use realmhound_core::assets::get_asset_manager;
+use realmhound_core::assets::{get_asset_manager, JOTUNN_BOSS_ID};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -267,6 +267,11 @@ impl ChatMessage {
 
         // Parse boss spawn JSON first (needed to filter Oryx messages)
         let (mut text, mut boss_id) = Self::parse_boss_spawn_text(&packet.text);
+        let is_jotunn = Self::is_jotunn_announcement(&packet.name, &packet.text);
+        if is_jotunn && boss_id.is_none() {
+            boss_id = Some(JOTUNN_BOSS_ID);
+            text = "Jotunn".to_string();
+        }
 
         // Filter announcements - only keep Oryx the Mad God, Mysterious Crystal,
         // and Commander Calbrik boss spawn messages.
@@ -276,7 +281,7 @@ impl ChatMessage {
             let is_calbrik = packet.name.contains("Commander Calbrik");
             let is_herman = packet.name.contains("Herman the Rodent Hunter");
 
-            if !is_oryx && !is_crystal && !is_calbrik && !is_herman {
+            if !is_oryx && !is_crystal && !is_calbrik && !is_herman && !is_jotunn {
                 return None;
             }
 
@@ -433,6 +438,24 @@ impl ChatMessage {
     /// (e.g. Commander Calbrik for the Alien Invasion).
     fn is_suppressed_encounter(key: &str) -> bool {
         matches!(key, "AI_Alien_Taunt")
+    }
+
+    /// Jotunn announces his Runic Tundra spawn as an enemy chat line rather than
+    /// an Oryx stringlist announcement.
+    fn is_jotunn_announcement(name: &str, text: &str) -> bool {
+        let sender = name
+            .split(',')
+            .next()
+            .unwrap_or(name)
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase();
+        if !(sender.contains("jotunn") || sender.contains("jötunn")) {
+            return false;
+        }
+        let body = text.to_lowercase();
+        body.contains("come face me") && body.contains("runic tundra")
     }
 
     /// Detect an Alien Invasion wave from Commander Calbrik's taunt text.
@@ -842,6 +865,10 @@ pub struct ChatPanel {
     /// Per-account chat log directory. Injected so the panel resolves no path
     /// itself; an empty path disables logging and history.
     log_dir: PathBuf,
+    /// Last rendered history-row viewport size, reused by the image clip view.
+    clip_viewport: egui::Vec2,
+    /// Scroll offset of the history list when the clip button was last drawn.
+    clip_scroll_offset: f32,
 }
 
 /// Filter settings for chat types.
@@ -907,6 +934,8 @@ impl Default for ChatPanel {
             history_scroll_to_bottom: true,
             status_message: None,
             log_dir: PathBuf::new(),
+            clip_viewport: egui::Vec2::ZERO,
+            clip_scroll_offset: 0.0,
         }
     }
 }
@@ -1318,9 +1347,10 @@ impl ChatPanel {
         ui: &mut Ui,
         shadcn: &crate::shadcn_ui::Shadcn,
         sprite_renderer: &mut SpriteRenderer,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) -> bool {
         let filters_before = self.filters.clone();
-        self.render_history(ui, shadcn, sprite_renderer);
+        self.render_history(ui, shadcn, sprite_renderer, image_clip);
         self.filters != filters_before
     }
 
@@ -1495,6 +1525,7 @@ impl ChatPanel {
         ui: &mut Ui,
         shadcn: &crate::shadcn_ui::Shadcn,
         sprite_renderer: &mut SpriteRenderer,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
         // Keep custom dates ordered so the pickers always reflect a valid range.
         if self.history_start > self.history_end {
@@ -1638,6 +1669,13 @@ impl ChatPanel {
                     shadcn,
                     "history_search_scope",
                     &mut self.history_search_scope,
+                );
+
+                shadcn.band_divider(ui);
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::ChatVisible,
+                    image_clip,
                 );
 
                 // In Name mode the search box is an author tag input: typing
@@ -1992,6 +2030,8 @@ impl ChatPanel {
         });
         // Remember the scroll offset for the next PgUp/PgDn keyboard step.
         nav.store(ui, &scroll_output);
+        self.clip_viewport = scroll_output.inner_rect.size();
+        self.clip_scroll_offset = scroll_output.state.offset.y;
 
         if let Some(author) = pending_author {
             self.add_author_filter(author);
@@ -2051,11 +2091,143 @@ impl ChatPanel {
 
 impl Panel for ChatPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
-        if self.render(ui, ctx.shadcn, ctx.sprite_renderer) {
+        if let Some(mut clip) = ctx.clip.take() {
+            if matches!(clip.target, crate::image_clip::ClipTarget::ChatVisible) {
+                let shadcn = &*ctx.shadcn;
+                let sprite_renderer = &mut *ctx.sprite_renderer;
+                self.render_clip_rows(ui, shadcn, sprite_renderer, &mut clip);
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
+        if self.render(ui, ctx.shadcn, ctx.sprite_renderer, ctx.image_clip) {
             vec![AppAction::SaveChatSettings]
         } else {
             vec![]
         }
+    }
+}
+
+impl ChatPanel {
+    /// Render just the visible row area for an image clip (no toolbar/hints).
+    fn render_clip_rows(
+        &mut self,
+        ui: &mut Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        sprite_renderer: &mut SpriteRenderer,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let _ = shadcn;
+        let sel = self.current_selection();
+        if self.history_loaded != Some(sel) {
+            self.load_history(sel);
+            self.history_loaded = Some(sel);
+        }
+
+        let query = self.history_search.trim().to_ascii_lowercase();
+        let scope = self.history_search_scope;
+        let author_filters = self.history_author_filters.clone();
+        let has_search =
+            !query.is_empty() && !(scope == SearchScope::Name && !author_filters.is_empty());
+        let filters = self.filters.clone();
+        let jump_window = self.history_jump_to.map(|t| {
+            (
+                t.saturating_sub(HISTORY_JUMP_WINDOW),
+                t.saturating_add(HISTORY_JUMP_WINDOW),
+            )
+        });
+        let show_dates = !matches!(sel, LoadedSel::Range(start, end) if start == end);
+
+        let passes = |e: &HistoryEntry| -> bool {
+            if !filters.should_show(e.line.chat_type) {
+                return false;
+            }
+            if !passes_author_filters(&author_filters, &e.line) {
+                return false;
+            }
+            if has_search && !e.line.matches_search(&query, scope) {
+                return false;
+            }
+            true
+        };
+        let visible_indices: Vec<usize> = self
+            .history_entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, entry)| {
+                if let Some((lo, hi)) = jump_window {
+                    if *idx < lo || *idx > hi {
+                        return false;
+                    }
+                }
+                passes(entry)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+        let spacing = ui.spacing().item_spacing.y;
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let entries = &self.history_entries;
+        let total_rows = visible_indices.len();
+        let row_pitch = (row_height + spacing).max(1.0);
+        let rows_fit = (((wanted.y + spacing) / row_pitch).floor() as usize).max(1);
+        let (start_row, visible_rows) = if total_rows == 0 {
+            (0, 0)
+        } else {
+            let start = ((self.clip_scroll_offset.max(0.0) / row_pitch).floor() as usize)
+                .min(total_rows.saturating_sub(rows_fit));
+            let count = rows_fit.min(total_rows.saturating_sub(start)).max(1);
+            (start, count)
+        };
+        let content_h = if total_rows == 0 {
+            wanted.y
+        } else {
+            visible_rows as f32 * row_pitch - spacing
+        };
+        let size = crate::image_clip::fixed_viewport_size(ui, egui::vec2(wanted.x, content_h));
+        let end_row = start_row + visible_rows;
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("image_clip_chat_scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .vertical_scroll_offset(start_row as f32 * row_pitch);
+        let mut max_row_right: f32 = 0.0;
+        let out = ui
+            .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    for visible_row in row_range {
+                        if total_rows > 0 && (visible_row < start_row || visible_row >= end_row) {
+                            continue;
+                        }
+                        let idx = visible_indices[visible_row];
+                        let entry = &entries[idx];
+                        let date = show_dates.then_some(entry.date);
+                        let row = ui.horizontal(|ui| {
+                            Self::render_row(ui, &entry.line, date, &query, scope, sprite_renderer);
+                        });
+                        max_row_right = max_row_right.max(row.response.rect.right());
+                    }
+                    if total_rows == 0 {
+                        if self.history_entries.is_empty() {
+                            crate::panels::empty_state(ui, "No chat history for this range", None);
+                        } else {
+                            crate::panels::empty_state(ui, "No history matches your filters", None);
+                        }
+                    }
+                })
+            })
+            .inner;
+        clip.report.viewport_rect = out.inner_rect;
+        clip.report.viewport_size = out.inner_rect.size();
+        clip.report.content_size = size;
+        clip.report.applied_offset = egui::Vec2::ZERO;
+        clip.report.content_width = (max_row_right > out.inner_rect.left())
+            .then_some(max_row_right - out.inner_rect.left());
     }
 }
 
@@ -2165,6 +2337,25 @@ mod tests {
             None
         );
         assert_eq!(ChatMessage::alien_wave_override("hello guild"), None);
+    }
+
+    #[test]
+    fn jotunn_announcement_resolves_to_boss_call() {
+        for name in ["Jotunn", "#Jotunn", "The Jotunn"] {
+            let packet = make_packet(name, "", "Come face me in the Runic Tundra!");
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.boss_id, Some(JOTUNN_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Jotunn", "{name}");
+        }
+    }
+
+    #[test]
+    fn other_jotunn_chat_is_not_a_spawn_call() {
+        let packet = make_packet("Jotunn", "", "You fight well, mortal.");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "You fight well, mortal.");
     }
 
     #[test]

@@ -1601,6 +1601,26 @@ impl PacketProcessor {
         });
     }
 
+    /// Play the configured sound for a matching dungeon ping or FOV portal.
+    fn play_dungeon_sound(
+        &mut self,
+        dungeon: &str,
+        kind: realmhound_core::settings::DungeonTriggerKind,
+    ) {
+        let settings = match self.settings.read() {
+            Ok(settings) => settings.sound.dungeons.clone(),
+            Err(_) => return,
+        };
+        if let Some(trigger) = crate::dungeon_sound::resolve(&settings, dungeon, kind) {
+            self.emit(UiPayload::Audio(AudioCommand::PlayEvent {
+                sound: crate::dungeon_sound::DUNGEON_SOUND,
+                custom_key: trigger.custom_key,
+                instance_id: None,
+                volume: trigger.volume,
+            }));
+        }
+    }
+
     /// Play a realm-event sound for a boss call when its section is enabled.
     fn play_realm_event_sound(&mut self, boss_id: i32, text: &str, instance_id: Option<i32>) {
         let events = match self.settings.read() {
@@ -3813,6 +3833,20 @@ impl PacketProcessor {
                     }
                 }
 
+                // Fallback carrier for a dungeon ping if it arrives as a text
+                // message rather than a PlayerCallout notification. Require the
+                // localization key so ordinary typed chat cannot fire the alert.
+                if text.text.to_ascii_lowercase().contains("dungeon.drop") {
+                    if let Some(dungeon) =
+                        crate::dungeon_sound::dungeon_from_ping_message(&text.text)
+                    {
+                        self.play_dungeon_sound(
+                            dungeon,
+                            realmhound_core::settings::DungeonTriggerKind::Ping,
+                        );
+                    }
+                }
+
                 if let Some(names) = crate::panels::live_feed::parse_who_roster(&text.text) {
                     self.record_live_event(LiveEventView::WhoRoster { names });
                 }
@@ -3958,6 +3992,14 @@ impl PacketProcessor {
 
                 // Notify loot tracker (for delayed drop triggers).
                 self.loot_tracker.on_text_packet(&text.name, &text.text);
+            }
+            GameEvent::PlayerCallout { ref message, .. } => {
+                if let Some(dungeon) = crate::dungeon_sound::dungeon_from_ping_message(message) {
+                    self.play_dungeon_sound(
+                        dungeon,
+                        realmhound_core::settings::DungeonTriggerKind::Ping,
+                    );
+                }
             }
             GameEvent::PortalOpened {
                 ref message,
@@ -4156,15 +4198,30 @@ impl PacketProcessor {
                 }
                 self.enrich_detected_pet();
 
-                // Portal spawn times anchor the callout countdowns.
+                // Portal spawn times anchor the callout countdowns, and newly
+                // seen dungeon portals in the player's FOV can trigger the
+                // Dungeons "Portal" notification. `portal_spawns` is cleared on
+                // map change, so each portal object notifies once per map.
                 let assets = realmhound_core::assets::get_asset_manager();
                 for object in &update.new_objects {
-                    if assets.is_portal_object(object.object_type as i32) {
+                    let object_type = object.object_type as i32;
+                    if assets.is_portal_object(object_type) {
                         let object_id = object.object_id();
+                        let first_seen = !self.portal_spawns.contains_key(&object_id);
                         self.record_feed_event(FeedContextEvent::PortalSpawned { object_id });
                         self.portal_spawns
                             .entry(object_id)
                             .or_insert_with(std::time::Instant::now);
+                        if first_seen {
+                            if let Some(dungeon) =
+                                crate::dungeon_sound::dungeon_from_portal_type(object_type)
+                            {
+                                self.play_dungeon_sound(
+                                    dungeon,
+                                    realmhound_core::settings::DungeonTriggerKind::Portal,
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -4668,13 +4725,16 @@ impl PacketProcessor {
         use realmhound_core::keyper::{KeyperCue, KEYPER_BOSS_ID, KEYPER_TOWER_SPRITE_ID};
         match cue {
             KeyperCue::KeyperSpawned => {
+                let name = realmhound_core::assets::get_asset_manager()
+                    .object_name(KEYPER_BOSS_ID)
+                    .unwrap_or_else(|| "The Keyper".to_string());
                 self.keyper_towers_announced = false;
-                if self.should_play_boss_call(KEYPER_BOSS_ID, "The Keyper") {
-                    self.play_realm_event_sound(KEYPER_BOSS_ID, "The Keyper", None);
+                if self.should_play_boss_call(KEYPER_BOSS_ID, &name) {
+                    self.play_realm_event_sound(KEYPER_BOSS_ID, &name, None);
                 }
                 self.record_live_event(LiveEventView::BossCall {
                     boss_id: KEYPER_BOSS_ID,
-                    name: "The Keyper".to_string(),
+                    name,
                     server_name: self.feed.current.server_name.clone(),
                     realm_name: self.feed.current.realm_name.clone(),
                 });
@@ -5391,6 +5451,57 @@ mod join_gate_tests {
         processor.dispatch_event(skull_shrine_taunt());
         assert_eq!(boss_calls(&processor), 1);
     }
+
+    fn jotunn_announcement() -> GameEvent {
+        GameEvent::TextReceived(TextPacket {
+            name: "Jotunn".to_string(),
+            object_id: realmhound_core::assets::JOTUNN_BOSS_ID,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: "Come face me in the Runic Tundra!".to_string(),
+            clean_text: "Come face me in the Runic Tundra!".to_string(),
+            is_supporter: false,
+            star_background: 0,
+        })
+    }
+
+    #[test]
+    fn jotunn_announcement_after_settle_notifies() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.dispatch_event(map_changed(100));
+        processor.realm_entered_at = Some(
+            std::time::Instant::now() - (REALM_JOIN_SETTLE + std::time::Duration::from_secs(1)),
+        );
+        processor.dispatch_event(jotunn_announcement());
+        assert_eq!(boss_calls(&processor), 1);
+        let window = processor.live_event_window();
+        let call = window.events.iter().find_map(|entry| {
+            if let crate::processing::contract::LiveEventView::BossCall { boss_id, name, .. } =
+                &entry.event
+            {
+                Some((*boss_id, name.as_str()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            call,
+            Some((realmhound_core::assets::JOTUNN_BOSS_ID, "Jotunn"))
+        );
+    }
+
+    #[test]
+    fn jotunn_announcement_within_settle_is_suppressed() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.dispatch_event(map_changed(100));
+        processor.dispatch_event(jotunn_announcement());
+        let window = processor.live_event_window();
+        assert!(!window.events.iter().any(|entry| matches!(
+            &entry.event,
+            crate::processing::contract::LiveEventView::BossCall { .. }
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -5421,8 +5532,12 @@ mod keyper_tests {
     }
 
     fn keyper_taunt(text: &str) -> GameEvent {
+        keyper_taunt_from("#The Keyper", text)
+    }
+
+    fn keyper_taunt_from(sender: &str, text: &str) -> GameEvent {
         GameEvent::TextReceived(TextPacket {
-            name: "#The Keyper".to_string(),
+            name: sender.to_string(),
             object_id: 19246,
             num_stars: 0,
             bubble_time: 0,
@@ -5502,7 +5617,10 @@ mod keyper_tests {
         match &calls[0].event {
             crate::processing::contract::LiveEventView::BossCall { boss_id, name, .. } => {
                 assert_eq!(*boss_id, realmhound_core::keyper::KEYPER_BOSS_ID);
-                assert_eq!(name, "The Keyper");
+                let expected = realmhound_core::assets::get_asset_manager()
+                    .object_name(realmhound_core::keyper::KEYPER_BOSS_ID)
+                    .unwrap_or_else(|| "The Keyper".to_string());
+                assert_eq!(name, &expected);
             }
             other => panic!("expected a boss call, got {other:?}"),
         }
@@ -6085,6 +6203,14 @@ mod keyper_tests {
         processor.dispatch_event(keyper_taunt(
             "Hands off those crystals! I need them to scrounge up more keys!",
         ));
+        assert_eq!(keyper_events(&processor), (0, 1));
+    }
+
+    #[test]
+    fn skeyper_reskin_taunt_notifies() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        enter_realm_settled(&mut processor);
+        processor.dispatch_event(keyper_taunt_from("#The Skeyper", "Wha- Again? REALLY?!"));
         assert_eq!(keyper_events(&processor), (0, 1));
     }
 
@@ -8509,5 +8635,77 @@ mod shutdown_tests {
         );
         assert!(matches!(report, ShutdownReport::DatabaseCloseFailed(_)));
         assert!(!report.is_success());
+    }
+}
+
+#[cfg(test)]
+mod dungeon_sound_tests {
+    use super::PacketProcessor;
+    use crate::processing::contract::{AudioCommand, UiPayload};
+    use crate::sound::EventSound;
+    use realmhound_core::settings::{DungeonSoundOverride, EventMode};
+    use realmhound_core::vault::AccountData;
+    use realmhound_core::GameEvent;
+
+    fn plays(processor: &PacketProcessor) -> Vec<(EventSound, String, f32)> {
+        processor
+            .updates
+            .iter()
+            .filter_map(|u| match &u.payload {
+                UiPayload::Audio(AudioCommand::PlayEvent {
+                    sound,
+                    custom_key,
+                    volume,
+                    ..
+                }) => Some((*sound, custom_key.clone(), *volume)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn player_callout_ping_plays_selected_dungeon_sound() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        {
+            let mut settings = processor.settings.write().unwrap();
+            settings.sound.dungeons.mode = EventMode::Selected;
+            settings
+                .sound
+                .dungeons
+                .overrides
+                .push(DungeonSoundOverride {
+                    dungeon: "Woodland Labyrinth".into(),
+                    volume: 0.7,
+                    ping: true,
+                    portal: true,
+                });
+        }
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert_eq!(
+            plays(&processor),
+            vec![(
+                EventSound::Adept,
+                "event:dungeon:Woodland Labyrinth".to_string(),
+                0.7
+            )]
+        );
+    }
+
+    #[test]
+    fn unrelated_player_callout_is_silent() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.settings.write().unwrap().sound.dungeons.mode = EventMode::All;
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message: r#"{"k":"Player.Ping","t":{}}"#.into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert!(plays(&processor).is_empty());
     }
 }

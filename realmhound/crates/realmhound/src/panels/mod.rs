@@ -316,6 +316,11 @@ pub struct PanelContext<'a> {
     /// game client makes the day's first server contact). Surfaced to users as
     /// an expired token.
     pub api_refresh_allowed: bool,
+    /// Shared image-clip state. Normal panel frames request clips through it;
+    /// clip frames render the selected target and report their metrics.
+    pub image_clip: &'a mut crate::image_clip::ImageClipController,
+    /// Present only while the app is rendering an image-clip frame.
+    pub clip: Option<crate::image_clip::ClipRenderState>,
 }
 
 // ---------------------------------------------------------------------------

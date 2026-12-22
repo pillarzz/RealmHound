@@ -301,6 +301,7 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::processing::realm_discovery::TOTALIA_TYPE;
+    use realmhound_core::assets::JOTUNN_BOSS_ID;
     use realmhound_core::settings::{EventMode, EventOverride, EventSection};
 
     use crate::processing::realm_discovery::CRYSTAL_TYPE;
@@ -472,6 +473,25 @@ mod tests {
             t.custom_key,
             format!("event:seasonal:default:{TOTALIA_TYPE}")
         );
+    }
+
+    #[test]
+    fn jotunn_resolves_in_the_seasonal_section() {
+        let mut e = events();
+        e.seasonal.mode = EventMode::All;
+        let mut s = sets();
+        s.seasonal.insert(JOTUNN_BOSS_ID, JOTUNN_BOSS_ID);
+        let t = resolve(&e, JOTUNN_BOSS_ID, "Jotunn", &s).unwrap();
+        assert_eq!(t.sound, EventSound::Seasonal);
+        assert_eq!(
+            t.custom_key,
+            format!("event:seasonal:default:{JOTUNN_BOSS_ID}")
+        );
+        assert_eq!(
+            EventSets::from_assets().seasonal.get(&JOTUNN_BOSS_ID),
+            Some(&JOTUNN_BOSS_ID)
+        );
+        assert_eq!(EventSets::from_assets().seasonal.get(&19246), Some(&19246));
     }
 
     #[test]

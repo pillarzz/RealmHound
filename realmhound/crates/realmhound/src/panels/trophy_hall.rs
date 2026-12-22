@@ -169,6 +169,8 @@ pub struct TrophyHallPanel {
     /// Whether we've applied the "expand all" default on first collection
     /// build. Only happens once so the user's manual collapses stick.
     expand_all_initialized: bool,
+    /// Last rendered dungeon-detail viewport size, reused by image clips.
+    clip_viewport: egui::Vec2,
 }
 
 impl TrophyHallPanel {
@@ -203,6 +205,7 @@ impl TrophyHallPanel {
             rarity_seen: HashMap::new(),
             expanded_collections: HashSet::new(),
             expand_all_initialized: false,
+            clip_viewport: egui::Vec2::ZERO,
         }
     }
 
@@ -1095,6 +1098,12 @@ impl TrophyHallPanel {
                             }
                         }
                     }
+                    ui.separator();
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::TrophyIndex,
+                        ctx.image_clip,
+                    );
                 }
             });
         });
@@ -1219,13 +1228,32 @@ impl TrophyHallPanel {
     }
 
     fn render_list_view(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) {
+        self.render_list_view_with_clip(ui, ctx, None);
+    }
+
+    fn render_list_view_with_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        clip: Option<&mut crate::image_clip::ClipRenderState>,
+    ) {
         let portal_map = get_dungeon_portal_map();
         let filtered_indices: Vec<usize> = {
             realmhound_core::prof_scope!("dstats_filter");
             self.visible_indices()
         };
 
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let clip_mode = clip.is_some();
+        let mut scroll_area = ScrollArea::vertical().auto_shrink(false);
+        if let Some(clip) = clip.as_ref() {
+            scroll_area = scroll_area
+                .id_salt("image_clip_trophy_index_scroll")
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip.offset.y);
+        }
+        let scroll_out = scroll_area.show(ui, |ui| {
             realmhound_core::prof_scope!("dstats_index_scroll_body");
             let mut navigate_to: Option<String> = None;
 
@@ -1272,10 +1300,16 @@ impl TrophyHallPanel {
                     // width of exactly `col_spacing` so total gap width
                     // between columns matches `col_spacing * 2` precisely.
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut clip_separator_x = Vec::new();
+                    let top_y = ui.cursor().top();
                     for c in 0..(bounds.len() - 1) {
                         if c > 0 {
                             ui.add_space(col_spacing);
-                            ui.add(egui::Separator::default().spacing(0.0));
+                            if clip_mode {
+                                clip_separator_x.push(ui.cursor().left());
+                            } else {
+                                ui.add(egui::Separator::default().spacing(0.0));
+                            }
                             ui.add_space(col_spacing);
                         }
                         let slice = &filtered_indices[bounds[c]..bounds[c + 1]];
@@ -1319,6 +1353,13 @@ impl TrophyHallPanel {
                             },
                         );
                     }
+                    if clip_mode && !clip_separator_x.is_empty() {
+                        let bottom_y = ui.min_rect().bottom();
+                        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                        for x in clip_separator_x {
+                            ui.painter().vline(x, top_y..=bottom_y, stroke);
+                        }
+                    }
                 });
             }
 
@@ -1335,6 +1376,12 @@ impl TrophyHallPanel {
                 self.page = Page::Detail { name: display_name };
             }
         });
+        if let Some(clip) = clip {
+            clip.report.viewport_rect = scroll_out.inner_rect;
+            clip.report.viewport_size = scroll_out.inner_rect.size();
+            clip.report.content_size = scroll_out.content_size;
+            clip.report.applied_offset = scroll_out.state.offset;
+        }
     }
 
     fn render_list_column(
@@ -1950,6 +1997,14 @@ impl TrophyHallPanel {
                 if self.render_filter_group(ui, shadcn, &mut ctx.sprite_renderer) {
                     actions.push(AppAction::SaveTrophyHallView);
                 }
+                ui.separator();
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::TrophyDungeon {
+                        dungeon: dungeon.to_string(),
+                    },
+                    ctx.image_clip,
+                );
             });
         });
 
@@ -1965,11 +2020,22 @@ impl TrophyHallPanel {
             return actions;
         }
 
-        // Dungeon page header: portal, name, difficulty, completion, runs and
-        // time spent. Kept above the Collection section. It uses the page's own
-        // background rather than the darker secondary band - these are page
-        // content, not chrome - and the stacked variant keeps the fill from
-        // bleeding above the divider that closes the navigation row.
+        self.render_detail_header(ui, ctx, dungeon);
+
+        self.render_detail_body(ui, ctx, dungeon);
+
+        actions
+    }
+
+    /// Dungeon page header: portal, name, difficulty, completion, runs and
+    /// time spent. Kept above the Collection section.
+    fn render_detail_header(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+    ) -> f32 {
+        let shadcn = ctx.shadcn;
         shadcn.header_band_page(ui, shadcn.colors().background, |ui| {
             shadcn.band_row(ui, |ui| {
                 let portal_map = get_dungeon_portal_map();
@@ -2051,19 +2117,22 @@ impl TrophyHallPanel {
                             .color(Color32::LIGHT_GRAY),
                     );
                 }
-            });
-        });
-
-        self.render_detail_body(ui, ctx, dungeon);
-
-        actions
+                ui.min_rect().right()
+            })
+        })
     }
 
     /// Enlarged collection grid shown at the top of the dungeon detail page.
-    fn render_detail_collection(&self, ui: &mut egui::Ui, ctx: &mut PanelContext, dungeon: &str) {
+    fn render_detail_collection(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+    ) -> f32 {
         let Some(collection) = self.collections.get(dungeon) else {
-            return;
+            return 0.0;
         };
+        let mut content_right = 0.0_f32;
 
         let item_size = 38.0;
         let spacing = 3.0;
@@ -2077,12 +2146,13 @@ impl TrophyHallPanel {
             .filter(|i| self.obtained_items.contains(&i.item_id))
             .count();
 
-        ui.horizontal(|ui| {
+        let heading = ui.horizontal(|ui| {
             ui.heading("Collection");
             ui.label(
                 RichText::new(format!("({obtained_count}/{total})")).color(Color32::LIGHT_GRAY),
             );
         });
+        content_right = content_right.max(heading.response.rect.right());
         ui.add_space(6.0);
 
         if let Some(sections) = &collection.sections {
@@ -2093,6 +2163,7 @@ impl TrophyHallPanel {
                     .iter()
                     .filter(|i| self.obtained_items.contains(&i.item_id))
                     .count();
+                let mut section_right = 0.0_f32;
                 egui::CollapsingHeader::new(
                     RichText::new(format!(
                         "{} ({}/{})",
@@ -2106,7 +2177,7 @@ impl TrophyHallPanel {
                 .id_salt((dungeon, &section.name))
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    let row = ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
                         for item in &visible_section {
                             self.draw_collection_item_icon(
@@ -2119,11 +2190,13 @@ impl TrophyHallPanel {
                             );
                         }
                     });
+                    section_right = row.response.rect.right();
                 });
+                content_right = content_right.max(section_right);
                 ui.add_space(6.0);
             }
         } else {
-            ui.horizontal_wrapped(|ui| {
+            let row = ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
                 for item in &visible {
                     self.draw_collection_item_icon(
@@ -2136,11 +2209,13 @@ impl TrophyHallPanel {
                     );
                 }
             });
+            content_right = content_right.max(row.response.rect.right());
         }
 
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
+        content_right
     }
 
     /// Draws collection item icons, wrapping onto up to `MAX_ITEM_ROW_LINES`
@@ -2368,7 +2443,7 @@ impl TrophyHallPanel {
     fn render_detail_body(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, dungeon: &str) {
         // Salted per dungeon so Previous/Next open the neighbour at the top
         // instead of inheriting the previous dungeon's scroll position.
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .auto_shrink(false)
             .id_salt(("dungeon_detail", dungeon))
             .show(ui, |ui| {
@@ -2544,6 +2619,38 @@ impl TrophyHallPanel {
                     }
                 }
             });
+        self.clip_viewport = scroll_out.inner_rect.size();
+    }
+
+    fn render_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let mut report = clip.report;
+        let mut measured_width = None;
+        crate::image_clip::show_clip_scroll_area(
+            ui,
+            &mut report,
+            wanted,
+            clip.offset,
+            false,
+            |ui| {
+                let left = ui.max_rect().left();
+                let header_right = self.render_detail_header(ui, ctx, dungeon);
+                let collection_right = self.render_detail_collection(ui, ctx, dungeon);
+                measured_width = Some((header_right.max(collection_right) - left).max(1.0));
+            },
+        );
+        report.content_width = measured_width;
+        clip.report = report;
     }
 }
 
@@ -2554,6 +2661,27 @@ impl TrophyHallPanel {
 impl Panel for TrophyHallPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
         self.refresh_if_stale(ctx.loot_database, ctx.account_data, ctx.combat_database);
+
+        if let Some(mut clip) = ctx.clip.take() {
+            match clip.target.clone() {
+                crate::image_clip::ClipTarget::TrophyIndex => {
+                    if matches!(self.page, Page::Index) {
+                        self.sort_index();
+                        self.render_list_view_with_clip(ui, ctx, Some(&mut clip));
+                    }
+                }
+                crate::image_clip::ClipTarget::TrophyDungeon { dungeon } => {
+                    if let Page::Detail { name } = &self.page {
+                        if name == &dungeon {
+                            self.render_clip(ui, ctx, &dungeon, &mut clip);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
 
         match self.page.clone() {
             Page::Index => self.render_index(ui, ctx),

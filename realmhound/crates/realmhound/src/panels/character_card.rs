@@ -66,6 +66,10 @@ const LOOT_BOOST_LEFT: f32 = -11.0;
 const NAME_FONT_SIZE: f32 = 13.0;
 const NAME_ROW_SPACING: f32 = 4.0;
 
+/// Reserved right edge of the full card's top row for the Characters panel's
+/// `...` menu button, which sits at the card's top-right corner.
+pub const CARD_TOP_RIGHT_RESERVE: f32 = 14.0;
+
 /// Width of `text` laid out as a single line at `font`. Used by the rows that
 /// have to fit a fixed card width, so the cap is computed from the real font
 /// rather than from a guess at how wide the text is.
@@ -776,8 +780,11 @@ impl CharacterCardWidget {
                                 text_width(ui, text, small.clone()) + NAME_ROW_SPACING
                             })
                             .sum();
-                        let name_room =
-                            (CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w).max(0.0);
+                        let name_room = (CARD_CONTENT_WIDTH
+                            - CARD_TEXT_INDENT
+                            - badges_w
+                            - CARD_TOP_RIGHT_RESERVE)
+                            .max(0.0);
 
                         ui.scope(|ui| {
                             ui.set_max_width(name_room);
@@ -1274,7 +1281,7 @@ mod tests {
             ui.set_max_width(CARD_CONTENT_WIDTH);
             let badge = "\u{25cf} LIVE";
             let badges_w = text_width(ui, badge, small_font(ui)) + NAME_ROW_SPACING;
-            let room = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w;
+            let room = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w - CARD_TOP_RIGHT_RESERVE;
             let mut row_w = 0.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = NAME_ROW_SPACING;
@@ -1291,7 +1298,7 @@ mod tests {
             row_w
         });
 
-        let row_budget = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT;
+        let row_budget = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - CARD_TOP_RIGHT_RESERVE;
         assert!(
             row_w <= row_budget,
             "the row came to {row_w:.1}px of its {row_budget:.1}px budget"

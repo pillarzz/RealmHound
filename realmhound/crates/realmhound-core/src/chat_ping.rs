@@ -4,7 +4,10 @@
 //! whole. These two are opt-in extras that look at a message's *body*: one fires
 //! when the local character name (IGN) is mentioned, the other when a word the
 //! user configured appears. Both match whole words only, so a trigger of `abyss`
-//! never fires on `abyssal`.
+//! never fires on `abyssal`, and unrendered chat markup (`<j>`, `<sprite ...>`)
+//! is ignored before matching.
+
+use std::borrow::Cow;
 
 /// Longest trigger text accepted for one custom-chat variant. The settings
 /// field enforces the same cap, so a stored variant can never exceed it.
@@ -21,6 +24,52 @@ pub const CUSTOM_CHAT_ALERTS_MAX: usize = 20;
 /// `Bob` while `Bobsled` does not.
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Whether the contents of `<...>` are chat markup the game client does not
+/// render as text: inline sprite tags and short alphanumeric tags (including
+/// the random `<j>`/`<x>` noise bots insert between letters).
+fn is_unrendered_chat_tag(inner: &str) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    if inner
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sprite name="))
+    {
+        return true;
+    }
+    let core = inner.strip_prefix('/').unwrap_or(inner);
+    !core.is_empty() && core.len() <= 12 && core.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Remove client-unrendered `<...>` markup from chat text before matching.
+///
+/// Tags are removed without inserting spaces, so `a<j>b` becomes `ab` rather
+/// than `a b` -- preserving the rendered word boundaries.
+fn strip_unrendered_chat_tags(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') || !text.contains('>') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            out.push_str(&rest[open..]);
+            return Cow::Owned(out);
+        };
+        let inner = &after_open[..close];
+        if is_unrendered_chat_tag(inner) {
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[open..open + 1 + close + 1]);
+            rest = &after_open[close + 1..];
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// True if `text` contains `needle` as a whole word, ASCII-case-insensitively.
@@ -41,9 +90,9 @@ pub fn contains_word(text: &str, needle: &str) -> bool {
 pub struct NormalizedChatBody(String);
 
 impl NormalizedChatBody {
-    /// Normalize a message body for matching.
+    /// Normalize a message body for matching, dropping unrendered chat markup.
     pub fn new(body: &str) -> Self {
-        Self(body.to_lowercase())
+        Self(strip_unrendered_chat_tags(body).to_lowercase())
     }
 
     /// True if the body contains `needle` as a whole word,
@@ -339,5 +388,43 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         assert!(normalize_trigger_words(&words).chars().count() <= CUSTOM_CHAT_TEXT_TOTAL_MAX);
+    }
+
+    #[test]
+    fn invisible_chat_tags_do_not_match_custom_triggers() {
+        // Bot messages sprinkle invisible aliases like <j> between letters; the
+        // rendered message contains no standalone "j".
+        assert!(!contains_word("DS<j>C.g<q>g/Famazon", "j"));
+        assert!(!pings_for("DS<j>C.g<q>g/Famazon", None, "j").custom_chat);
+        // The tag character can be any letter/digit and can vary per message.
+        assert!(!contains_word("DS<x>C.g<9>g/Fa<ab>mazon", "j"));
+        assert!(!contains_word("DS<x>C.g<9>g/Fa<ab>mazon", "ab"));
+        // Emote markup attributes are not message words either.
+        assert!(!contains_word("hello <sprite name=shiny>", "shiny"));
+        assert!(!contains_word(
+            "hello <sprite name=\"Bunny_Knife\">",
+            "bunny"
+        ));
+    }
+
+    #[test]
+    fn tag_stripping_preserves_rendered_words_and_boundaries() {
+        // A real, rendered word still matches next to a tag.
+        assert!(contains_word("j <j>", "j"));
+        assert!(contains_word("j<sprite name=shiny>", "j"));
+        assert!(contains_word("party <j> j now", "j"));
+        // Removing a tag joins its neighbors exactly as the client renders them.
+        assert!(!contains_word("a<j>b", "a"));
+        assert!(!contains_word("a<j>b", "b"));
+        // Unmatched angle brackets are ordinary rendered text.
+        assert!(contains_word("a < j", "j"));
+        assert_eq!(strip_unrendered_chat_tags("a < b > c"), "a < b > c");
+    }
+
+    #[test]
+    fn invisible_chat_tags_do_not_trigger_ign_mentions() {
+        assert!(!pings_for("hey <Bob>", Some("Bob"), "").ign_mention);
+        assert!(!pings_for("hey <sprite name=Bob>", Some("Bob"), "").ign_mention);
+        assert!(pings_for("hey Bob <x>", Some("Bob"), "").ign_mention);
     }
 }

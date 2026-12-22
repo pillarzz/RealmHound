@@ -65,6 +65,89 @@ pub enum VaultFetchState {
     Error(String),
 }
 
+#[derive(Clone)]
+struct ClipVaultHeader {
+    sub: VaultSubTab,
+    label: String,
+    is_seasonal: bool,
+}
+
+/// Image-clip scroll override threaded through the vault grids.
+struct ClipScroll<'a> {
+    offset: egui::Vec2,
+    report: &'a mut crate::image_clip::ClipReport,
+    header: Option<ClipVaultHeader>,
+    prelude: Option<(String, String)>,
+}
+
+impl ClipScroll<'_> {
+    fn fill<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        self.report.viewport_rect = out.inner_rect;
+        self.report.viewport_size = out.inner_rect.size();
+        self.report.content_size = out.content_size;
+        self.report.applied_offset = out.state.offset;
+        self.report.content_width = Some(out.content_size.x.max(1.0));
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct VaultSubtabCounts {
+    vault_count: usize,
+    vault_slots: usize,
+    gift_count: usize,
+    mat_count: usize,
+    mat_slots: usize,
+    pot_count: usize,
+    pot_slots: usize,
+    spoils_count: usize,
+}
+
+impl VaultSubtabCounts {
+    fn compute(
+        has_live: bool,
+        live_storage: &Option<LiveVaultStorage>,
+        api_data: &AccountData,
+    ) -> Self {
+        if has_live {
+            let s = live_storage.as_ref().unwrap();
+            Self {
+                vault_count: s.vault_item_count(),
+                vault_slots: s.vault_items.len(),
+                gift_count: s.gift_item_count(),
+                mat_count: s.material_item_count(),
+                mat_slots: s.material_items.len(),
+                pot_count: s.potion_item_count(),
+                pot_slots: s.potion_items.len(),
+                spoils_count: s.spoils_item_count(),
+            }
+        } else {
+            Self {
+                vault_count: api_data.vault.total_items(),
+                vault_slots: api_data.vault.chest_count() * 8,
+                gift_count: api_data.gifts.count(),
+                mat_count: api_data.materials.total_items(),
+                mat_slots: api_data.materials.chest_count() * 8,
+                pot_count: api_data.potions.item_count(),
+                pot_slots: api_data.potions.slot_count(),
+                spoils_count: 0,
+            }
+        }
+    }
+
+    fn label(&self, tab: VaultSubTab) -> String {
+        match tab {
+            VaultSubTab::Vault => format!("Vault ({}/{})", self.vault_count, self.vault_slots),
+            VaultSubTab::Gifts => format!("Gifts ({})", self.gift_count),
+            VaultSubTab::Storage => format!(
+                "Materials & Potions ({}/{})",
+                self.mat_count + self.pot_count,
+                self.mat_slots + self.pot_slots
+            ),
+            VaultSubTab::Spoils => format!("Spoils ({})", self.spoils_count),
+        }
+    }
+}
+
 /// Vault panel state.
 pub struct VaultPanel {
     /// Current fetch state
@@ -88,6 +171,8 @@ pub struct VaultPanel {
     /// path itself; this is the functional API cache, split from debug-only API
     /// response diagnostics.
     char_list_cache_path: std::path::PathBuf,
+    /// Last rendered sub-tab content viewport size, reused by image clips.
+    clip_viewport: egui::Vec2,
 }
 
 impl VaultPanel {
@@ -120,6 +205,7 @@ impl VaultPanel {
             live_vault_from_cache: has_data, // Mark as cached if we have data
             token_captured_at: None,
             char_list_cache_path,
+            clip_viewport: egui::Vec2::ZERO,
         }
     }
 
@@ -336,6 +422,7 @@ impl VaultPanel {
         character_cache: Option<&CharacterCache>,
         shadcn: &Shadcn,
         api_refresh_allowed: bool,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
         self.token_captured_at = token_captured_at;
         self.check_api_result();
@@ -367,6 +454,7 @@ impl VaultPanel {
                     character_cache,
                     shadcn,
                     api_refresh_allowed,
+                    image_clip,
                 );
             }
             VaultFetchState::Error(msg) => {
@@ -482,6 +570,7 @@ impl VaultPanel {
         character_cache: Option<&CharacterCache>,
         shadcn: &Shadcn,
         api_refresh_allowed: bool,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
         // Check if we have any data (API or live)
         let has_api_data = data.vault.chest_count() > 0
@@ -581,6 +670,7 @@ impl VaultPanel {
                 sprite_renderer,
                 character_cache,
                 shadcn,
+                image_clip,
             ),
             VaultTopTab::Seasonal => self.render_vault_view(
                 ui,
@@ -590,6 +680,7 @@ impl VaultPanel {
                 sprite_renderer,
                 character_cache,
                 shadcn,
+                image_clip,
             ),
         }
     }
@@ -659,6 +750,29 @@ impl VaultPanel {
         }
     }
 
+    fn render_clip_header(
+        ui: &mut egui::Ui,
+        sprite_renderer: &mut SpriteRenderer,
+        header: &ClipVaultHeader,
+    ) {
+        ui.add_space(6.0);
+        let _ = sprite_renderer.render_icon_button(
+            ui,
+            get_vault_subtab_icon(header.sub, header.is_seasonal),
+            &header.label,
+            true,
+            None,
+            None,
+        );
+        ui.add_space(8.0);
+    }
+
+    fn render_clip_prelude(ui: &mut egui::Ui, title: &str, body: &str) {
+        ui.label(RichText::new(title).color(Color32::WHITE));
+        ui.label(RichText::new(body).small().color(Color32::GRAY));
+        ui.add_space(5.0);
+    }
+
     /// Render a specific vault type (regular or seasonal).
     fn render_vault_view(
         &mut self,
@@ -669,6 +783,7 @@ impl VaultPanel {
         sprite_renderer: &mut SpriteRenderer,
         character_cache: Option<&CharacterCache>,
         shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
         let source = self.get_data_source(vault_type, api_data);
         let live_storage = self
@@ -715,48 +830,13 @@ impl VaultPanel {
         // Sub-tabs with item counts (same secondary band as the top tabs)
         shadcn.header_band_stacked_divided(ui, shadcn.secondary_header_fill(), |ui| {
             shadcn.band_row(ui, |ui| {
-                // Calculate counts
-                let (
-                    vault_count,
-                    vault_slots,
-                    gift_count,
-                    mat_count,
-                    mat_slots,
-                    pot_count,
-                    pot_slots,
-                    spoils_count,
-                ) = if has_live {
-                    let s = live_storage.as_ref().unwrap();
-                    (
-                        s.vault_item_count(),
-                        s.vault_items.len(),
-                        s.gift_item_count(),
-                        s.material_item_count(),
-                        s.material_items.len(),
-                        s.potion_item_count(),
-                        s.potion_items.len(),
-                        s.spoils_item_count(),
-                    )
-                } else {
-                    // API data (only for regular)
-                    (
-                        api_data.vault.total_items(),
-                        api_data.vault.chest_count() * 8,
-                        api_data.gifts.count(),
-                        api_data.materials.total_items(),
-                        api_data.materials.chest_count() * 8,
-                        api_data.potions.item_count(),
-                        api_data.potions.slot_count(),
-                        0,
-                    )
-                };
-
+                let counts = VaultSubtabCounts::compute(has_live, &live_storage, api_data);
                 let is_seasonal = vault_type == VaultType::Seasonal;
                 Self::render_subtab_button(
                     ui,
                     sub_tab,
                     VaultSubTab::Vault,
-                    &format!("Vault ({}/{})", vault_count, vault_slots),
+                    &counts.label(VaultSubTab::Vault),
                     is_seasonal,
                     sprite_renderer,
                 );
@@ -764,7 +844,7 @@ impl VaultPanel {
                     ui,
                     sub_tab,
                     VaultSubTab::Gifts,
-                    &format!("Gifts ({})", gift_count),
+                    &counts.label(VaultSubTab::Gifts),
                     is_seasonal,
                     sprite_renderer,
                 );
@@ -772,31 +852,39 @@ impl VaultPanel {
                     ui,
                     sub_tab,
                     VaultSubTab::Storage,
-                    &format!(
-                        "Materials & Potions ({}/{})",
-                        mat_count + pot_count,
-                        mat_slots + pot_slots
-                    ),
+                    &counts.label(VaultSubTab::Storage),
                     is_seasonal,
                     sprite_renderer,
                 );
 
                 // Spoils tab only for regular vault
-                if vault_type == VaultType::Regular && spoils_count > 0 {
+                if vault_type == VaultType::Regular && counts.spoils_count > 0 {
                     Self::render_subtab_button(
                         ui,
                         sub_tab,
                         VaultSubTab::Spoils,
-                        &format!("Spoils ({})", spoils_count),
+                        &counts.label(VaultSubTab::Spoils),
                         is_seasonal,
                         sprite_renderer,
                     );
                 }
+                ui.separator();
+                let top = match vault_type {
+                    VaultType::Regular => VaultTopTab::Regular,
+                    VaultType::Seasonal => VaultTopTab::Seasonal,
+                };
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::Vault { top, sub: *sub_tab },
+                    image_clip,
+                );
             });
         });
 
         // Render the selected sub-tab
-        match *sub_tab {
+        let current_sub = *sub_tab;
+        self.clip_viewport = ui.available_size();
+        match current_sub {
             VaultSubTab::Vault => Self::render_vault_items(
                 ui,
                 vault_type,
@@ -804,6 +892,7 @@ impl VaultPanel {
                 has_live,
                 &live_storage,
                 sprite_renderer,
+                None,
             ),
             VaultSubTab::Gifts => Self::render_gift_items(
                 ui,
@@ -812,6 +901,7 @@ impl VaultPanel {
                 has_live,
                 &live_storage,
                 sprite_renderer,
+                None,
             ),
             VaultSubTab::Storage => Self::render_storage_items(
                 ui,
@@ -821,8 +911,11 @@ impl VaultPanel {
                 &live_storage,
                 sprite_renderer,
                 character_cache,
+                None,
             ),
-            VaultSubTab::Spoils => Self::render_spoils_items(ui, &live_storage, sprite_renderer),
+            VaultSubTab::Spoils => {
+                Self::render_spoils_items(ui, &live_storage, sprite_renderer, None)
+            }
         }
     }
 
@@ -834,6 +927,7 @@ impl VaultPanel {
         has_live: bool,
         live_storage: &Option<LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
+        clip: Option<&mut ClipScroll>,
     ) {
         if has_live {
             let items = &live_storage.as_ref().unwrap().vault_items;
@@ -841,7 +935,7 @@ impl VaultPanel {
                 ui.label("No vault data captured yet.");
                 return;
             }
-            Self::render_live_item_grid(ui, "vault_grid", items, sprite_renderer);
+            Self::render_live_item_grid(ui, "vault_grid", items, sprite_renderer, clip);
         } else if vault_type == VaultType::Regular {
             // Fall back to API data
             if api_data.vault.chest_count() == 0 {
@@ -854,7 +948,7 @@ impl VaultPanel {
                 .iter()
                 .flat_map(|chest| chest.items.iter())
                 .collect();
-            Self::render_api_item_grid(ui, "vault_grid", &all_items, sprite_renderer);
+            Self::render_api_item_grid(ui, "vault_grid", &all_items, sprite_renderer, clip);
         } else {
             ui.label("No vault data captured yet.");
         }
@@ -868,6 +962,7 @@ impl VaultPanel {
         has_live: bool,
         live_storage: &Option<LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
+        clip: Option<&mut ClipScroll>,
     ) {
         if has_live {
             let items = &live_storage.as_ref().unwrap().gift_items;
@@ -875,7 +970,7 @@ impl VaultPanel {
                 ui.label("No gifts captured yet.");
                 return;
             }
-            Self::render_live_item_grid(ui, "gifts_grid", items, sprite_renderer);
+            Self::render_live_item_grid(ui, "gifts_grid", items, sprite_renderer, clip);
         } else if vault_type == VaultType::Regular {
             if api_data.gifts.count() == 0 {
                 ui.label("No gifts available.");
@@ -886,6 +981,7 @@ impl VaultPanel {
                 "gifts_grid",
                 &api_data.gifts.items.iter().collect::<Vec<_>>(),
                 sprite_renderer,
+                clip,
             );
         } else {
             ui.label("No gifts captured yet.");
@@ -901,11 +997,36 @@ impl VaultPanel {
         live_storage: &Option<LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
         character_cache: Option<&CharacterCache>,
+        mut clip: Option<&mut ClipScroll>,
     ) {
-        let nav = super::scroll_nav::ScrollNav::read(ui, "vault_storage_scroll");
+        let nav = if clip.is_none() {
+            Some(super::scroll_nav::ScrollNav::read(
+                ui,
+                "vault_storage_scroll",
+            ))
+        } else {
+            None
+        };
         let mut area = ScrollArea::vertical().auto_shrink([false, false]);
-        area = nav.apply(area);
+        if let Some(clip) = clip.as_ref() {
+            area = area
+                .id_salt("image_clip_vault_scroll")
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip.offset.y);
+        } else if let Some(nav) = &nav {
+            area = nav.apply(area);
+        }
+        let header = clip.as_ref().and_then(|c| c.header.clone());
+        let prelude = clip.as_ref().and_then(|c| c.prelude.clone());
         let out = area.show(ui, |ui| {
+            if let Some(header) = &header {
+                Self::render_clip_header(ui, sprite_renderer, header);
+            }
+            if let Some((title, body)) = &prelude {
+                Self::render_clip_prelude(ui, title, body);
+            }
             if has_live {
                 let storage = live_storage.as_ref().unwrap();
 
@@ -1044,7 +1165,11 @@ impl VaultPanel {
                 }
             }
         });
-        nav.store(ui, &out);
+        if let Some(clip) = clip.as_deref_mut() {
+            clip.fill(&out);
+        } else if let Some(nav) = &nav {
+            nav.store(ui, &out);
+        }
     }
 
     /// Render seasonal spoils items (only in regular vault).
@@ -1052,6 +1177,7 @@ impl VaultPanel {
         ui: &mut egui::Ui,
         live_storage: &Option<LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
+        mut clip: Option<&mut ClipScroll>,
     ) {
         if let Some(storage) = live_storage {
             if storage.spoils_items.is_empty() {
@@ -1059,15 +1185,23 @@ impl VaultPanel {
                 return;
             }
 
-            ui.label(RichText::new("Seasonal Spoils Chest").color(Color32::WHITE));
-            ui.label(
-                RichText::new("At the end of each season the contents of your Seasonal Vault, Seasonal Materials Chest and Seasonal Pet Inventories will be transfered here")
-                    .small()
-                    .color(Color32::GRAY)
-            );
-            ui.add_space(5.0);
+            const SPOILS_TITLE: &str = "Seasonal Spoils Chest";
+            const SPOILS_BODY: &str = "At the end of each season the contents of your Seasonal Vault, Seasonal Materials Chest and Seasonal Pet Inventories will be transfered here";
+            if let Some(clip) = clip.as_deref_mut() {
+                clip.prelude = Some((SPOILS_TITLE.to_string(), SPOILS_BODY.to_string()));
+            } else {
+                ui.label(RichText::new(SPOILS_TITLE).color(Color32::WHITE));
+                ui.label(RichText::new(SPOILS_BODY).small().color(Color32::GRAY));
+                ui.add_space(5.0);
+            }
 
-            Self::render_live_item_grid(ui, "spoils_grid", &storage.spoils_items, sprite_renderer);
+            Self::render_live_item_grid(
+                ui,
+                "spoils_grid",
+                &storage.spoils_items,
+                sprite_renderer,
+                clip,
+            );
         } else {
             ui.label("No seasonal spoils data captured yet.");
         }
@@ -1383,15 +1517,37 @@ impl VaultPanel {
         grid_id: &str,
         items: &[LiveVaultItem],
         sprite_renderer: &mut SpriteRenderer,
+        mut clip: Option<&mut ClipScroll>,
     ) {
         let available_width = ui.available_width();
         let available_height = ui.available_height();
         let columns = Self::calculate_column_layout(items.len(), available_width, available_height);
 
-        let nav = super::scroll_nav::ScrollNav::read(ui, grid_id);
+        let nav = if clip.is_none() {
+            Some(super::scroll_nav::ScrollNav::read(ui, grid_id))
+        } else {
+            None
+        };
         let mut area = ScrollArea::vertical().auto_shrink([false, false]);
-        area = nav.apply(area);
+        if let Some(clip) = clip.as_ref() {
+            area = area
+                .id_salt("image_clip_vault_scroll")
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip.offset.y);
+        } else if let Some(nav) = &nav {
+            area = nav.apply(area);
+        }
+        let header = clip.as_ref().and_then(|c| c.header.clone());
+        let prelude = clip.as_ref().and_then(|c| c.prelude.clone());
         let out = area.show(ui, |ui| {
+            if let Some(header) = &header {
+                Self::render_clip_header(ui, sprite_renderer, header);
+            }
+            if let Some((title, body)) = &prelude {
+                Self::render_clip_prelude(ui, title, body);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 let mut offset = 0;
                 for (col_idx, &col_item_count) in columns.iter().enumerate() {
@@ -1421,7 +1577,11 @@ impl VaultPanel {
                 }
             });
         });
-        nav.store(ui, &out);
+        if let Some(clip) = clip.as_deref_mut() {
+            clip.fill(&out);
+        } else if let Some(nav) = &nav {
+            nav.store(ui, &out);
+        }
     }
 
     /// Render a grid of live vault items without scroll area.
@@ -1450,15 +1610,37 @@ impl VaultPanel {
         grid_id: &str,
         items: &[&StorageItem],
         sprite_renderer: &mut SpriteRenderer,
+        mut clip: Option<&mut ClipScroll>,
     ) {
         let available_width = ui.available_width();
         let available_height = ui.available_height();
         let columns = Self::calculate_column_layout(items.len(), available_width, available_height);
 
-        let nav = super::scroll_nav::ScrollNav::read(ui, grid_id);
+        let nav = if clip.is_none() {
+            Some(super::scroll_nav::ScrollNav::read(ui, grid_id))
+        } else {
+            None
+        };
         let mut area = ScrollArea::vertical().auto_shrink([false, false]);
-        area = nav.apply(area);
+        if let Some(clip) = clip.as_ref() {
+            area = area
+                .id_salt("image_clip_vault_scroll")
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip.offset.y);
+        } else if let Some(nav) = &nav {
+            area = nav.apply(area);
+        }
+        let header = clip.as_ref().and_then(|c| c.header.clone());
+        let prelude = clip.as_ref().and_then(|c| c.prelude.clone());
         let out = area.show(ui, |ui| {
+            if let Some(header) = &header {
+                Self::render_clip_header(ui, sprite_renderer, header);
+            }
+            if let Some((title, body)) = &prelude {
+                Self::render_clip_prelude(ui, title, body);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 let mut offset = 0;
                 for (col_idx, &col_item_count) in columns.iter().enumerate() {
@@ -1488,7 +1670,11 @@ impl VaultPanel {
                 }
             });
         });
-        nav.store(ui, &out);
+        if let Some(clip) = clip.as_deref_mut() {
+            clip.fill(&out);
+        } else if let Some(nav) = &nav {
+            nav.store(ui, &out);
+        }
     }
 
     /// Render a grid of API storage items without scroll area.
@@ -1551,6 +1737,13 @@ impl VaultPanel {
 
 impl Panel for VaultPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
+        if let Some(mut clip) = ctx.clip.take() {
+            if let crate::image_clip::ClipTarget::Vault { top, sub } = clip.target {
+                self.render_clip(ui, ctx, top, sub, &mut clip);
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
         // Use account_data.characters as the character cache source
         self.render(
             ui,
@@ -1560,8 +1753,103 @@ impl Panel for VaultPanel {
             Some(&ctx.account_data.characters),
             ctx.shadcn,
             ctx.api_refresh_allowed,
+            ctx.image_clip,
         );
         vec![]
+    }
+}
+
+impl VaultPanel {
+    fn render_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        top: VaultTopTab,
+        sub: VaultSubTab,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let data = match &self.fetch_state {
+            VaultFetchState::Loaded { data, .. } => (**data).clone(),
+            _ => return,
+        };
+        let vault_type = match top {
+            VaultTopTab::Regular => VaultType::Regular,
+            VaultTopTab::Seasonal => VaultType::Seasonal,
+        };
+        let live_storage = self
+            .live_vault_data
+            .as_ref()
+            .map(|d| d.get(vault_type).clone());
+        let has_live = live_storage.as_ref().map(|s| s.has_data()).unwrap_or(false);
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let size = crate::image_clip::fixed_viewport_size(ui, wanted);
+        let counts = VaultSubtabCounts::compute(has_live, &live_storage, &data);
+        let header = ClipVaultHeader {
+            sub,
+            label: counts.label(sub),
+            is_seasonal: vault_type == VaultType::Seasonal,
+        };
+        let mut report = clip.report;
+        let mut clip_scroll = ClipScroll {
+            offset: clip.offset,
+            report: &mut report,
+            header: Some(header),
+            prelude: None,
+        };
+        let sprite_renderer = &mut *ctx.sprite_renderer;
+        let character_cache = Some(&ctx.account_data.characters);
+        let child_rect =
+            ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                match sub {
+                    VaultSubTab::Vault => Self::render_vault_items(
+                        ui,
+                        vault_type,
+                        &data,
+                        has_live,
+                        &live_storage,
+                        sprite_renderer,
+                        Some(&mut clip_scroll),
+                    ),
+                    VaultSubTab::Gifts => Self::render_gift_items(
+                        ui,
+                        vault_type,
+                        &data,
+                        has_live,
+                        &live_storage,
+                        sprite_renderer,
+                        Some(&mut clip_scroll),
+                    ),
+                    VaultSubTab::Storage => Self::render_storage_items(
+                        ui,
+                        vault_type,
+                        &data,
+                        has_live,
+                        &live_storage,
+                        sprite_renderer,
+                        character_cache,
+                        Some(&mut clip_scroll),
+                    ),
+                    VaultSubTab::Spoils => Self::render_spoils_items(
+                        ui,
+                        &live_storage,
+                        sprite_renderer,
+                        Some(&mut clip_scroll),
+                    ),
+                }
+            })
+            .response
+            .rect;
+        if report.viewport_rect == egui::Rect::NOTHING {
+            report.viewport_rect = child_rect;
+            report.viewport_size = child_rect.size();
+            report.content_size = child_rect.size();
+            report.applied_offset = egui::Vec2::ZERO;
+        }
+        clip.report = report;
     }
 }
 

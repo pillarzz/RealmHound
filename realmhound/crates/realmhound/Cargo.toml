@@ -52,6 +52,9 @@ rodio = "0.19"
 # Native file dialogs for custom sound selection, and message boxes off Windows
 rfd = "0.15"
 
+# Clipboard text/images on non-Windows and image clipboard on Windows.
+arboard = { version = "3", features = ["wayland-data-control"] }
+
 # Profiling (opt-in via the `profiling` feature)
 puffin = { version = "0.20", optional = true }
 puffin_egui = { version = "0.30", optional = true }
@@ -61,10 +64,6 @@ puffin_http = { version = "0.17", optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 raw-window-handle = "0.6"
-
-[target.'cfg(not(windows))'.dependencies]
-# Clipboard reads and background writes for the dungeon callout (Windows uses the Win32 API).
-arboard = { version = "3", features = ["wayland-data-control"] }
 
 [target.'cfg(unix)'.dependencies]
 # Advisory lock file standing in for the Windows named single-instance mutex.

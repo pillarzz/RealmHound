@@ -981,11 +981,22 @@ impl SpriteRenderer {
     /// Refresh the account unlock state behind the tooltip's `OWNED` tag: the
     /// wardrobe ids (skins, emotes, pet skins) and both forge blueprint lists.
     /// Skips the rebuild when the account generation is unchanged.
+    #[cfg(test)]
     pub fn update_owned_unlocks(&mut self, account_data: &realmhound_core::vault::AccountData) {
-        if self.owned_unlocks_generation == account_data.generation {
+        self.update_owned_unlocks_with_gen(account_data, account_data.generation);
+    }
+
+    /// Same as [`Self::update_owned_unlocks`], keyed on an explicit unlocks
+    /// generation counter so dust/fame/stat ticks do not rebuild the map.
+    pub fn update_owned_unlocks_with_gen(
+        &mut self,
+        account_data: &realmhound_core::vault::AccountData,
+        unlocks_gen: u64,
+    ) {
+        if self.owned_unlocks_generation == unlocks_gen {
             return;
         }
-        self.owned_unlocks_generation = account_data.generation;
+        self.owned_unlocks_generation = unlocks_gen;
         self.owned_unlocks = OwnedUnlocks::from_account_data(account_data);
     }
 

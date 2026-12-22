@@ -47,6 +47,9 @@ mod ui_ext;
 mod virtual_list;
 
 #[cfg(test)]
+mod ui_perf_bench;
+
+#[cfg(test)]
 mod test_support {
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};

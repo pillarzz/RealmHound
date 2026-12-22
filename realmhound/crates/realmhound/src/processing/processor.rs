@@ -1,6 +1,6 @@
 //! The `PacketProcessor` owns the full packet-processing model and runs the
 //! entire `process_packets` + `dispatch_event` pipeline, emitting derived
-//! [`UiUpdate`]s and maintaining a coalesced [`ViewState`] snapshot.
+//! [`WorkerAction`]s and maintaining a coalesced [`ViewState`] snapshot.
 //!
 //! Session 1: driven synchronously from the UI's `update()`. Session 2 moves it
 //! onto a worker thread; the public surface (`process_available`, `apply_control`,
@@ -30,6 +30,7 @@ use realmhound_core::{
     GameEvent, GameSession, PacketRouter, RouteResult, Settings,
 };
 
+use super::party_alerts::{party_alerts, PartyAlertTracker};
 use super::realm_discovery::RealmDiscovery;
 use crate::panels::chat::{ChatMessage, ChatType};
 use crate::processing::mission_tracker::{MissionTracker, MissionView};
@@ -38,10 +39,11 @@ use crate::sound::SoundType;
 use super::contract::{
     AccountOperationScope, AudioCommand, ControlMsg, DbCloseError, EncounterSet, EncounterView,
     FeedContext, FeedContextEntry, FeedContextEvent, LiveEventEntry, LiveEventView,
-    LiveEventWindow, PartyMemberView, PartyView, QuestView, TokenState, UiPayload, UiUpdate,
-    ViewState,
+    LiveEventWindow, LiveLootSnapshot, PartyMemberView, PartyView, QuestView, TokenState,
+    ViewState, WorkerAction,
 };
 use realmhound_core::account::{AccountId, AccountKey};
+use realmhound_core::watchlist::Watchlist;
 
 /// Player appearance observed from world updates, kept across party refreshes.
 #[derive(Clone)]
@@ -291,7 +293,7 @@ fn parse_area_unlock_json(message: &str) -> Option<AreaUnlockMsg> {
 }
 
 /// The full packet-processing model. Owns the game session, combat engine,
-/// loot tracker, and account data, and emits [`UiUpdate`]s for the UI.
+/// loot tracker, and account data, and emits [`WorkerAction`]s for the worker.
 /// Worker-side record of a recent boss callout for alert dedup.
 struct RecentBossCallAlert {
     boss_id: i32,
@@ -368,12 +370,27 @@ pub struct PacketProcessor {
     // --- View bookkeeping ---
     /// Bumps on every character-cache mutation (drives the characters mirror).
     char_view_gen: u64,
+    /// Bumps only when character/pet/vault inventories change (not on fame/stat/dust ticks).
+    inventory_gen: u64,
+    /// Bumps only when wardrobe unlocks or forge blueprints change.
+    unlocks_gen: u64,
     /// Bumps on every live-vault mutation (drives vault/Treasury resync).
     vault_view_gen: u64,
-    /// Monotonic sequence for emitted updates.
-    seq: u64,
-    /// Scratch buffer of updates emitted for the current `process_available` call.
-    updates: Vec<UiUpdate>,
+    /// Bumps when stored Combat History cards change without a new fight row.
+    combat_history_rev: u64,
+    /// Bumps when one or more loot drops were recorded or repaired.
+    loot_history_rev: u64,
+    /// Lossless worker-owned session Live Loot tally and recent list.
+    live_loot: LiveLootSnapshot,
+    /// Scratch buffer of worker-only side effects emitted for the current batch.
+    actions: Vec<WorkerAction>,
+    /// Watchlist snapshot for worker-side banlist/watchlist party alerts.
+    watchlist: Watchlist,
+    /// Per-party-stay dedup state for banlist/watchlist Live Feed alerts.
+    party_alert_tracker: PartyAlertTracker,
+    /// Test-only record of dispatched events for candidate-buffer replay tests.
+    #[cfg(test)]
+    dispatched_events: Vec<GameEvent>,
     repaired_combat_dirty: bool,
     repaired_loot_dirty: bool,
     loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog,
@@ -601,9 +618,17 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
@@ -722,9 +747,17 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
@@ -795,9 +828,17 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
@@ -892,6 +933,8 @@ impl PacketProcessor {
             account_verified: self.session.connection.is_account_verified(),
             ignored_count: self.reassembler.ignored_count(),
             char_view_gen: self.char_view_gen,
+            inventory_gen: self.inventory_gen,
+            unlocks_gen: self.unlocks_gen,
             vault_view_gen: self.vault_view_gen,
             account_generation: self.account_data.generation(),
             capture_health: metrics.health(),
@@ -912,6 +955,9 @@ impl PacketProcessor {
             quest_rev: self.quest_rev,
             live_event_rev: self.live_events.rev,
             feed_rev: self.feed.rev,
+            combat_history_rev: self.combat_history_rev,
+            loot_history_rev: self.loot_history_rev,
+            live_loot_rev: self.live_loot.rev,
             loot_boost_secs: self.session.player.loot_boost_secs,
             map_pauses_boost_timers: self.live_char_id.is_none()
                 || self.session.map.pauses_boost_timers(),
@@ -933,8 +979,9 @@ impl PacketProcessor {
         self.party.clone()
     }
 
-    pub fn party_rev(&self) -> u64 {
-        self.party.rev
+    /// The authoritative Live Loot session tally & recent drops.
+    pub fn live_loot_snapshot(&self) -> LiveLootSnapshot {
+        self.live_loot.clone()
     }
 
     /// Shared settings handle for worker-side side effects.
@@ -1226,7 +1273,7 @@ impl PacketProcessor {
                 } = &mut entry.event
                 {
                     *stored = origin.clone().unwrap_or_default();
-                    Some(UiPayload::DungeonCallout {
+                    Some(WorkerAction::DungeonCallout {
                         display_name: display_name.clone(),
                         modifiers: modifiers.clone(),
                         grade: grade.clone(),
@@ -1507,7 +1554,7 @@ impl PacketProcessor {
                         self.token_gen = self.token_gen.wrapping_add(1);
                     }
                 }
-                self.emit(UiPayload::AccessTokenCaptured(cred.token));
+                self.emit(WorkerAction::AccessTokenCaptured(cred.token));
             }
         }
     }
@@ -1617,7 +1664,7 @@ impl PacketProcessor {
         }
         let sets = crate::realm_event_sound::EventSets::from_assets();
         if let Some(trigger) = crate::realm_event_sound::resolve(&events, boss_id, text, &sets) {
-            self.emit(UiPayload::Audio(AudioCommand::PlayEvent {
+            self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
                 sound: trigger.sound,
                 custom_key: trigger.custom_key,
                 instance_id,
@@ -1756,6 +1803,7 @@ impl PacketProcessor {
                 self.account_data.characters.remove_character(char_id);
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             ControlMsg::MoveCharacter {
                 char_id,
@@ -1864,6 +1912,8 @@ impl PacketProcessor {
                     self.account_data.unlocked_blueprints_regular =
                         data.regular_forge_blueprints.clone();
                 }
+                self.unlocks_gen += 1;
+                self.inventory_gen += 1;
                 if data.account_credits.is_some()
                     || data.account_fame.is_some()
                     || data.account_star.is_some()
@@ -1910,12 +1960,17 @@ impl PacketProcessor {
                     self.mission_tracker.apply_player_missions(progress);
                 }
             }
+            ControlMsg::SetWatchlist(watchlist) => {
+                self.watchlist = watchlist;
+            }
+            ControlMsg::ResetLiveLoot => {
+                self.live_loot.reset();
+            }
             // Capture-lifecycle messages are handled by the worker loop, not the
             // processor; ignore them here for exhaustiveness.
             ControlMsg::StartCapture(_)
             | ControlMsg::StopCapture
             | ControlMsg::Shutdown
-            | ControlMsg::SetWatchlist(_)
             | ControlMsg::SetLiveDemand(_)
             | ControlMsg::StartHistoricalMaintenance => {}
         }
@@ -2344,8 +2399,13 @@ impl PacketProcessor {
     // -----------------------------------------------------------------------
 
     /// Whether lifecycle updates are waiting to be forwarded without packets.
-    pub fn has_pending_updates(&self) -> bool {
-        !self.updates.is_empty()
+    /// Replace the processor's watchlist snapshot (called on worker startup).
+    pub fn set_watchlist(&mut self, watchlist: Watchlist) {
+        self.watchlist = watchlist;
+    }
+
+    pub fn has_pending_actions(&self) -> bool {
+        !self.actions.is_empty()
     }
 
     /// Take loot insert failures since the last call for health reporting.
@@ -2353,11 +2413,11 @@ impl PacketProcessor {
         self.loot_tracker.drain_persistence_errors()
     }
 
-    /// Test-only: queue a chat update so worker-side persistence can be tested
-    /// without crafting an encrypted chat packet.
+    /// Test-only: queue a chat log action so worker-side persistence can be
+    /// tested without crafting an encrypted chat packet.
     #[cfg(test)]
     pub(crate) fn queue_chat_for_test(&mut self, message: ChatMessage) {
-        self.emit(UiPayload::Chat(message));
+        self.emit(WorkerAction::ChatLog(message));
     }
 
     pub fn historical_maintenance_batch(&mut self) -> Result<(bool, bool), String> {
@@ -2420,10 +2480,10 @@ impl PacketProcessor {
 
     pub fn publish_repaired_history(&mut self) {
         if std::mem::take(&mut self.repaired_combat_dirty) {
-            self.emit(UiPayload::CombatHistoryChanged);
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
         if std::mem::take(&mut self.repaired_loot_dirty) {
-            self.emit(UiPayload::LootBatchAdded);
+            self.loot_history_rev = self.loot_history_rev.wrapping_add(1);
         }
     }
 
@@ -2446,9 +2506,9 @@ impl PacketProcessor {
         self.pending_credential = None;
     }
 
-    /// Process a batch of raw captured packets, returning the ordered updates
-    /// the UI should apply.
-    pub fn process_available(&mut self, raw_packets: Vec<RawPacket>) -> Vec<UiUpdate> {
+    /// Process a batch of raw captured packets, returning the worker-local
+    /// side effects to execute.
+    pub fn process_available(&mut self, raw_packets: Vec<RawPacket>) -> Vec<WorkerAction> {
         realmhound_core::prof_function!();
         for raw_packet in raw_packets {
             if let Some(rec) = self.recorder.as_mut() {
@@ -2719,18 +2779,52 @@ impl PacketProcessor {
         self.mission_tracker
             .set_account(self.session.connection.detected_account_name.clone());
 
-        std::mem::take(&mut self.updates)
+        std::mem::take(&mut self.actions)
     }
 
-    /// Emit a `UiUpdate` with the next sequence number.
-    fn emit(&mut self, payload: UiPayload) {
-        self.seq += 1;
-        self.updates.push(UiUpdate {
-            seq: self.seq,
-            #[cfg(feature = "latency-diagnostics")]
-            enqueued_at: None,
-            payload,
-        });
+    /// Queue a worker-local side effect.
+    fn emit(&mut self, action: WorkerAction) {
+        self.actions.push(action);
+    }
+
+    /// Evaluate banlist/watchlist alerts for a party event and emit any
+    /// resulting Live Feed entries and audio cues.
+    fn evaluate_party_alerts(&mut self, event: &GameEvent) {
+        if self.party.rev != self.party_alert_tracker.last_party_rev {
+            self.party_alert_tracker.sync_party(&self.party);
+        }
+        let local_leader = self.party.is_local_leader;
+        let (party_settings, banlist_sound, watchlist_sound) = self
+            .settings
+            .read()
+            .map(|s| {
+                (
+                    s.party.clone(),
+                    s.sound.banlist_check,
+                    s.sound.watchlist_check,
+                )
+            })
+            .unwrap_or_default();
+        let outcome = party_alerts(
+            &self.watchlist,
+            &party_settings,
+            &mut self.party_alert_tracker,
+            event,
+            local_leader,
+        );
+        for alert in outcome.alerts {
+            self.record_live_event(alert);
+        }
+        if outcome.banlist_alerted && banlist_sound {
+            self.emit(WorkerAction::Audio(AudioCommand::Play(
+                SoundType::BanlistCheck,
+            )));
+        }
+        if outcome.watchlist_alerted && watchlist_sound {
+            self.emit(WorkerAction::Audio(AudioCommand::Play(
+                SoundType::WatchlistCheck,
+            )));
+        }
     }
 
     /// Emit the combined Lost Halls Rune-monument entry from the accumulated
@@ -2769,7 +2863,7 @@ impl PacketProcessor {
             contributions: contributions.clone(),
             thanks: eligible.clone(),
         });
-        self.emit(UiPayload::AreaUnlock {
+        self.emit(WorkerAction::AreaUnlock {
             title: "Sanctuary runes".to_string(),
             kind: AreaUnlockKind::Runes,
             contributions,
@@ -2822,7 +2916,7 @@ impl PacketProcessor {
             return;
         }
         for trigger in crate::enchant_sound::resolve(settings, &ids, catalog) {
-            self.emit(UiPayload::Audio(AudioCommand::PlayEvent {
+            self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
                 sound: crate::enchant_sound::ENCHANT_SOUND,
                 custom_key: trigger.custom_key,
                 instance_id: None,
@@ -2852,10 +2946,6 @@ impl PacketProcessor {
         if changed {
             self.account_data.bump_generation();
             self.char_view_gen += 1;
-            self.emit(UiPayload::SetVaultActivePet {
-                char_id,
-                instance_id,
-            });
             // The instance mapping just changed, so re-apply the detected pet's
             // buffered spawn status onto the freshly mapped instance: a pet's
             // full inventory + identity ride only in its spawn `Update`, which
@@ -2914,13 +3004,6 @@ impl PacketProcessor {
             changed = true;
         }
         for u in &updates {
-            self.emit(UiPayload::UpdateVaultPetSlot {
-                pet_instance_id,
-                seasonal,
-                slot: u.slot,
-                item_id: u.item_id,
-                stack_count: u.stack_count,
-            });
             if self.account_data.characters.update_pet_inventory_slot(
                 pet_instance_id,
                 seasonal,
@@ -2934,6 +3017,9 @@ impl PacketProcessor {
         if changed {
             self.account_data.bump_generation();
             self.char_view_gen += 1;
+            if !updates.is_empty() {
+                self.inventory_gen += 1;
+            }
         }
     }
 
@@ -2973,7 +3059,7 @@ impl PacketProcessor {
                         contributions: vec![(item_id, popper.clone())],
                         thanks: thanks.clone(),
                     });
-                    self.emit(UiPayload::AreaUnlock {
+                    self.emit(WorkerAction::AreaUnlock {
                         title: title.to_string(),
                         kind,
                         contributions: vec![(item_id, popper)],
@@ -3120,10 +3206,9 @@ impl PacketProcessor {
             return;
         }
 
-        // --- Phase 1: re-broadcast to transient panels ---
-        // The App applies this to quest / party / live_feed / vault via their
-        // existing `handle_event`. Chat and characters are resolved here.
-        self.emit(UiPayload::Broadcast(event.clone()));
+        // --- Phase 1: realm discovery ---
+        #[cfg(test)]
+        self.dispatched_events.push(event.clone());
         for update in self.realm_discovery.on_event(&event) {
             self.emit_realm_discovery(update);
         }
@@ -3139,7 +3224,10 @@ impl PacketProcessor {
                 // Unknown spawn stays unknown: never pretend `now` is the anchor.
                 self.portal_anchor = self.portal_spawns.get(&object_id).copied();
             }
-            GameEvent::PartyJoinRequestResponse(_) | GameEvent::ReconnectReceived { .. } => {}
+            GameEvent::PartyJoinRequestResponse(_) => {
+                self.evaluate_party_alerts(&event);
+            }
+            GameEvent::ReconnectReceived { .. } => {}
 
             GameEvent::QuestsReceived(ref response) => {
                 self.quests = Some(response.clone());
@@ -3169,6 +3257,7 @@ impl PacketProcessor {
             }
             GameEvent::PartyMemberJoined(ref member) => {
                 self.add_party_member(member.player_id, &member.name);
+                self.evaluate_party_alerts(&event);
             }
             GameEvent::PartyActionReceived {
                 player_id,
@@ -3177,6 +3266,7 @@ impl PacketProcessor {
                 // action 2 = Kicked, 6 = LeftParty
                 if action_id == 2 || action_id == 6 {
                     self.remove_party_member_by_id(player_id);
+                    self.party_alert_tracker.on_member_left_by_id(player_id);
                 }
             }
             GameEvent::PartyListReceived(ref party_info) => {
@@ -3194,6 +3284,7 @@ impl PacketProcessor {
                 self.party.is_local_leader = is_leader;
                 self.party.local_player_name = local_name.clone();
                 self.bump_party();
+                self.evaluate_party_alerts(&event);
             }
 
             // Character cache events (previously handled by CharactersPanel).
@@ -3219,6 +3310,7 @@ impl PacketProcessor {
                 }
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::CharacterXmlReceived { ref xml } => {
                 // Only ingest the account character list once the connection is
@@ -3238,6 +3330,7 @@ impl PacketProcessor {
                             }
                             self.account_data.mark_dirty();
                             self.char_view_gen += 1;
+                            self.inventory_gen += 1;
                         }
                         Err(e) => {
                             tracing::error!("[CHARACTERS] Failed to parse character XML: {}", e);
@@ -3255,6 +3348,7 @@ impl PacketProcessor {
                     .update_seasonal_status(char_id, is_seasonal);
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::CrucibleStatusReceived { char_id, is_active } => {
                 self.account_data
@@ -3474,6 +3568,7 @@ impl PacketProcessor {
                         );
                         self.account_data.mark_dirty();
                         self.char_view_gen += 1;
+                        self.inventory_gen += 1;
                     }
                 }
 
@@ -3540,7 +3635,7 @@ impl PacketProcessor {
                     origin.map_seed = fp;
                 }
                 let origin = self.feed.current.dungeon_origin.clone();
-                self.emit(UiPayload::DungeonCallout {
+                self.emit(WorkerAction::DungeonCallout {
                     display_name: display_name.clone(),
                     modifiers: dungeon_modifiers.clone(),
                     grade: dungeon_grade.clone(),
@@ -3640,12 +3735,12 @@ impl PacketProcessor {
                         .unwrap_or((false, false));
                     match outline_kind(dungeon_modifiers) {
                         OutlineKind::Golden if dimitus => {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::DimitusAlert,
                             )));
                         }
                         OutlineKind::Red if bad_mod => {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::BadModWarning,
                             )));
                         }
@@ -3662,6 +3757,7 @@ impl PacketProcessor {
                     .update_vault_from_packet(packet, vault_type);
                 // Drives vault + Treasury live-vault resync.
                 self.vault_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::ForgeUnlockedBlueprints {
                 seasonal_forge,
@@ -3675,6 +3771,7 @@ impl PacketProcessor {
                     self.account_data.unlocked_blueprints_seasonal = item_ids.clone();
                 }
                 self.account_data.bump_generation();
+                self.unlocks_gen += 1;
             }
             GameEvent::ObjectUnlocked { unlock_id, .. } => {
                 // Live unlock notifications only add ids (unlocks are permanent);
@@ -3683,6 +3780,7 @@ impl PacketProcessor {
                 if unlock_id > 0 && !self.account_data.owned_wardrobe_ids.contains(&unlock_id) {
                     self.account_data.owned_wardrobe_ids.push(unlock_id);
                     self.account_data.bump_generation();
+                    self.unlocks_gen += 1;
                 }
             }
             GameEvent::PetStoneUsed { item_type } => {
@@ -3694,6 +3792,7 @@ impl PacketProcessor {
                     if !self.account_data.owned_wardrobe_ids.contains(&skin) {
                         self.account_data.owned_wardrobe_ids.push(skin);
                         self.account_data.bump_generation();
+                        self.unlocks_gen += 1;
                     }
                 }
             }
@@ -3753,7 +3852,6 @@ impl PacketProcessor {
                                 copyable: true,
                             });
                         }
-                        self.emit(UiPayload::OryxLagWarning);
                     }
                 }
 
@@ -3838,10 +3936,6 @@ impl PacketProcessor {
                                 server_name: self.feed.current.server_name.clone(),
                                 realm_name: self.feed.current.realm_name.clone(),
                             });
-                            self.emit(UiPayload::BossCall {
-                                boss_id,
-                                text: chat_msg.text.clone(),
-                            });
                         }
                     } else {
                         // Owned so the pings below do not hold a borrow of `self`
@@ -3871,7 +3965,7 @@ impl PacketProcessor {
                                     .map(|s| sound.is_enabled(&s.sound))
                                     .unwrap_or(false);
                                 if enabled {
-                                    self.emit(UiPayload::Audio(AudioCommand::Play(sound)));
+                                    self.emit(WorkerAction::Audio(AudioCommand::Play(sound)));
                                 }
                             }
 
@@ -3929,12 +4023,12 @@ impl PacketProcessor {
                                     })
                                     .unwrap_or((false, Vec::new()));
                                 if mention_ping {
-                                    self.emit(UiPayload::Audio(AudioCommand::Play(
+                                    self.emit(WorkerAction::Audio(AudioCommand::Play(
                                         SoundType::IgnMention,
                                     )));
                                 }
                                 for (custom_key, volume) in custom_pings {
-                                    self.emit(UiPayload::Audio(AudioCommand::PlayCustomChat {
+                                    self.emit(WorkerAction::Audio(AudioCommand::PlayCustomChat {
                                         custom_key,
                                         volume,
                                     }));
@@ -3947,7 +4041,7 @@ impl PacketProcessor {
                                 text: chat_msg.text.clone(),
                             });
                         }
-                        self.emit(UiPayload::Chat(chat_msg));
+                        self.emit(WorkerAction::ChatLog(chat_msg));
                     }
                 }
 
@@ -3994,7 +4088,7 @@ impl PacketProcessor {
                             })
                             .unwrap_or((false, false));
                         if play {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::key_pop_for_tier(tier),
                             )));
                         }
@@ -4005,12 +4099,6 @@ impl PacketProcessor {
                                 .unwrap_or(picture_type);
                             let thankable = !self.is_local_player(&opener);
                             self.record_live_event(LiveEventView::KeyPop {
-                                opener: opener.clone(),
-                                key_id,
-                                dungeon_name: dungeon_name.clone(),
-                                thankable,
-                            });
-                            self.emit(UiPayload::KeyPop {
                                 opener,
                                 key_id,
                                 dungeon_name,
@@ -4028,7 +4116,7 @@ impl PacketProcessor {
             GameEvent::TradeRequested { .. } => {
                 let play = self.settings.read().map(|s| s.sound.trade).unwrap_or(false);
                 if play {
-                    self.emit(UiPayload::Audio(AudioCommand::Play(SoundType::Trade)));
+                    self.emit(WorkerAction::Audio(AudioCommand::Play(SoundType::Trade)));
                 }
             }
             GameEvent::UpdateReceived(ref update, time_ms) => {
@@ -4060,6 +4148,7 @@ impl PacketProcessor {
                                 );
                                 self.account_data.mark_dirty();
                                 self.char_view_gen += 1;
+                                self.inventory_gen += 1;
                             }
                         }
 
@@ -4100,6 +4189,7 @@ impl PacketProcessor {
                                 ) {
                                     self.account_data.mark_dirty();
                                     self.char_view_gen += 1;
+                                    self.inventory_gen += 1;
                                 }
                             }
                         }
@@ -4222,6 +4312,7 @@ impl PacketProcessor {
                                 ) {
                                     self.account_data.mark_dirty();
                                     self.char_view_gen += 1;
+                                    self.inventory_gen += 1;
                                 }
                             }
                             // Skin/dyes can arrive without inventory stats, so sync
@@ -4397,6 +4488,7 @@ impl PacketProcessor {
 
                 if vault_updated {
                     self.vault_view_gen += 1;
+                    self.inventory_gen += 1;
                     // In-session vault moves mutate the canonical account vault.
                     // Bump the account generation (marks dirty + refreshes the
                     // published account snapshot) so the periodic save persists
@@ -4494,12 +4586,12 @@ impl PacketProcessor {
                             .collect::<Vec<i32>>(),
                     );
                     self.record_live_event(LiveEventView::Loot(drop.clone()));
-                    self.emit(UiPayload::PushLoot(drop.clone()));
-                    self.emit(UiPayload::Audio(AudioCommand::PlayForBag(drop.bag_type)));
+                    self.live_loot.push(drop.clone());
+                    self.emit(WorkerAction::Audio(AudioCommand::PlayForBag(drop.bag_type)));
                     // Shiny-loot notification keyed off the shiny item's own bag
                     // tier (or the shiny pet-stone list).
                     if let Some(tier) = shiny_bag_tier(drop.items.iter().map(|item| item.item_id)) {
-                        self.emit(UiPayload::Audio(AudioCommand::PlayForBagShiny(tier)));
+                        self.emit(WorkerAction::Audio(AudioCommand::PlayForBagShiny(tier)));
                     }
                     if let Some((ref settings, ref catalog)) = enchant_ctx {
                         self.play_enchant_sounds(drop, settings, catalog);
@@ -4508,7 +4600,7 @@ impl PacketProcessor {
 
                 // Invalidate autocomplete cache when new drops added
                 if !new_drops.is_empty() {
-                    self.emit(UiPayload::LootBatchAdded);
+                    self.loot_history_rev = self.loot_history_rev.wrapping_add(1);
                 }
             }
             GameEvent::InvSwapReceived(ref inv_swap) => {
@@ -4620,6 +4712,7 @@ impl PacketProcessor {
 
                 if vault_updated {
                     self.vault_view_gen += 1;
+                    self.inventory_gen += 1;
                     // In-session vault moves mutate the canonical account vault.
                     // Bump the account generation (marks dirty + refreshes the
                     // published account snapshot) so the periodic save persists
@@ -4656,14 +4749,13 @@ impl PacketProcessor {
     /// reconciled by the manager.
     fn forward_combat_history_changes(&mut self) {
         if !self.combat.take_pending_history_changes().is_empty() {
-            self.emit(UiPayload::CombatHistoryChanged);
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
     }
 
-    /// Handle a resolved Keyper-event cue: push its Live Feed entry (via the
-    /// generic `KeyperEvent` payload) and maintain the tower-wave latch. A
-    /// Keyper spawn means the towers were just destroyed, so it resets the latch
-    /// to arm the next tower wave.
+    /// Handle a resolved Keyper-event cue: push its Live Feed entry and maintain
+    /// the tower-wave latch. A Keyper spawn means the towers were just
+    /// destroyed, so it resets the latch to arm the next tower wave.
     fn on_keyper_cue(&mut self, cue: realmhound_core::keyper::KeyperCue) {
         use realmhound_core::keyper::{KeyperCue, KEYPER_BOSS_ID, KEYPER_TOWER_SPRITE_ID};
         match cue {
@@ -4678,7 +4770,6 @@ impl PacketProcessor {
                     server_name: self.feed.current.server_name.clone(),
                     realm_name: self.feed.current.realm_name.clone(),
                 });
-                self.emit(UiPayload::KeyperEvent { towers: false });
             }
             KeyperCue::TowersAppeared => {
                 // Already announced this wave (taunt + nearby tower entities can
@@ -4697,7 +4788,6 @@ impl PacketProcessor {
                     server_name: self.feed.current.server_name.clone(),
                     realm_name: self.feed.current.realm_name.clone(),
                 });
-                self.emit(UiPayload::KeyperEvent { towers: true });
             }
         }
     }
@@ -5240,7 +5330,7 @@ mod live_pet_tests {
 #[cfg(test)]
 mod join_gate_tests {
     use super::{PacketProcessor, REALM_JOIN_SETTLE};
-    use crate::processing::contract::UiPayload;
+    use crate::processing::contract::LiveEventView;
     use crate::processing::realm_discovery::DiscoveryEvent;
     use realmhound_core::assets::get_asset_manager;
     use realmhound_core::protocol::TextPacket;
@@ -5279,9 +5369,10 @@ mod join_gate_tests {
 
     fn boss_calls(processor: &PacketProcessor) -> usize {
         processor
-            .updates
+            .live_events
+            .events
             .iter()
-            .filter(|u| matches!(u.payload, UiPayload::BossCall { .. }))
+            .filter(|e| matches!(e.event, LiveEventView::BossCall { .. }))
             .count()
     }
 
@@ -5396,7 +5487,7 @@ mod join_gate_tests {
 #[cfg(test)]
 mod keyper_tests {
     use super::{PacketProcessor, REALM_JOIN_SETTLE};
-    use crate::processing::contract::{FeedContextEvent, UiPayload};
+    use crate::processing::contract::{FeedContextEvent, LiveEventView, WorkerAction};
     use realmhound_core::protocol::TextPacket;
     use realmhound_core::vault::AccountData;
     use realmhound_core::GameEvent;
@@ -5436,13 +5527,14 @@ mod keyper_tests {
 
     /// Count emitted Keyper events by kind (towers vs Keyper spawn).
     fn keyper_events(processor: &PacketProcessor) -> (usize, usize) {
+        use realmhound_core::keyper::{KEYPER_BOSS_ID, KEYPER_TOWER_SPRITE_ID};
         let mut towers = 0;
         let mut spawn = 0;
-        for u in &processor.updates {
-            if let UiPayload::KeyperEvent { towers: t } = u.payload {
-                if t {
+        for e in &processor.live_events.events {
+            if let LiveEventView::BossCall { boss_id, .. } = e.event {
+                if boss_id == KEYPER_TOWER_SPRITE_ID {
                     towers += 1;
-                } else {
+                } else if boss_id == KEYPER_BOSS_ID {
                     spawn += 1;
                 }
             }
@@ -5695,7 +5787,7 @@ mod keyper_tests {
             *is_dungeon = true;
         }
         p.dispatch_event(entered);
-        p.updates.clear();
+        p.actions.clear();
         p.record_feed_event(FeedContextEvent::ServerName("EUWest".into()));
         let stored = p
             .live_events
@@ -5713,8 +5805,8 @@ mod keyper_tests {
             .unwrap();
         assert!(stored.entered_from_nexus);
         assert_eq!(stored.server_name.as_deref(), Some("EUWest"));
-        assert!(p.updates.iter().any(|update| matches!(&update.payload,
-            UiPayload::DungeonCallout { origin: Some(origin), .. } if origin.entered_from_nexus)));
+        assert!(p.actions.iter().any(|action| matches!(action,
+            WorkerAction::DungeonCallout { origin: Some(origin), .. } if origin.entered_from_nexus)));
     }
 
     #[test]
@@ -6156,7 +6248,7 @@ mod keyper_tests {
 #[cfg(test)]
 mod key_pop_tests {
     use super::{extract_json_string_field, PacketProcessor};
-    use crate::processing::contract::UiPayload;
+    use crate::processing::contract::LiveEventView;
     use realmhound_core::vault::AccountData;
     use realmhound_core::GameEvent;
 
@@ -6186,9 +6278,10 @@ mod key_pop_tests {
 
     fn key_pops(processor: &PacketProcessor) -> usize {
         processor
-            .updates
+            .live_events
+            .events
             .iter()
-            .filter(|u| matches!(u.payload, UiPayload::KeyPop { .. }))
+            .filter(|e| matches!(e.event, LiveEventView::KeyPop { .. }))
             .count()
     }
 
@@ -6495,7 +6588,7 @@ mod remote_death_tests {
 #[cfg(test)]
 mod isolation_gate_tests {
     use super::{PacketProcessor, PendingCredential, IDENTITY_TIMEOUT_MS, PENDING_EVENT_CAP};
-    use crate::processing::contract::{AccountOperationScope, ControlMsg, UiPayload};
+    use crate::processing::contract::{AccountOperationScope, ControlMsg, WorkerAction};
     use realmhound_core::account::{AccountId, AccountKey};
     use realmhound_core::protocol::data::{
         ObjectData, ObjectStatusData, StatData, StatType, WorldPosData,
@@ -6607,26 +6700,16 @@ mod isolation_gate_tests {
     }
 
     fn map_broadcasts(p: &PacketProcessor) -> usize {
-        p.updates
+        p.dispatched_events
             .iter()
-            .filter(|u| {
-                matches!(
-                    &u.payload,
-                    UiPayload::Broadcast(GameEvent::MapChanged { .. })
-                )
-            })
+            .filter(|ev| matches!(ev, GameEvent::MapChanged { .. }))
             .count()
     }
 
     fn update_broadcasts(p: &PacketProcessor) -> usize {
-        p.updates
+        p.dispatched_events
             .iter()
-            .filter(|u| {
-                matches!(
-                    &u.payload,
-                    UiPayload::Broadcast(GameEvent::UpdateReceived(..))
-                )
-            })
+            .filter(|ev| matches!(ev, GameEvent::UpdateReceived(..)))
             .count()
     }
 
@@ -6921,10 +7004,10 @@ mod isolation_gate_tests {
     }
 
     fn access_tokens(p: &PacketProcessor) -> Vec<String> {
-        p.updates
+        p.actions
             .iter()
-            .filter_map(|u| match &u.payload {
-                UiPayload::AccessTokenCaptured(t) => Some(t.clone()),
+            .filter_map(|a| match a {
+                WorkerAction::AccessTokenCaptured(t) => Some(t.clone()),
                 _ => None,
             })
             .collect()
@@ -6950,10 +7033,10 @@ mod isolation_gate_tests {
         p.dispatch_event(identity_update(1, "MAIN123", "MainToon"));
 
         let names: Vec<String> = p
-            .updates
+            .dispatched_events
             .iter()
-            .filter_map(|u| match &u.payload {
-                UiPayload::Broadcast(GameEvent::MapChanged { name, .. }) => Some(name.clone()),
+            .filter_map(|ev| match ev {
+                GameEvent::MapChanged { name, .. } => Some(name.clone()),
                 _ => None,
             })
             .collect();
@@ -7930,25 +8013,20 @@ mod new_selected_tests {
 
     #[test]
     fn repaired_history_refreshes_only_the_changed_history() {
-        use super::UiPayload;
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        let combat_0 = processor.view_state().combat_history_rev;
+        let loot_0 = processor.view_state().loot_history_rev;
         processor.repaired_combat_dirty = true;
         processor.publish_repaired_history();
-        assert_eq!(processor.updates.len(), 1);
-        assert!(matches!(
-            processor.updates[0].payload,
-            UiPayload::CombatHistoryChanged
-        ));
-        processor.updates.clear();
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0);
         processor.publish_repaired_history();
-        assert!(processor.updates.is_empty());
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0);
         processor.repaired_loot_dirty = true;
         processor.publish_repaired_history();
-        assert_eq!(processor.updates.len(), 1);
-        assert!(matches!(
-            processor.updates[0].payload,
-            UiPayload::LootBatchAdded
-        ));
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0 + 1);
     }
 
     #[test]

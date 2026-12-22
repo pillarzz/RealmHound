@@ -91,12 +91,17 @@ struct RowCache {
     shown: usize,
     pinned: Option<usize>,
     rows: Vec<RowLabels>,
+    /// Indices into `snapshot.participants` rendered in the scrollable list
+    /// (all `0..shown` except `pinned`, which is rendered above the scroll area).
+    list_indices: Vec<usize>,
+    /// Memoized column widths keyed by `pixels_per_point`.
+    columns: Option<(f32, Columns)>,
 }
 
 impl RowCache {
     fn new(snapshot: Arc<LiveFightSnapshot>, shown: usize, pinned: Option<usize>) -> Self {
         let total = snapshot.total_damage().max(1);
-        let rows = (0..shown)
+        let rows: Vec<RowLabels> = (0..shown)
             .chain(pinned.filter(|&index| index >= shown))
             .map(|index| {
                 let participant = &snapshot.participants[index];
@@ -107,12 +112,27 @@ impl RowCache {
                 }
             })
             .collect();
+        let list_indices: Vec<usize> = (0..shown).filter(|&i| pinned != Some(i)).collect();
         Self {
             snapshot,
             shown,
             pinned,
             rows,
+            list_indices,
+            columns: None,
         }
+    }
+
+    fn columns(&mut self, ui: &egui::Ui) -> Columns {
+        let ppp = ui.ctx().pixels_per_point();
+        if let Some((cached_ppp, cols)) = self.columns {
+            if (cached_ppp - ppp).abs() <= f32::EPSILON {
+                return cols;
+            }
+        }
+        let cols = Columns::for_rows(ui, self);
+        self.columns = Some((ppp, cols));
+        cols
     }
 
     fn row(&self, index: usize) -> &RowLabels {
@@ -281,10 +301,7 @@ impl LiveCombatOverlay {
         if let Some(fight) = fight {
             self.cache_rows(fight, shown, pinned);
         }
-        let columns = self
-            .row_cache
-            .as_ref()
-            .map(|cache| Columns::for_rows(ui, cache));
+        let columns = self.row_cache.as_mut().map(|cache| cache.columns(ui));
         if let (Some(fight), Some(columns)) = (fight, columns) {
             if fights.len() > 1 {
                 self.tab_strip(ui, fights, fight.boss_object_id, hits);
@@ -315,8 +332,34 @@ impl LiveCombatOverlay {
         }
 
         let outer_width = ui.available_width();
-        let output = super::scroll_rows(ui, "live_combat_rows", |ui| {
-            let (Some(fight), Some(columns)) = (fight, columns) else {
+        let output = if let (Some(fight), Some(columns), Some(cache)) =
+            (fight, columns, self.row_cache.as_ref())
+        {
+            let has_more = max_rows > 0 && fight.participants.len() > shown;
+            let total_rows = cache.list_indices.len() + usize::from(has_more);
+            super::scroll_rows_virtual(ui, "live_combat_rows", ICON, total_rows, |ui, range| {
+                for pos in range {
+                    if let Some(&index) = cache.list_indices.get(pos) {
+                        row(
+                            ui,
+                            sprites,
+                            &fight.participants[index],
+                            index + 1,
+                            total,
+                            cache.row(index),
+                            top,
+                            columns,
+                            class_icons,
+                            hits,
+                        );
+                    } else if has_more {
+                        let hidden = fight.participants.len() - shown;
+                        ui.label(row_text(format!("+{hidden} more"), Color32::from_gray(110)));
+                    }
+                }
+            })
+        } else {
+            super::scroll_rows(ui, "live_combat_rows", |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(8.0);
                     if tracking_any {
@@ -332,31 +375,8 @@ impl LiveCombatOverlay {
                         );
                     }
                 });
-                return;
-            };
-            let rows = &fight.participants[..shown];
-            for (index, participant) in rows.iter().enumerate() {
-                if pinned == Some(index) {
-                    continue;
-                }
-                row(
-                    ui,
-                    sprites,
-                    participant,
-                    index + 1,
-                    total,
-                    self.row_cache.as_ref().unwrap().row(index),
-                    top,
-                    columns,
-                    class_icons,
-                    hits,
-                );
-            }
-            if max_rows > 0 && fight.participants.len() > rows.len() {
-                let hidden = fight.participants.len() - rows.len();
-                ui.label(row_text(format!("+{hidden} more"), Color32::from_gray(110)));
-            }
-        });
+            })
+        };
         let gutter = (outer_width - output.inner_rect.width()).max(0.0);
         if (gutter - self.gutter).abs() > 0.5 {
             // The header and pinned row were laid out with last frame's width.
@@ -381,12 +401,22 @@ impl LiveCombatOverlay {
     /// by [`SWITCH_MARGIN_MS`], so alternating between two bosses settles on one
     /// instead of swapping every packet batch.
     fn sync_instance(&mut self, fights: &[Arc<LiveFightSnapshot>]) {
-        let ids: Vec<i32> = fights.iter().map(|f| f.boss_object_id).collect();
-        if self.last_ids.is_empty() || !ids.starts_with(&self.last_ids) {
+        let same_prefix = !self.last_ids.is_empty()
+            && fights.len() >= self.last_ids.len()
+            && self
+                .last_ids
+                .iter()
+                .zip(fights.iter())
+                .all(|(&old, f)| old == f.boss_object_id);
+        if !same_prefix {
             self.pinned = None;
             self.followed = None;
         }
-        self.last_ids = ids;
+        if !same_prefix || self.last_ids.len() != fights.len() {
+            self.last_ids.clear();
+            self.last_ids
+                .extend(fights.iter().map(|f| f.boss_object_id));
+        }
 
         let newest = fights
             .iter()

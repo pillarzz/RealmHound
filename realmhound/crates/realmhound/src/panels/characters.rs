@@ -22,7 +22,6 @@ use realmhound_core::{
     },
     vault::{CachedCharacter, CharacterCache},
 };
-use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 
@@ -332,8 +331,9 @@ impl DungeonSort {
     }
 }
 
-/// Data for the Current-Character widget-bar chip and its Attributes tooltip.
-pub struct CurrentCharWidget {
+/// Lightweight data for rendering the closed Current-Character widget-bar chip
+/// with zero `CachedCharacter` cloning and no `derived_stats` / `PCStats` work.
+pub struct CurrentCharChip<'a> {
     /// Sprite id to draw (skin id when skinned, else class id).
     pub sprite_id: i32,
     /// Clothing dye texture (StatType::Texture1) for the dyed sprite.
@@ -341,7 +341,23 @@ pub struct CurrentCharWidget {
     /// Accessory dye texture (StatType::Texture2) for the dyed sprite.
     pub tex2: u32,
     /// Display label (custom label, else class name).
-    pub label: String,
+    pub label: std::borrow::Cow<'a, str>,
+    pub seasonal: bool,
+    pub crucible: bool,
+    pub blood_ritual: bool,
+}
+
+/// Memoized hover-popup data for the Current-Character widget.
+struct CurrentCharHoverMemo {
+    /// Keyed on `(char_id, char_view_gen, is_live, loot_boost_active, accel_sec)`
+    /// where `accel_sec` is `Some(now_unix_sec)` only while an account dust
+    /// potion is active, so its countdown ticks live without stalling.
+    key: (i32, u64, bool, bool, Option<i64>),
+    widget: std::sync::Arc<CurrentCharWidget>,
+}
+
+/// Data for the Current-Character widget-bar hover Attributes tooltip.
+pub struct CurrentCharWidget {
     /// Derived Attributes / DPS / regen readout.
     pub derived: realmhound_core::stats::derived::DerivedStats,
     /// Per-stat maxed flags `[HP, MP, ATT, DEF, SPD, DEX, VIT, WIS]`.
@@ -405,8 +421,10 @@ fn block_category(block: usize) -> usize {
 
 /// Characters panel state.
 pub struct CharactersPanel {
-    /// Character cache (loaded from disk, updated from API/NEWTICK)
-    cache: CharacterCache,
+    /// Shared canonical account data (zero-copy `Arc::clone` from snapshot).
+    account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+    /// Memoized Current-Character hover popup payload (computed lazily on hover).
+    hover_memo: Option<CurrentCharHoverMemo>,
     /// Current fetch state
     fetch_state: CharactersFetchState,
     /// Receiver for API results (returns AccountData which includes characters and exaltation stats)
@@ -462,8 +480,6 @@ pub struct CharactersPanel {
     cached_seasonal_count: usize,
     /// Cached count of deceased characters (graveyard)
     cached_dead_count: usize,
-    /// Exaltation stats per class (class_type -> ClassExaltation)
-    exaltation_stats: HashMap<i32, ClassExaltation>,
     /// Flag indicating cache was modified and needs to be synced to AccountData
     needs_save: bool,
     /// UI-origin edits (label/remove/move) to route to the processor.
@@ -519,34 +535,31 @@ pub struct CharactersPanel {
 }
 
 impl CharactersPanel {
-    /// Create a new characters panel with an existing character cache.
-    ///
-    /// The cache is provided by AccountData to ensure single source of truth.
-    pub fn with_cache(cache: CharacterCache) -> Self {
+    /// Create a new characters panel sharing the canonical `Arc<AccountData>`.
+    pub fn with_account_data(
+        account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+    ) -> Self {
+        let cache = &account_data.characters;
         tracing::debug!(
             "[CHARACTERS] Initialized with {} cached characters, {} exaltation classes",
             cache.characters.len(),
             cache.exaltation_stats.len()
         );
 
-        // Compute initial tab counts
         let cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
         let cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
         let cached_dead_count = cache.dead_characters.len();
 
-        // Load exaltation stats from cache
-        let exaltation_stats = cache.exaltation_stats.clone();
+        let loot_boost_by_char = cache
+            .characters
+            .iter()
+            .filter_map(|c| c.loot_boost_secs.map(|secs| (c.char_id, secs)))
+            .collect();
 
         Self {
-            // Seeded as the first field because the cache is moved into the struct a
-            // few fields below: this reads it before the move, so the last known value
-            // shows on launch, before the game has mentioned the boost again.
-            loot_boost_by_char: cache
-                .characters
-                .iter()
-                .filter_map(|c| c.loot_boost_secs.map(|secs| (c.char_id, secs)))
-                .collect(),
-            cache,
+            loot_boost_by_char,
+            account_data,
+            hover_memo: None,
             fetch_state: CharactersFetchState::Idle,
             api_result_rx: None,
             live_char_id: None,
@@ -569,7 +582,6 @@ impl CharactersPanel {
             cached_regular_count,
             cached_seasonal_count,
             cached_dead_count,
-            exaltation_stats,
             needs_save: false,
             pending_edits: Vec::new(),
             dungeon_sort: DungeonSort::default(),
@@ -754,25 +766,88 @@ impl CharactersPanel {
         Some(secs.saturating_sub(elapsed))
     }
 
-    /// Build the Current-Character widget data for `char_id`: the (dyed) sprite
-    /// id + dye textures, a display label, the derived Attributes readout, and
-    /// the live loot-boost / crucible context for its Bonuses section. Returns
-    /// `None` when the character isn't in the cache.
-    pub fn current_char_widget(&self, char_id: i32, is_live: bool) -> Option<CurrentCharWidget> {
-        let char = self.cache.find_any_character(char_id)?.clone();
-        let derived = derived_stats::compute(&char, &self.cache);
+    /// Create a new characters panel from a standalone `CharacterCache`.
+    pub fn with_cache(cache: CharacterCache) -> Self {
+        let mut acct = realmhound_core::vault::AccountData::new();
+        acct.characters = cache;
+        Self::with_account_data(std::sync::Arc::new(acct))
+    }
+
+    /// Lightweight data for rendering the closed Current-Character widget chip
+    /// without cloning `CachedCharacter` or computing `derived_stats`/`PCStats`.
+    pub fn current_char_chip(&self, char_id: i32) -> Option<CurrentCharChip<'_>> {
+        let cache = &self.account_data.characters;
+        let char = cache.find_any_character(char_id)?;
         let sprite_id = if char.skin > 0 {
             char.skin
         } else {
             char.class_id as i32
         };
-        let label = self
-            .cache
+        let label = match cache.get_label(char_id) {
+            Some(s) => std::borrow::Cow::Owned(truncate_label(s.to_string())),
+            None => std::borrow::Cow::Borrowed(char.class_name()),
+        };
+        Some(CurrentCharChip {
+            sprite_id,
+            tex1: char.tex1,
+            tex2: char.tex2,
+            label,
+            seasonal: char.seasonal,
+            crucible: char.crucible_active,
+            blood_ritual: cache.blood_ritual_for_char(char.char_id).is_some(),
+        })
+    }
+
+    /// Lazily compute (and memoize) the full Attributes hover payload for the
+    /// Current-Character widget. Only called while the hover popup is open.
+    pub fn current_char_hover(
+        &mut self,
+        char_id: i32,
+        is_live: bool,
+        char_view_gen: u64,
+    ) -> Option<std::sync::Arc<CurrentCharWidget>> {
+        let loot_boost_active = self.loot_boost_by_char.get(&char_id).copied().unwrap_or(0) > 0;
+        let accel_sec = (!self.account_data.characters.account_accelerators.is_empty())
+            .then(|| chrono::Utc::now().timestamp());
+        let key = (
+            char_id,
+            char_view_gen,
+            is_live,
+            loot_boost_active,
+            accel_sec,
+        );
+        if let Some(memo) = &self.hover_memo {
+            if memo.key == key {
+                return Some(std::sync::Arc::clone(&memo.widget));
+            }
+        }
+        let widget = std::sync::Arc::new(self.current_char_widget(char_id, is_live)?);
+        self.hover_memo = Some(CurrentCharHoverMemo {
+            key,
+            widget: std::sync::Arc::clone(&widget),
+        });
+        Some(widget)
+    }
+
+    /// Build the Current-Character widget data for `char_id`: the (dyed) sprite
+    /// id + dye textures, a display label, the derived Attributes readout, and
+    /// the live loot-boost / crucible context for its Bonuses section. Returns
+    /// `None` when the character isn't in the cache.
+    pub fn current_char_widget(&self, char_id: i32, is_live: bool) -> Option<CurrentCharWidget> {
+        let cache = &self.account_data.characters;
+        let char = cache.find_any_character(char_id)?.clone();
+        let derived = derived_stats::compute(&char, cache);
+        let sprite_id = if char.skin > 0 {
+            char.skin
+        } else {
+            char.class_id as i32
+        };
+        let label = cache
             .get_label(char_id)
             .map(|s| truncate_label(s.to_string()))
             .unwrap_or_else(|| char.class_name().to_string());
         let loot_boost_active = self.loot_boost_by_char.get(&char_id).copied().unwrap_or(0) > 0;
-        let bonus = derived_stats::build_context(&char, &self.cache, loot_boost_active, is_live);
+        let bonus = derived_stats::build_context(&char, cache, loot_boost_active, is_live);
         let class_name = char.class_name();
         let stats = decode_pcstats(&char.pc_stats_raw);
         let fame_on_death: Option<i64> = if char.is_dead && char.death_fame > 0 {
@@ -819,10 +894,6 @@ impl CharactersPanel {
             fame_on_death,
         };
         Some(CurrentCharWidget {
-            sprite_id,
-            tex1: char.tex1,
-            tex2: char.tex2,
-            label,
             derived,
             maxed: char.maxed_flags(),
             bonus,
@@ -844,12 +915,14 @@ impl CharactersPanel {
         self.stats_show_breakdown
     }
 
-    /// Resync this mirror panel from the processor-owned canonical cache.
-    ///
-    /// Replaces the display cache, live-character highlight, and exaltation
-    /// stats from the snapshot, then recomputes tab counts. Does not mark the
-    /// cache dirty (the processor owns persistence).
-    pub fn sync_from(&mut self, cache: &CharacterCache, live_char_id: Option<i32>) {
+    /// Resync this mirror panel from the processor-owned canonical `Arc<AccountData>`
+    /// (zero-copy pointer swap). Does not mark the cache dirty (the processor
+    /// owns persistence).
+    pub fn sync_from_account(
+        &mut self,
+        account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+        live_char_id: Option<i32>,
+    ) {
         // Commit the outgoing character's displayed countdown before the live id
         // changes. Otherwise `loot_boost_remaining` stops subtracting elapsed time
         // and the card snaps back to the server's last report (600 -> 570 -> 600).
@@ -860,19 +933,20 @@ impl CharactersPanel {
             self.loot_boost_at
                 .insert(previous, std::time::Instant::now());
         }
-        self.cache = cache.clone();
-        self.exaltation_stats = cache.exaltation_stats.clone();
+        self.account_data = account_data;
         self.live_char_id = live_char_id;
-        self.cached_regular_count = self.cache.characters.iter().filter(|c| !c.seasonal).count();
-        self.cached_seasonal_count = self.cache.characters.iter().filter(|c| c.seasonal).count();
-        self.cached_dead_count = self.cache.dead_characters.len();
+        let cache = &self.account_data.characters;
+        self.cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
+        self.cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
+        self.cached_dead_count = cache.dead_characters.len();
     }
 
     /// Recompute cached tab counts. Call after adding/removing characters.
     fn recompute_tab_counts(&mut self) {
-        self.cached_regular_count = self.cache.characters.iter().filter(|c| !c.seasonal).count();
-        self.cached_seasonal_count = self.cache.characters.iter().filter(|c| c.seasonal).count();
-        self.cached_dead_count = self.cache.dead_characters.len();
+        let cache = &self.account_data.characters;
+        self.cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
+        self.cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
+        self.cached_dead_count = cache.dead_characters.len();
         self.needs_save = true;
     }
 
@@ -885,7 +959,9 @@ impl CharactersPanel {
 
     /// Remove a dead character from the cache.
     pub fn remove_character(&mut self, char_id: i32) {
-        self.cache.remove_character(char_id);
+        std::sync::Arc::make_mut(&mut self.account_data)
+            .characters
+            .remove_character(char_id);
         self.recompute_tab_counts();
         self.pending_edits.push(AppAction::RemoveCharacter(char_id));
     }
@@ -904,13 +980,14 @@ impl CharactersPanel {
                         account_data.characters.len(),
                         account_data.exaltation_stats.len()
                     );
-                    let applied = self.cache.update_from_api_quiet(
+                    let cache = &mut std::sync::Arc::make_mut(&mut self.account_data).characters;
+                    let applied = cache.update_from_api_quiet(
                         &account_data.characters,
                         account_data.account_id.as_deref(),
                     );
                     if !applied {
                         match (
-                            self.cache.owner_account_id.as_deref(),
+                            cache.owner_account_id.as_deref(),
                             account_data.account_id.as_deref(),
                         ) {
                             (Some(owner), Some(incoming)) => tracing::warn!(
@@ -926,12 +1003,10 @@ impl CharactersPanel {
                         self.api_result_rx = None;
                         return None;
                     }
-                    // Store exaltation stats for display in stats panel
-                    self.exaltation_stats = account_data.exaltation_stats.clone();
                     // Also persist to cache for next app startup
-                    self.cache.exaltation_stats = account_data.exaltation_stats.clone();
+                    cache.exaltation_stats = account_data.exaltation_stats.clone();
                     // Account-wide accelerators (dust boost) from char/list.
-                    self.cache.account_accelerators = account_data.accelerators.clone();
+                    cache.account_accelerators = account_data.accelerators.clone();
                     // Seed each card's loot-boost from the API snapshot. Live
                     // packets override the playing character afterwards.
                     for c in &account_data.characters {
@@ -940,14 +1015,14 @@ impl CharactersPanel {
                                 self.loot_boost_by_char.insert(c.char_id, secs);
                                 self.loot_boost_at
                                     .insert(c.char_id, std::time::Instant::now());
-                                if let Some(cached) = self.cache.find_character_mut(c.char_id) {
+                                if let Some(cached) = cache.find_character_mut(c.char_id) {
                                     cached.loot_boost_secs = Some(secs);
                                 }
                             }
                             None => {
                                 self.loot_boost_by_char.remove(&c.char_id);
                                 self.loot_boost_at.remove(&c.char_id);
-                                if let Some(cached) = self.cache.find_character_mut(c.char_id) {
+                                if let Some(cached) = cache.find_character_mut(c.char_id) {
                                     cached.loot_boost_secs = None;
                                 }
                             }
@@ -1238,7 +1313,7 @@ impl CharactersPanel {
         // character data exists at all.
         if self.active_tab == CharacterTab::Graveyard {
             self.render_character_grid(ui, sprite_renderer, shadcn);
-        } else if self.cache.characters.is_empty() {
+        } else if self.account_data.characters.characters.is_empty() {
             self.render_empty_state(ui, access_token);
         } else {
             self.render_character_grid(ui, sprite_renderer, shadcn);
@@ -1317,7 +1392,8 @@ impl CharactersPanel {
         if !id_q.is_empty() && char.char_id.to_string().contains(id_q) {
             return true;
         }
-        self.cache
+        self.account_data
+            .characters
             .get_label(char.char_id)
             .map(|l| l.to_lowercase().contains(&q))
             .unwrap_or(false)
@@ -1327,19 +1403,22 @@ impl CharactersPanel {
     fn tab_match_count(&self, tab: CharacterTab, query: &str) -> usize {
         match tab {
             CharacterTab::Graveyard => self
-                .cache
+                .account_data
+                .characters
                 .get_dead_characters()
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
                 .count(),
             CharacterTab::Seasonal => self
-                .cache
+                .account_data
+                .characters
                 .get_sorted_characters(true)
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
                 .count(),
             CharacterTab::Regular => self
-                .cache
+                .account_data
+                .characters
                 .get_sorted_characters(false)
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
@@ -1378,10 +1457,11 @@ impl CharactersPanel {
             out.iter().any(|e| e.text().eq_ignore_ascii_case(s))
         };
         let all = self
-            .cache
+            .account_data
+            .characters
             .characters
             .iter()
-            .chain(self.cache.dead_characters.iter());
+            .chain(self.account_data.characters.dead_characters.iter());
         for char in all {
             if out.len() >= 8 {
                 break;
@@ -1409,7 +1489,7 @@ impl CharactersPanel {
                     tex2: char.tex2,
                 });
             }
-            if let Some(label) = self.cache.get_label(char.char_id) {
+            if let Some(label) = self.account_data.characters.get_label(char.char_id) {
                 if label.to_lowercase().contains(&q) && !seen(&out, label) {
                     out.push(SearchSuggestion::Character {
                         text: label.to_string(),
@@ -1571,8 +1651,13 @@ impl CharactersPanel {
 
         // Get characters for the active tab.
         let mut characters: Vec<CachedCharacter> = if is_graveyard {
-            let mut chars: Vec<CachedCharacter> =
-                self.cache.get_dead_characters().iter().cloned().collect();
+            let mut chars: Vec<CachedCharacter> = self
+                .account_data
+                .characters
+                .get_dead_characters()
+                .iter()
+                .cloned()
+                .collect();
             Self::sort_characters(&mut chars, self.sort_mode);
             chars
         } else {
@@ -1580,7 +1665,8 @@ impl CharactersPanel {
             // Custom mode uses the persisted drag order; every other mode sorts
             // a fresh copy of the tab's characters.
             let mut chars: Vec<CachedCharacter> = self
-                .cache
+                .account_data
+                .characters
                 .get_sorted_characters(show_seasonal)
                 .iter()
                 .map(|c| (*c).clone())
@@ -1768,7 +1854,8 @@ impl CharactersPanel {
             if ui.input(|i| i.pointer.any_released()) {
                 // Use the already computed drop target
                 if let Some(target_index) = self.drop_target_index {
-                    self.cache
+                    std::sync::Arc::make_mut(&mut self.account_data)
+                        .characters
                         .move_character(dragging_id, target_index, show_seasonal);
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::MoveCharacter {
@@ -1871,14 +1958,16 @@ impl CharactersPanel {
         let is_drop_target = self.drop_target_index == Some(index);
         // Clone the label to avoid borrow conflict
         let custom_label = self
-            .cache
+            .account_data
+            .characters
             .get_label(char.char_id)
             .map(|s| truncate_label(s.to_string()));
         // Look up the equipped pet (name + sprite) for the header line.
         // Use the sprite/object name (as the Vault Pet Inventories section does)
         // rather than the raw API pet name, which can be wrong.
         let pet_info: Option<(String, i32)> = char.pet_instance_id.and_then(|id| {
-            self.cache
+            self.account_data
+                .characters
                 .resolve_pet_identity(id, char.seasonal)
                 .map(|pet| {
                     let sprite = if pet.skin > 0 { pet.skin } else { pet.pet_type };
@@ -1976,7 +2065,10 @@ impl CharactersPanel {
                                 .with_pet(pet_info.clone())
                                 .with_loot_boost(self.loot_boost_remaining(char.char_id))
                                 .with_blood_ritual(
-                                    self.cache.blood_ritual_for_char(char.char_id).is_some(),
+                                    self.account_data
+                                        .characters
+                                        .blood_ritual_for_char(char.char_id)
+                                        .is_some(),
                                 )
                                 .with_sections(show_inv, show_bp, show_ext, show_belt);
                             widget.render(
@@ -2104,7 +2196,11 @@ impl CharactersPanel {
         };
 
         // Find the character (living or dead, so graveyard chars resolve too)
-        let char_data = self.cache.find_any_character(char_id).cloned();
+        let char_data = self
+            .account_data
+            .characters
+            .find_any_character(char_id)
+            .cloned();
         let Some(char) = char_data else {
             self.viewing_stats_for = None;
             return;
@@ -2112,7 +2208,8 @@ impl CharactersPanel {
 
         // Get custom label
         let custom_label = self
-            .cache
+            .account_data
+            .characters
             .get_label(char_id)
             .map(|s| truncate_label(s.to_string()));
 
@@ -2256,12 +2353,12 @@ impl CharactersPanel {
 
         // Theoretical stats are derived from equipped gear + enchants + pet and
         // don't depend on pc_stats, so compute once per frame regardless.
-        let derived = derived_stats::compute(&char, &self.cache);
+        let derived = derived_stats::compute(&char, &self.account_data.characters);
         // The stats page is an explicit view of a chosen character, so it always
         // renders fully (the dim + "log in" note is a widget-only stale state).
         let ctx = derived_stats::build_context(
             &char,
-            &self.cache,
+            &self.account_data.characters,
             self.loot_boost_by_char
                 .get(&char.char_id)
                 .copied()
@@ -3195,10 +3292,16 @@ impl CharactersPanel {
     /// whole sub-tab is navigable.
     fn tab_character_ids(&self) -> Vec<i32> {
         let mut chars: Vec<CachedCharacter> = if self.active_tab == CharacterTab::Graveyard {
-            self.cache.get_dead_characters().iter().cloned().collect()
+            self.account_data
+                .characters
+                .get_dead_characters()
+                .iter()
+                .cloned()
+                .collect()
         } else {
             let show_seasonal = matches!(self.active_tab, CharacterTab::Seasonal);
-            self.cache
+            self.account_data
+                .characters
                 .get_sorted_characters(show_seasonal)
                 .iter()
                 .map(|c| (*c).clone())
@@ -3473,7 +3576,11 @@ impl CharactersPanel {
         };
 
         // Find the character (living or dead, so graveyard chars resolve too)
-        let char_data = self.cache.find_any_character(char_id).cloned();
+        let char_data = self
+            .account_data
+            .characters
+            .find_any_character(char_id)
+            .cloned();
         let Some(char) = char_data else {
             self.editing_label = None;
             self.label_dialog_open = false;
@@ -3520,7 +3627,8 @@ impl CharactersPanel {
 
                 // Enter key saves
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.cache
+                    std::sync::Arc::make_mut(&mut self.account_data)
+                        .characters
                         .set_label(char_id, self.label_edit_buffer.clone());
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::SetCharacterLabel {
@@ -3540,7 +3648,8 @@ impl CharactersPanel {
                         }
 
                         if shadcn.button(ui, "OK").clicked() {
-                            self.cache
+                            std::sync::Arc::make_mut(&mut self.account_data)
+                                .characters
                                 .set_label(char_id, self.label_edit_buffer.clone());
                             self.mark_needs_save();
                             self.pending_edits.push(AppAction::SetCharacterLabel {
@@ -4313,7 +4422,10 @@ mod tests {
         *panel.loot_boost_at.get_mut(&2537).unwrap() =
             std::time::Instant::now() - std::time::Duration::from_secs(30);
 
-        panel.sync_from(&CharacterCache::default(), None);
+        panel.sync_from_account(
+            std::sync::Arc::new(realmhound_core::vault::AccountData::new()),
+            None,
+        );
 
         assert_eq!(panel.loot_boost_remaining(2537), Some(570));
     }
@@ -4327,7 +4439,10 @@ mod tests {
         *panel.loot_boost_at.get_mut(&2537).unwrap() =
             std::time::Instant::now() - std::time::Duration::from_secs(30);
 
-        panel.sync_from(&CharacterCache::default(), Some(2538));
+        panel.sync_from_account(
+            std::sync::Arc::new(realmhound_core::vault::AccountData::new()),
+            Some(2538),
+        );
 
         assert_eq!(panel.loot_boost_remaining(2537), Some(570));
     }

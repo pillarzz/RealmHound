@@ -89,6 +89,12 @@ const COLLAPSED_H: f32 = TITLE_BAR_H + 10.0;
 const PROMOTE_INTERVAL: Duration = Duration::from_secs(2);
 const PROMOTE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How often an overlay checks that a connected display still shows it.
+const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// The overlap with some display, in points, below which an overlay is
+/// treated as off screen and moved back.
+const MIN_ON_SCREEN: f32 = 40.0;
+
 /// How often a locked overlay polls the pointer to decide whether to suspend
 /// click-through over its title bar.
 const CHROME_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -233,6 +239,7 @@ struct WindowRuntime {
     next_promotion_retry: Option<Instant>,
     promotion_failed_since: Option<Instant>,
     promotion_warned: bool,
+    next_display_check: Option<Instant>,
 }
 
 impl WindowRuntime {
@@ -252,6 +259,32 @@ impl WindowRuntime {
             next_promotion_retry: None,
             promotion_failed_since: None,
             promotion_warned: false,
+            next_display_check: None,
+        }
+    }
+
+    /// Bring the window back if no connected display shows it. macOS moves open
+    /// windows off a display as it disconnects, but persisted geometry from an
+    /// earlier session can still point at a display that is no longer there.
+    fn keep_on_screen(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.next_display_check.is_some_and(|at| at > now) {
+            return;
+        }
+        self.next_display_check = Some(now + DISPLAY_CHECK_INTERVAL);
+        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else {
+            return;
+        };
+        if let Some(position) = on_screen_position(outer, &platform::displays(ctx.zoom_factor())) {
+            tracing::info!(
+                "[OVERLAY] moving {} from off-screen ({:.0}, {:.0}) to ({:.0}, {:.0})",
+                self.title,
+                outer.min.x,
+                outer.min.y,
+                position.x,
+                position.y
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
         }
     }
 
@@ -279,6 +312,7 @@ impl WindowRuntime {
         self.next_promotion_retry = None;
         self.promotion_failed_since = None;
         self.promotion_warned = false;
+        self.next_display_check = None;
     }
 
     fn record_promotion_result(&mut self, ok: bool, attached: bool) {
@@ -749,6 +783,7 @@ fn show_window(
         if ctx.input(|i| i.viewport().close_requested()) {
             cfg.visible = false;
         }
+        runtime.keep_on_screen(ctx);
         if !attached {
             // Keep the window alive but off screen while the game is not in
             // front, so reattaching does not pay for a fresh native window.
@@ -900,6 +935,35 @@ pub(super) fn scrollbar_hit<R>(
         egui::pos2(inner.max.x - SCROLL_HIT_W, inner.min.y),
         egui::pos2(inner.max.x + SCROLL_HIT_W, inner.max.y),
     ))
+}
+
+/// Where to move a window at `outer` so a display shows it, or `None` when it
+/// already overlaps one enough to be seen and dragged.
+///
+/// It goes to the display nearest its center, clamped fully inside where it
+/// fits. No displays means the platform could not say, so leave it alone.
+fn on_screen_position(outer: egui::Rect, displays: &[egui::Rect]) -> Option<egui::Pos2> {
+    let shown = |display: &egui::Rect| {
+        let overlap = display.intersect(outer);
+        overlap.width() >= MIN_ON_SCREEN.min(outer.width())
+            && overlap.height() >= MIN_ON_SCREEN.min(outer.height())
+    };
+    if displays.iter().any(shown) {
+        return None;
+    }
+    let distance = |display: &egui::Rect| display.distance_sq_to_pos(outer.center());
+    let display = displays
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+    let x = outer.min.x.clamp(
+        display.min.x,
+        (display.max.x - outer.width()).max(display.min.x),
+    );
+    let y = outer.min.y.clamp(
+        display.min.y,
+        (display.max.y - outer.height()).max(display.min.y),
+    );
+    Some(egui::pos2(x, y))
 }
 
 /// Mirror the window's live geometry into the persisted settings.///
@@ -1244,12 +1308,42 @@ fn thousands(value: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome_strip, perceptual_alpha, scrollbar_hit, short_title, thousands, HitRegions,
-        WindowRuntime, CHROME_HIT_H, CLOSE_GLYPH, LIVE_COMBAT_TITLE, MINIMIZE_GLYPH, RESET_GLYPH,
-        RESTORE_GLYPH,
+        chrome_strip, on_screen_position, perceptual_alpha, scrollbar_hit, short_title, thousands,
+        HitRegions, WindowRuntime, CHROME_HIT_H, CLOSE_GLYPH, LIVE_COMBAT_TITLE, MINIMIZE_GLYPH,
+        RESET_GLYPH, RESTORE_GLYPH,
     };
     use eframe::egui;
     use realmhound_core::settings::OverlaySettings;
+
+    #[test]
+    fn off_screen_overlays_move_onto_the_nearest_display() {
+        let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        let builtin = rect(0.0, 37.0, 1512.0, 945.0);
+        let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+        // Saved on an external display that has since been unplugged.
+        let stranded = rect(3016.0, 192.0, 296.0, 207.0);
+        assert_eq!(on_screen_position(stranded, &[builtin, external]), None);
+        assert_eq!(
+            on_screen_position(stranded, &[builtin]),
+            Some(egui::pos2(1216.0, 192.0))
+        );
+        // Mostly off an edge but still grabbable stays put.
+        let edge = rect(1472.0, 500.0, 296.0, 207.0);
+        assert_eq!(on_screen_position(edge, &[builtin]), None);
+        // A collapsed overlay only needs its whole title bar visible.
+        let collapsed = rect(-100.0, 0.0, 296.0, 20.0);
+        assert_eq!(
+            on_screen_position(collapsed, &[builtin]),
+            Some(egui::pos2(0.0, 37.0))
+        );
+        // Larger than the display: pin to its top-left.
+        let huge = rect(5000.0, 5000.0, 2000.0, 1200.0);
+        assert_eq!(
+            on_screen_position(huge, &[builtin]),
+            Some(egui::pos2(0.0, 37.0))
+        );
+        assert_eq!(on_screen_position(stranded, &[]), None);
+    }
 
     #[test]
     fn overlays_stay_hidden_until_preparation_and_pending_styles_finish() {

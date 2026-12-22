@@ -22,22 +22,26 @@ use windows_sys::Win32::Graphics::{
     },
     Gdi::{CreateRectRgn, DeleteObject},
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SM_SWAPBUTTON,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use super::DragKind;
+use super::{DragKind, WindowFocus};
 
 /// Logged once so a missing overlay window doesn't spam the log every frame.
 static MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static TRANSPARENCY_WARNED: AtomicBool = AtomicBool::new(false);
+static PROMOTE_WARNED: AtomicBool = AtomicBool::new(false);
+static ORDER_FRONT_WARNED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Generation title -> initialized handle and layered state.
@@ -68,23 +72,39 @@ pub(super) fn promote(title: &str) -> bool {
     // the documented extended-style index and compositor calls.
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if current & wanted != wanted {
+        let style_changed = current & wanted != wanted;
+        if style_changed {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | wanted);
         }
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & wanted != wanted
-            || !ensure_transparency(title, hwnd, current & WS_EX_LAYERED as isize != 0)
-        {
+        let updated = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if updated & wanted != wanted {
+            if !PROMOTE_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "[OVERLAY] Windows did not retain overlay extended style (exstyle=0x{:X}): {}",
+                    updated as usize,
+                    std::io::Error::last_os_error()
+                );
+            }
             return false;
         }
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        ) != 0
+        if !ensure_transparency(title, hwnd, updated & WS_EX_LAYERED as isize != 0) {
+            return false;
+        }
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if style_changed {
+            flags |= SWP_FRAMECHANGED;
+        }
+        if SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) == 0 {
+            if !PROMOTE_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "[OVERLAY] Windows could not promote overlay to topmost: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            return false;
+        }
+        PROMOTE_WARNED.store(false, Ordering::Relaxed);
+        true
     }
 }
 
@@ -97,29 +117,38 @@ pub(super) fn promote(title: &str) -> bool {
 /// -- gets DWM composition re-applied.
 ///
 /// `layered` mirrors `WS_EX_LAYERED`: click-through adds it, and a layered
-/// window stays invisible until its alpha is initialized.
+/// window stays invisible until its alpha is initialized. Alpha is always
+/// re-applied while `layered` is set so a transient `true -> false -> true`
+/// toggle during a retry cannot leave the window stuck at alpha 0.
 fn ensure_transparency(title: &str, hwnd: HWND, layered: bool) -> bool {
-    let needs_setup = COMPOSITOR.with(|seen| seen.borrow().get(title) != Some(&(hwnd, layered)));
-    if !needs_setup {
-        return true;
-    }
+    let needs_blur = COMPOSITOR.with(|seen| seen.borrow().get(title) != Some(&(hwnd, layered)));
     // SAFETY: `hwnd` came from `FindWindowW` and is only passed to the
     // documented DWM/GDI/layered-window entry points.
-    match unsafe { enable_transparency(hwnd, layered) } {
-        Ok(()) => {
-            COMPOSITOR.with(|seen| {
-                seen.borrow_mut().insert(title.to_owned(), (hwnd, layered));
-            });
-            TRANSPARENCY_WARNED.store(false, Ordering::Relaxed);
-            true
-        }
-        Err(error) => {
+    if needs_blur {
+        if let Err(error) = unsafe { enable_blur_behind(hwnd) } {
             if !TRANSPARENCY_WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!("[OVERLAY] {error}");
             }
-            false
+            return false;
+        }
+        COMPOSITOR.with(|seen| {
+            seen.borrow_mut().insert(title.to_owned(), (hwnd, layered));
+        });
+    }
+    if layered {
+        // SAFETY: `hwnd` is live and carries `WS_EX_LAYERED`.
+        if unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) } == 0 {
+            if !TRANSPARENCY_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "[OVERLAY] Cannot initialize overlay layered-window alpha: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            return false;
         }
     }
+    TRANSPARENCY_WARNED.store(false, Ordering::Relaxed);
+    true
 }
 
 pub(super) fn dismiss_stale(prefix: &str, keep: &str) {
@@ -129,15 +158,11 @@ pub(super) fn dismiss_stale(prefix: &str, keep: &str) {
     });
 }
 
-/// Give the window DWM composition with a full-window blur region, then
-/// initialize its layered alpha when click-through has made it layered.
-///
-/// Per-pixel opacity still comes from the GL surface; `255` is the neutral
-/// global multiplier, so the opacity slider keeps working.
+/// Give the window DWM composition with a full-window blur region.
 ///
 /// # Safety
 /// `hwnd` must be a live window handle.
-unsafe fn enable_transparency(hwnd: HWND, layered: bool) -> Result<(), String> {
+unsafe fn enable_blur_behind(hwnd: HWND) -> Result<(), String> {
     // SAFETY: `region` is created here and released below.
     let region = unsafe { CreateRectRgn(0, 0, -1, -1) };
     if region == 0 {
@@ -173,13 +198,6 @@ unsafe fn enable_transparency(hwnd: HWND, layered: bool) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: `hwnd` is live and already carries `WS_EX_LAYERED`.
-    if layered && unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) } == 0 {
-        return Err(format!(
-            "Cannot initialize overlay layered-window alpha: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
     Ok(())
 }
 
@@ -190,7 +208,7 @@ pub(super) fn order_front(title: &str) {
     // `SWP_NOACTIVATE` is what separates this from a focus request: the overlay
     // is raised but the game keeps keyboard input.
     // SAFETY: `hwnd` came from `FindWindowW`; the call only reorders the window.
-    unsafe {
+    let ok = unsafe {
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -199,7 +217,17 @@ pub(super) fn order_front(title: &str) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        )
+    };
+    if ok == 0 {
+        if !ORDER_FRONT_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "[OVERLAY] Windows could not raise overlay to topmost: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    } else {
+        ORDER_FRONT_WARNED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -372,12 +400,12 @@ pub(crate) fn game_window(pid: u32) -> Result<Option<HWND>, String> {
     }
 }
 
-/// Whether `window` still belongs to `pid` and is visible and unminimized,
-/// with either the linked game process or RealmHound foreground.
+/// Focus state of `window` for `pid`: visible and unminimized, with either the
+/// linked game process or RealmHound foreground.
 ///
 /// Returns `Ok(None)` when the window disappeared or stopped belonging to the
 /// process, so the caller can look for a replacement.
-pub(crate) fn game_window_active(window: HWND, pid: u32) -> Result<Option<bool>, String> {
+pub(crate) fn game_window_active(window: HWND, pid: u32) -> Result<Option<WindowFocus>, String> {
     let mut owner = 0;
     // SAFETY: `window` is a handle the caller obtained from `game_window`.
     unsafe {
@@ -404,13 +432,23 @@ pub(crate) fn game_window_active(window: HWND, pid: u32) -> Result<Option<bool>,
     }
     // A window belonging to a virtual desktop or a suspended UWP app stays
     // "visible" to the window manager but is not actually on screen.
+    if unsafe { IsIconic(window) } != 0 || cloaked != 0 {
+        return Ok(Some(WindowFocus::Inactive));
+    }
     let foreground = unsafe { GetForegroundWindow() };
+    if foreground == 0 {
+        return Ok(Some(WindowFocus::Inactive));
+    }
     let mut foreground_pid = 0;
     unsafe { GetWindowThreadProcessId(foreground, &mut foreground_pid) };
-    let active = unsafe { IsIconic(window) == 0 }
-        && cloaked == 0
-        && (foreground_pid == pid || foreground_pid == std::process::id());
-    Ok(Some(active))
+    let focus = if foreground_pid == pid {
+        WindowFocus::Game
+    } else if foreground_pid == std::process::id() {
+        WindowFocus::App
+    } else {
+        WindowFocus::Inactive
+    };
+    Ok(Some(focus))
 }
 
 /// A retained handle on the game client process.
@@ -444,6 +482,21 @@ impl Process {
         Ok(Self { handle })
     }
 
+    pub fn image_name(&self) -> Option<String> {
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION` and `buf` is writable for `len` u16s.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(self.handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        // Only keep the executable basename so user profile paths never enter logs.
+        full.rsplit(['\\', '/']).next().map(str::to_owned)
+    }
+
     pub fn is_alive(&self) -> Result<bool, String> {
         use windows_sys::Win32::{
             Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -475,6 +528,15 @@ impl Drop for Process {
 mod tests {
     use super::super::dismiss_stale;
     use super::*;
+
+    #[test]
+    fn process_image_name_returns_basename_without_path_separators() {
+        let process = Process::open(std::process::id()).unwrap();
+        let name = process.image_name().expect("current process image name");
+        assert!(!name.is_empty());
+        assert!(!name.contains('\\'));
+        assert!(!name.contains('/'));
+    }
 
     #[test]
     fn retiring_generations_forgets_recycled_handles_without_affecting_other_overlays() {

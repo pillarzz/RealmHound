@@ -84,7 +84,12 @@ pub(crate) fn game_window(pid: u32) -> Result<Option<isize>, String> {
     }
 }
 
-pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>, String> {
+pub(crate) fn game_window_active(
+    window: isize,
+    pid: u32,
+) -> Result<Option<super::WindowFocus>, String> {
+    use super::WindowFocus;
+
     for info in game_windows()?.iter() {
         if number(&info, ns_string!("kCGWindowNumber"))?.as_isize() != window {
             continue;
@@ -95,15 +100,20 @@ pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>
         // Minimized/hidden windows and windows on an inactive Space are not
         // on screen. Names and pixels are intentionally never requested.
         if !window_visible(&info)? {
-            return Ok(Some(false));
+            return Ok(Some(WindowFocus::Inactive));
         }
         let foreground = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .ok_or_else(|| "Cannot inspect the foreground macOS application.".to_string())?;
         let foreground_pid = foreground.processIdentifier() as u32;
-        return Ok(Some(
-            foreground_pid == pid || foreground_pid == std::process::id(),
-        ));
+        let focus = if foreground_pid == pid {
+            WindowFocus::Game
+        } else if foreground_pid == std::process::id() {
+            WindowFocus::App
+        } else {
+            WindowFocus::Inactive
+        };
+        return Ok(Some(focus));
     }
     Ok(None)
 }
@@ -122,6 +132,10 @@ impl Process {
             pid,
             start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         })
+    }
+
+    pub fn image_name(&self) -> Option<String> {
+        None
     }
 
     pub fn is_alive(&self) -> Result<bool, String> {

@@ -49,6 +49,25 @@ pub(crate) use macos::set_visible;
 #[cfg(target_os = "macos")]
 pub(super) use macos::{game_window, game_window_active, Process};
 
+/// Focus state of the linked game window.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowFocus {
+    /// Linked game window is visible and focused.
+    Game,
+    /// Linked game window is visible and RealmHound is focused.
+    App,
+    /// Minimized, cloaked, or another application is focused.
+    Inactive,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl WindowFocus {
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Game | Self::App)
+    }
+}
+
 /// What a title-bar or grip drag does to the overlay window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragKind {

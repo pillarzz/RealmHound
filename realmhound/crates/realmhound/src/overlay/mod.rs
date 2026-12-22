@@ -231,6 +231,8 @@ struct WindowRuntime {
     hidden: bool,
     last_promoted: Option<Instant>,
     next_promotion_retry: Option<Instant>,
+    promotion_failed_since: Option<Instant>,
+    promotion_warned: bool,
 }
 
 impl WindowRuntime {
@@ -248,6 +250,8 @@ impl WindowRuntime {
             hidden: false,
             last_promoted: None,
             next_promotion_retry: None,
+            promotion_failed_since: None,
+            promotion_warned: false,
         }
     }
 
@@ -273,6 +277,30 @@ impl WindowRuntime {
         self.hidden = false;
         self.last_promoted = None;
         self.next_promotion_retry = None;
+        self.promotion_failed_since = None;
+        self.promotion_warned = false;
+    }
+
+    fn record_promotion_result(&mut self, ok: bool, attached: bool) {
+        if ok {
+            self.last_promoted = Some(Instant::now());
+            self.next_promotion_retry = None;
+            self.promotion_failed_since = None;
+            self.promotion_warned = false;
+            return;
+        }
+        let now = Instant::now();
+        self.next_promotion_retry = Some(now + PROMOTE_RETRY_INTERVAL);
+        if attached {
+            let since = *self.promotion_failed_since.get_or_insert(now);
+            if !self.promotion_warned && now.duration_since(since) >= PROMOTE_INTERVAL {
+                self.promotion_warned = true;
+                tracing::warn!(
+                    "[OVERLAY] native promotion still pending for {:?}; overlay may stay hidden",
+                    self.native_title
+                );
+            }
+        }
     }
 
     fn builder_for(&mut self, cfg: &OverlayWindowSettings) -> egui::ViewportBuilder {
@@ -363,6 +391,7 @@ impl WindowRuntime {
         cfg: &OverlayWindowSettings,
         passthrough: bool,
         attached: bool,
+        entered_game: bool,
     ) {
         let restyled = std::mem::take(&mut self.restyled);
         if !attached || !cfg.visible {
@@ -416,15 +445,21 @@ impl WindowRuntime {
                 if attached && self.visible == Some(true) {
                     self.hidden = platform::order_front(&self.native_title, self.hidden);
                 }
-                self.last_promoted = Some(Instant::now());
-                self.next_promotion_retry = None;
+                self.record_promotion_result(true, attached);
             } else {
                 self.restyled = true;
-                self.next_promotion_retry = Some(Instant::now() + PROMOTE_RETRY_INTERVAL);
+                self.record_promotion_result(false, attached);
                 if attached {
                     ctx.request_repaint_after(PROMOTE_RETRY_INTERVAL);
                 }
             }
+        } else if entered_game && attached && self.visible == Some(true) {
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.hidden = platform::order_front(&self.native_title, self.hidden);
+            }
+            #[cfg(target_os = "macos")]
+            let _ = entered_game;
         }
         #[cfg(not(target_os = "macos"))]
         if attached && cfg.visible {
@@ -524,11 +559,13 @@ impl OverlayManager {
         drop(s);
 
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        let attached = self.game.poll(main_connection);
+        let game_poll = self.game.poll(main_connection);
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let (attached, entered_game) = (game_poll.attached, game_poll.entered_game);
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        let attached = {
+        let (attached, entered_game) = {
             let _ = main_connection;
-            false
+            (false, false)
         };
 
         // Overlays are *immediate* viewports, which eframe can only paint from
@@ -574,6 +611,7 @@ impl OverlayManager {
                 &mut cfg.live_combat,
                 opacity,
                 attached,
+                entered_game,
                 sprites,
                 &mut content,
             );
@@ -597,6 +635,7 @@ impl OverlayManager {
                 &mut cfg.live_loot,
                 opacity,
                 attached,
+                entered_game,
                 sprites,
                 &mut content,
             );
@@ -685,12 +724,14 @@ impl HitRegions {
 ///
 /// Returns `true` when the backend could not give us a real child window, in
 /// which case nothing was drawn.
+#[allow(clippy::too_many_arguments)]
 fn show_window(
     ctx: &egui::Context,
     runtime: &mut WindowRuntime,
     cfg: &mut OverlayWindowSettings,
     opacity: f32,
     attached: bool,
+    entered_game: bool,
     sprites: &mut SpriteRenderer,
     content: &mut dyn OverlayContent,
 ) -> bool {
@@ -711,7 +752,7 @@ fn show_window(
         if !attached {
             // Keep the window alive but off screen while the game is not in
             // front, so reattaching does not pay for a fresh native window.
-            runtime.sync_native(ctx, cfg, cfg.locked, attached);
+            runtime.sync_native(ctx, cfg, cfg.locked, attached, false);
             return;
         }
         persist_geometry(ctx, cfg);
@@ -762,7 +803,7 @@ fn show_window(
         // Viewport commands target whichever viewport is current, so this has to
         // run inside the callback: from outside it would reconfigure the main
         // window instead. Last, so this frame's chrome clicks are included.
-        runtime.sync_native(ctx, cfg, cfg.locked && !over_chrome, attached);
+        runtime.sync_native(ctx, cfg, cfg.locked && !over_chrome, attached, entered_game);
     });
 
     // Windows rewrites extended styles when queued visibility/style commands
@@ -771,9 +812,9 @@ fn show_window(
     if !embedded && runtime.restyled && runtime.next_promotion_retry.is_none() {
         if platform::promote(&runtime.native_title) {
             runtime.restyled = false;
-            runtime.last_promoted = Some(Instant::now());
+            runtime.record_promotion_result(true, attached);
         } else {
-            runtime.next_promotion_retry = Some(Instant::now() + PROMOTE_RETRY_INTERVAL);
+            runtime.record_promotion_result(false, attached);
             if attached {
                 ctx.request_repaint_after(PROMOTE_RETRY_INTERVAL);
             }
@@ -1221,7 +1262,7 @@ mod tests {
         runtime.native_title = format!("RealmHound missing preparation {}", std::process::id());
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            runtime.sync_native(ctx, &cfg, cfg.locked, true);
+            runtime.sync_native(ctx, &cfg, cfg.locked, true, false);
         });
         assert_eq!(runtime.visible, Some(false));
         assert!(runtime.last_promoted.is_none());
@@ -1244,7 +1285,7 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, egui::ViewportCommand::Visible(true))));
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.visible, Some(false));
         }
@@ -1285,7 +1326,7 @@ mod tests {
             runtime.minimized = Some(cfg.minimized);
             runtime.resizable = Some(!cfg.locked);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert!(runtime.restyled);
@@ -1293,7 +1334,7 @@ mod tests {
             let retry = std::time::Instant::now() + std::time::Duration::from_secs(60);
             runtime.next_promotion_retry = Some(retry);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert_eq!(runtime.next_promotion_retry, Some(retry));
@@ -1301,7 +1342,7 @@ mod tests {
             runtime.next_promotion_retry =
                 Some(std::time::Instant::now() - super::PROMOTE_RETRY_INTERVAL);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert!(runtime.restyled);
@@ -1500,5 +1541,26 @@ mod tests {
         ));
         assert!(hits.contains(egui::pos2(15.0, 15.0)));
         assert!(!hits.contains(egui::pos2(5.0, 15.0)));
+    }
+
+    #[test]
+    fn promotion_warning_triggers_after_interval_and_resets_on_success() {
+        let mut runtime = WindowRuntime::new(LIVE_COMBAT_TITLE);
+        runtime.record_promotion_result(false, false);
+        assert!(runtime.promotion_failed_since.is_none());
+        assert!(!runtime.promotion_warned);
+
+        runtime.record_promotion_result(false, true);
+        assert!(runtime.promotion_failed_since.is_some());
+        assert!(!runtime.promotion_warned);
+
+        runtime.promotion_failed_since = Some(std::time::Instant::now() - super::PROMOTE_INTERVAL);
+        runtime.record_promotion_result(false, true);
+        assert!(runtime.promotion_warned);
+
+        runtime.record_promotion_result(true, true);
+        assert!(runtime.promotion_failed_since.is_none());
+        assert!(!runtime.promotion_warned);
+        assert!(runtime.next_promotion_retry.is_none());
     }
 }

@@ -8406,6 +8406,26 @@ impl RealmHoundApp {
 
         ui.add_space(10.0);
 
+        shadcn.card(ui, "overlay_position", "Position", |ui| {
+            ui.label(
+                RichText::new(
+                    "Move both overlays onto the display RealmHound is on, then drag them \
+                     wherever you want them.",
+                )
+                .weak(),
+            );
+            ui.add_space(8.0);
+            if shadcn.btn(ui, "🔄 Reset overlay positions").clicked() {
+                if let Ok(mut settings) = self.settings.write() {
+                    self.overlays
+                        .reset_positions(ui.ctx(), &mut settings.overlays);
+                    settings.save();
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
         shadcn.card(ui, "overlay_appearance", "Appearance", |ui| {
             ui.label("Background opacity");
             // Bound in place rather than via a clamped copy: feeding the slider

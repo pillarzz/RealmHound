@@ -192,22 +192,6 @@ pub fn cursor_position(pixels_per_point: f32, zoom_factor: f32) -> Option<(f32, 
     }
 }
 
-/// Usable display areas in the same coordinates as [`cursor_position`].
-///
-/// Empty when the platform cannot enumerate displays, in which case overlays
-/// are left wherever they were placed.
-pub fn displays(zoom_factor: f32) -> Vec<eframe::egui::Rect> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::displays(zoom_factor)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = zoom_factor;
-        Vec::new()
-    }
-}
-
 /// Start moving or resizing the overlay under the pointer natively.
 ///
 /// Returns `false` when the platform leaves it to the windowing layer, in

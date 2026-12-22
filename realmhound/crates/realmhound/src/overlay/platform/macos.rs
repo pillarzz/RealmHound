@@ -344,33 +344,6 @@ pub(super) fn dismiss_stale(prefix: &str, keep: &str) {
     }
 }
 
-/// Each display's usable area (excluding the menu bar and Dock), converted to
-/// the same top-left-origin points as [`cursor_position`].
-pub(super) fn displays(zoom_factor: f32) -> Vec<eframe::egui::Rect> {
-    use eframe::egui::{pos2, vec2, Rect};
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return Vec::new();
-    };
-    let screens = NSScreen::screens(mtm);
-    let Some(primary) = screens.firstObject() else {
-        return Vec::new();
-    };
-    let primary_height = primary.frame().size.height;
-    screens
-        .iter()
-        .map(|screen| {
-            let frame = screen.visibleFrame();
-            let min = pos2(
-                frame.origin.x as f32,
-                (primary_height - frame.origin.y - frame.size.height) as f32,
-            );
-            let size = vec2(frame.size.width as f32, frame.size.height as f32);
-            Rect::from_min_size(min / zoom_factor, size / zoom_factor)
-        })
-        .collect()
-}
-
 pub(super) fn cursor_position(zoom_factor: f32) -> Option<(f32, f32)> {
     let mtm = MainThreadMarker::new()?;
     // AppKit reports screen coordinates in points already, but with the origin

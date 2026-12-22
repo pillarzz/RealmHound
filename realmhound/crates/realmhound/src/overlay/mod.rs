@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use realmhound_core::combat::LiveFightSnapshot;
 use realmhound_core::loot::ProcessedLootDrop;
-use realmhound_core::settings::{OverlayWindowSettings, Settings};
+use realmhound_core::settings::{OverlaySettings, OverlayWindowSettings, Settings};
 use realmhound_core::stream::ConnectionKey;
 
 use crate::panels::loot_filters::{LootFilters, PropertyFilters};
@@ -88,12 +88,6 @@ const COLLAPSED_H: f32 = TITLE_BAR_H + 10.0;
 /// without a per-frame native call.
 const PROMOTE_INTERVAL: Duration = Duration::from_secs(2);
 const PROMOTE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-
-/// How often an overlay checks that a connected display still shows it.
-const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// The overlap with some display, in points, below which an overlay is
-/// treated as off screen and moved back.
-const MIN_ON_SCREEN: f32 = 40.0;
 
 /// How often a locked overlay polls the pointer to decide whether to suspend
 /// click-through over its title bar.
@@ -239,7 +233,10 @@ struct WindowRuntime {
     next_promotion_retry: Option<Instant>,
     promotion_failed_since: Option<Instant>,
     promotion_warned: bool,
-    next_display_check: Option<Instant>,
+    /// Where [`OverlayManager::reset_positions`] wants the open window moved,
+    /// in physical pixels so it lands correctly whatever display scale the
+    /// window is currently on.
+    pending_position: Option<egui::Pos2>,
 }
 
 impl WindowRuntime {
@@ -259,32 +256,7 @@ impl WindowRuntime {
             next_promotion_retry: None,
             promotion_failed_since: None,
             promotion_warned: false,
-            next_display_check: None,
-        }
-    }
-
-    /// Bring the window back if no connected display shows it. macOS moves open
-    /// windows off a display as it disconnects, but persisted geometry from an
-    /// earlier session can still point at a display that is no longer there.
-    fn keep_on_screen(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        if self.next_display_check.is_some_and(|at| at > now) {
-            return;
-        }
-        self.next_display_check = Some(now + DISPLAY_CHECK_INTERVAL);
-        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else {
-            return;
-        };
-        if let Some(position) = on_screen_position(outer, &platform::displays(ctx.zoom_factor())) {
-            tracing::info!(
-                "[OVERLAY] moving {} from off-screen ({:.0}, {:.0}) to ({:.0}, {:.0})",
-                self.title,
-                outer.min.x,
-                outer.min.y,
-                position.x,
-                position.y
-            );
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            pending_position: None,
         }
     }
 
@@ -312,7 +284,7 @@ impl WindowRuntime {
         self.next_promotion_retry = None;
         self.promotion_failed_since = None;
         self.promotion_warned = false;
-        self.next_display_check = None;
+        self.pending_position = None;
     }
 
     fn record_promotion_result(&mut self, ok: bool, attached: bool) {
@@ -556,6 +528,49 @@ impl OverlayManager {
         self.live_loot.reset();
     }
 
+    /// Move both overlays inside the main RealmHound window, and so onto the
+    /// display it is on, stacked from its top-left corner. Call from the root
+    /// viewport with the settings write lock held, then save.
+    ///
+    /// Open windows are moved on their next frame; closed ones open there.
+    /// When the platform cannot report the main window's position, the saved
+    /// positions are cleared and the OS places the overlays next time they open.
+    pub fn reset_positions(&mut self, ctx: &egui::Context, overlays: &mut OverlaySettings) {
+        let zoom = ctx.zoom_factor();
+        let main = ctx.input(|i| {
+            let info = i.raw.viewports.get(&egui::ViewportId::ROOT)?;
+            let area = info.outer_rect.or(info.inner_rect)?;
+            let scale = info.native_pixels_per_point? * zoom;
+            Some((area, scale))
+        });
+        let windows = [
+            (&mut self.live_combat_window, &mut overlays.live_combat),
+            (&mut self.live_loot_window, &mut overlays.live_loot),
+        ];
+        let Some((area, scale)) = main else {
+            tracing::info!("[OVERLAY] main window position unknown; clearing overlay positions");
+            for (runtime, cfg) in windows {
+                runtime.pending_position = None;
+                cfg.x = None;
+                cfg.y = None;
+            }
+            return;
+        };
+        let sizes = windows.each_ref().map(|(_, cfg)| outer_size(cfg));
+        let positions = reset_layout(area, sizes);
+        for ((runtime, cfg), position) in windows.into_iter().zip(positions) {
+            tracing::info!(
+                "[OVERLAY] resetting {} position to ({:.0}, {:.0})",
+                runtime.title,
+                position.x,
+                position.y
+            );
+            cfg.x = Some(position.x);
+            cfg.y = Some(position.y);
+            runtime.pending_position = runtime.builder.is_some().then_some(position * scale);
+        }
+    }
+
     /// Render whichever overlays are enabled. Call once per frame from the root
     /// `eframe::App::update`, before the main window's panels.
     ///
@@ -783,14 +798,22 @@ fn show_window(
         if ctx.input(|i| i.viewport().close_requested()) {
             cfg.visible = false;
         }
-        runtime.keep_on_screen(ctx);
+        let repositioned = runtime.pending_position.take().map(|physical| {
+            let position = physical / ctx.pixels_per_point();
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            cfg.x = Some(position.x);
+            cfg.y = Some(position.y);
+        });
         if !attached {
             // Keep the window alive but off screen while the game is not in
             // front, so reattaching does not pay for a fresh native window.
             runtime.sync_native(ctx, cfg, cfg.locked, attached, false);
             return;
         }
-        persist_geometry(ctx, cfg);
+        // The reported geometry still predates the move this frame.
+        if repositioned.is_none() {
+            persist_geometry(ctx, cfg);
+        }
 
         // The backdrop is painted by hand rather than by the panel's frame so
         // it can be sequenced after `wipe_buffer`; a frame fill is emitted
@@ -937,33 +960,30 @@ pub(super) fn scrollbar_hit<R>(
     ))
 }
 
-/// Where to move a window at `outer` so a display shows it, or `None` when it
-/// already overlaps one enough to be seen and dragged.
-///
-/// It goes to the display nearest its center, clamped fully inside where it
-/// fits. No displays means the platform could not say, so leave it alone.
-fn on_screen_position(outer: egui::Rect, displays: &[egui::Rect]) -> Option<egui::Pos2> {
-    let shown = |display: &egui::Rect| {
-        let overlap = display.intersect(outer);
-        overlap.width() >= MIN_ON_SCREEN.min(outer.width())
-            && overlap.height() >= MIN_ON_SCREEN.min(outer.height())
+/// Gap between a reset overlay and the edge of the main window, and between
+/// the two overlays.
+const RESET_MARGIN: f32 = 24.0;
+
+/// The size an overlay's window currently takes up on screen.
+fn outer_size(cfg: &OverlayWindowSettings) -> egui::Vec2 {
+    let height = if cfg.minimized {
+        COLLAPSED_H
+    } else {
+        cfg.height.max(MIN_H)
     };
-    if displays.iter().any(shown) {
-        return None;
-    }
-    let distance = |display: &egui::Rect| display.distance_sq_to_pos(outer.center());
-    let display = displays
-        .iter()
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-    let x = outer.min.x.clamp(
-        display.min.x,
-        (display.max.x - outer.width()).max(display.min.x),
-    );
-    let y = outer.min.y.clamp(
-        display.min.y,
-        (display.max.y - outer.height()).max(display.min.y),
-    );
-    Some(egui::pos2(x, y))
+    egui::vec2(cfg.width.max(MIN_W), height)
+}
+
+/// Positions for windows of `sizes` stacked from the top-left of `area`,
+/// each kept inside it where it fits so none can end up off that display.
+fn reset_layout<const N: usize>(area: egui::Rect, sizes: [egui::Vec2; N]) -> [egui::Pos2; N] {
+    let mut y = area.min.y + RESET_MARGIN;
+    sizes.map(|size| {
+        let max = (area.max - size).max(area.min);
+        let position = egui::pos2(area.min.x + RESET_MARGIN, y).clamp(area.min, max);
+        y = position.y + size.y + RESET_MARGIN;
+        position
+    })
 }
 
 /// Mirror the window's live geometry into the persisted settings.///
@@ -1308,43 +1328,78 @@ fn thousands(value: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome_strip, on_screen_position, perceptual_alpha, scrollbar_hit, short_title, thousands,
-        HitRegions, WindowRuntime, CHROME_HIT_H, CLOSE_GLYPH, LIVE_COMBAT_TITLE, MINIMIZE_GLYPH,
-        RESET_GLYPH, RESTORE_GLYPH,
+        chrome_strip, perceptual_alpha, reset_layout, scrollbar_hit, short_title, thousands,
+        HitRegions, OverlayManager, WindowRuntime, CHROME_HIT_H, CLOSE_GLYPH, LIVE_COMBAT_TITLE,
+        MINIMIZE_GLYPH, RESET_GLYPH, RESTORE_GLYPH,
     };
     use eframe::egui;
     use realmhound_core::settings::OverlaySettings;
 
     #[test]
-    fn off_screen_overlays_move_onto_the_nearest_display() {
-        let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-        let builtin = rect(0.0, 37.0, 1512.0, 945.0);
-        let external = rect(1512.0, 0.0, 1920.0, 1080.0);
-        // Saved on an external display that has since been unplugged.
-        let stranded = rect(3016.0, 192.0, 296.0, 207.0);
-        assert_eq!(on_screen_position(stranded, &[builtin, external]), None);
+    fn reset_layout_stacks_overlays_inside_the_main_window() {
+        let main = egui::Rect::from_min_size(egui::pos2(1512.0, 40.0), egui::vec2(1000.0, 700.0));
+        let sizes = [egui::vec2(320.0, 240.0), egui::vec2(320.0, 180.0)];
         assert_eq!(
-            on_screen_position(stranded, &[builtin]),
-            Some(egui::pos2(1216.0, 192.0))
+            reset_layout(main, sizes),
+            [egui::pos2(1536.0, 64.0), egui::pos2(1536.0, 328.0)]
         );
-        // Mostly off an edge but still grabbable stays put.
-        let edge = rect(1472.0, 500.0, 296.0, 207.0);
-        assert_eq!(on_screen_position(edge, &[builtin]), None);
-        // A collapsed overlay only needs its whole title bar visible.
-        let collapsed = rect(-100.0, 0.0, 296.0, 20.0);
-        assert_eq!(
-            on_screen_position(collapsed, &[builtin]),
-            Some(egui::pos2(0.0, 37.0))
-        );
-        // Larger than the display: pin to its top-left.
-        let huge = rect(5000.0, 5000.0, 2000.0, 1200.0);
-        assert_eq!(
-            on_screen_position(huge, &[builtin]),
-            Some(egui::pos2(0.0, 37.0))
-        );
-        assert_eq!(on_screen_position(stranded, &[]), None);
+        // A short window keeps the second overlay inside it, overlapping.
+        let short = egui::Rect::from_min_size(main.min, egui::vec2(1000.0, 300.0));
+        assert_eq!(reset_layout(short, sizes)[1], egui::pos2(1536.0, 160.0));
+        // Larger than the window: pin to its top-left.
+        let tiny = egui::Rect::from_min_size(main.min, egui::vec2(200.0, 100.0));
+        assert_eq!(reset_layout(tiny, sizes), [main.min, main.min]);
     }
 
+    #[test]
+    fn reset_positions_moves_open_overlays_in_physical_pixels() {
+        let mut settings = OverlaySettings::default();
+        settings.live_combat.x = Some(5000.0);
+        settings.live_combat.y = Some(5000.0);
+        let mut overlays = OverlayManager::new();
+        overlays
+            .live_combat_window
+            .builder_for(&settings.live_combat);
+
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(2.0),
+                outer_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(100.0, 50.0),
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            },
+        );
+        let _ = ctx.run(input, |ctx| overlays.reset_positions(ctx, &mut settings));
+
+        assert_eq!(
+            (settings.live_combat.x, settings.live_combat.y),
+            (Some(124.0), Some(74.0))
+        );
+        assert_eq!(
+            (settings.live_loot.x, settings.live_loot.y),
+            (Some(124.0), Some(338.0))
+        );
+        assert_eq!(
+            overlays.live_combat_window.pending_position,
+            Some(egui::pos2(248.0, 148.0))
+        );
+        // Not open yet, so it simply opens at the saved position.
+        assert_eq!(overlays.live_loot_window.pending_position, None);
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            overlays.reset_positions(ctx, &mut settings)
+        });
+        assert_eq!(
+            (settings.live_combat.x, settings.live_combat.y),
+            (None, None)
+        );
+        assert_eq!(overlays.live_combat_window.pending_position, None);
+    }
     #[test]
     fn overlays_stay_hidden_until_preparation_and_pending_styles_finish() {
         let mut cfg = OverlaySettings::default().live_combat;

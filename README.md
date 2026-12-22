@@ -269,6 +269,11 @@ clears the link. When starting mid-connection, enter a realm or change maps to
 allow account verification. If overlays still do not appear, check the
 RealmHound log for process/window inspection errors.
 
+Overlays remember where they were last placed. If one is stuck off screen, for
+example after disconnecting the monitor it was on, use **Settings > Overlays >
+Reset overlay positions**. Both overlays move inside the main RealmHound window,
+on the same display, and can then be dragged into place.
+
 Linux attachment requires X11/XWayland and readable game-process/socket
 metadata; native Wayland cannot verify attachment and keeps overlays hidden.
 On Wayland, RealmHound selects XWayland only when an overlay is enabled at

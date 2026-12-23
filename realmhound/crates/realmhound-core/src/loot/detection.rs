@@ -145,16 +145,18 @@ impl PendingBag {
         let manager = get_asset_manager();
         for &item_id in &self.items {
             if item_id > 0 {
-                if let Some(asset) = manager.get_object(item_id) {
-                    let (_, sub) = ItemCategorizer::categorize(&asset);
-                    if matches!(
-                        sub,
-                        ItemSubCategory::Potions
-                            | ItemSubCategory::PotionsSB
-                            | ItemSubCategory::GreaterPotions
-                    ) {
-                        return true;
-                    }
+                if manager
+                    .with_object(item_id, |asset| {
+                        matches!(
+                            ItemCategorizer::categorize(asset).1,
+                            ItemSubCategory::Potions
+                                | ItemSubCategory::PotionsSB
+                                | ItemSubCategory::GreaterPotions
+                        )
+                    })
+                    .unwrap_or(false)
+                {
+                    return true;
                 }
             }
         }
@@ -166,11 +168,13 @@ impl PendingBag {
         let manager = get_asset_manager();
         for &item_id in &self.items {
             if item_id > 0 {
-                if let Some(asset) = manager.get_object(item_id) {
-                    let (_, sub) = ItemCategorizer::categorize(&asset);
-                    if sub == ItemSubCategory::Marks {
-                        return true;
-                    }
+                if manager
+                    .with_object(item_id, |asset| {
+                        ItemCategorizer::categorize(asset).1 == ItemSubCategory::Marks
+                    })
+                    .unwrap_or(false)
+                {
+                    return true;
                 }
             }
         }
@@ -182,12 +186,13 @@ impl PendingBag {
         let manager = get_asset_manager();
         for &item_id in &self.items {
             if item_id > 0 {
-                if let Some(asset) = manager.get_object(item_id) {
-                    if let Some(tier) = asset.get_tier() {
-                        if tier >= min_tier {
-                            return true;
-                        }
-                    }
+                if manager
+                    .with_object(item_id, |asset| {
+                        asset.get_tier().is_some_and(|tier| tier >= min_tier)
+                    })
+                    .unwrap_or(false)
+                {
+                    return true;
                 }
             }
         }

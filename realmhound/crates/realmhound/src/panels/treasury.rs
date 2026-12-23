@@ -475,7 +475,7 @@ impl PropFilter {
         }
         (self.ut && am.is_ut(item_id))
             || (self.shiny && am.is_shiny(item_id))
-            || (self.st && am.get_object(item_id).map(|o| o.is_st()).unwrap_or(false))
+            || (self.st && am.is_st(item_id))
     }
 
     /// Whether the rarity group narrows results: a strict, non-empty subset is
@@ -1046,7 +1046,7 @@ impl TreasuryPanel {
                 // Flat sort by feed power descending (precompute key once per item)
                 self.cached_display_totals
                     .sort_by_cached_key(|&(id, count)| {
-                        let fp = am.get_object(id).map(|o| o.feed_power).unwrap_or(0);
+                        let fp = am.feed_power(id);
                         (std::cmp::Reverse(fp), std::cmp::Reverse(count), id)
                     });
             }
@@ -1054,7 +1054,7 @@ impl TreasuryPanel {
                 // Flat sort by fame bonus descending (precompute key once per item)
                 self.cached_display_totals
                     .sort_by_cached_key(|&(id, count)| {
-                        let fb = am.get_object(id).map(|o| o.fame_bonus).unwrap_or(0);
+                        let fb = am.fame_bonus(id);
                         (std::cmp::Reverse(fb), std::cmp::Reverse(count), id)
                     });
             }
@@ -1069,27 +1069,31 @@ impl TreasuryPanel {
 
                 self.cached_display_totals
                     .sort_by_cached_key(|&(id, count)| {
-                        let obj = am.get_object(id);
                         let (cat, sub) = categorizer
                             .as_ref()
                             .map(|cz| cz.get(id))
                             .unwrap_or((ItemCategory::Other, ItemSubCategory::Uncategorized));
                         let cat_idx = *cat_rank.get(&cat).unwrap_or(&usize::MAX);
                         let sub_idx = sub as usize;
-                        let rarity_rank: i32 = match &obj {
-                            Some(o) if o.is_tiered() => 0,
-                            Some(o) if o.is_ut() => 1,
-                            Some(o) if o.is_st() => 2,
-                            _ => 3,
-                        };
-                        let (primary_sub, secondary_sub) = if rarity_rank == 0 {
-                            let tier = obj.as_ref().and_then(|o| o.get_tier()).unwrap_or(99) as i32;
-                            (tier, 0i32)
-                        } else {
-                            let fb = obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                            let fp = obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                            (-fb, -fp)
-                        };
+                        let (rarity_rank, primary_sub, secondary_sub) = am
+                            .with_object(id, |o| {
+                                let rarity_rank: i32 = if o.is_tiered() {
+                                    0
+                                } else if o.is_ut() {
+                                    1
+                                } else if o.is_st() {
+                                    2
+                                } else {
+                                    3
+                                };
+                                let (primary, secondary) = if rarity_rank == 0 {
+                                    (o.get_tier().unwrap_or(99), 0i32)
+                                } else {
+                                    (-o.fame_bonus, -o.feed_power)
+                                };
+                                (rarity_rank, primary, secondary)
+                            })
+                            .unwrap_or((3, 0, 0));
                         (
                             cat_idx,
                             sub_idx,

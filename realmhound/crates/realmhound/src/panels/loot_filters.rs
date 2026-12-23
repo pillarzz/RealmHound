@@ -328,7 +328,7 @@ impl PropertyFilters {
         let type_ok = !self.type_active()
             || (self.ut && am.is_ut(id))
             || (self.shiny && am.is_shiny(id))
-            || (self.st && am.get_object(id).map(|o| o.is_st()).unwrap_or(false));
+            || (self.st && am.is_st(id));
         if !type_ok {
             return false;
         }

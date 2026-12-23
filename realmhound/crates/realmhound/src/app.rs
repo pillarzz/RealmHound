@@ -883,6 +883,9 @@ pub struct RealmHoundApp {
     expanded_chat_alert: Option<u32>,
     /// User settings (shared, thread-safe)
     settings: Arc<RwLock<Settings>>,
+    /// Last window geometry written to `settings.window`, avoiding a per-frame
+    /// `settings.write()` lock when the window hasn't moved or resized.
+    last_window_state: Option<(Option<bool>, Option<(f32, f32)>, Option<(f32, f32)>)>,
     /// Modal/dialog visibility state
     modals: ModalState,
     /// Update checker for version notifications
@@ -1406,6 +1409,7 @@ impl RealmHoundApp {
             event_pickers: std::collections::HashMap::new(),
             expanded_chat_alert: None,
             settings: settings.clone(),
+            last_window_state: None,
             modals: ModalState::new(),
             update_checker: {
                 let mut checker = UpdateChecker::new();
@@ -1487,6 +1491,10 @@ impl RealmHoundApp {
         app.treasury_panel
             .set_account_data(Arc::clone(&app.account_data));
 
+        // Start background sprite-atlas PNG decoding immediately so it overlaps
+        // with window creation and first-frame setup.
+        app.sprite_renderer.start_atlas_loading();
+
         // Auto-start packet capture
         app.start_capture();
 
@@ -1495,36 +1503,47 @@ impl RealmHoundApp {
 
     /// Update window state in settings from current egui context.
     fn update_window_state(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
+        let state = ctx.input(|i| {
             let viewport = i.viewport();
 
             // Windows parks a minimized window near -32000 and reports it as
             // not maximized; persisting either would poison the next launch.
             if viewport.minimized == Some(true) {
+                return None;
+            }
+
+            let inner = viewport.inner_rect.map(|r| (r.width(), r.height()));
+            let outer = viewport.outer_rect.map(|r| (r.min.x, r.min.y));
+            Some((viewport.maximized, inner, outer))
+        });
+
+        let Some(state) = state else {
+            return;
+        };
+        if self.last_window_state == Some(state) {
+            return;
+        }
+
+        let Ok(mut settings) = self.settings.write() else {
+            return;
+        };
+        self.last_window_state = Some(state);
+
+        let (maximized, inner, outer) = state;
+        if let Some(maximized) = maximized {
+            settings.window.maximized = maximized;
+            if maximized {
                 return;
             }
-
-            let mut settings = match self.settings.write() {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-
-            if let Some(maximized) = viewport.maximized {
-                settings.window.maximized = maximized;
-                if maximized {
-                    return;
-                }
-            }
-
-            if let Some(rect) = viewport.inner_rect {
-                settings.window.width = rect.width();
-                settings.window.height = rect.height();
-            }
-            if let Some(pos) = viewport.outer_rect {
-                settings.window.x = Some(pos.min.x);
-                settings.window.y = Some(pos.min.y);
-            }
-        });
+        }
+        if let Some((w, h)) = inner {
+            settings.window.width = w;
+            settings.window.height = h;
+        }
+        if let Some((x, y)) = outer {
+            settings.window.x = Some(x);
+            settings.window.y = Some(y);
+        }
     }
 
     /// Save loot filter settings and persist to disk.

@@ -39,15 +39,6 @@ const NO_RARITY_ITEMS: &[i32] = &[
     42085, 42087, 42088, 42089, // Stone/Iron/Emerald/Diamond Pickaxe
 ];
 
-/// The four gear-slot labels that identify an enchantable equippable item.
-/// Non-gear "Equipment" items (marks, potions, forge materials, sulphur) lack
-/// all of these, so they never show a rarity breakdown.
-fn has_enchant_slot_label(labels: &str) -> bool {
-    labels
-        .split(',')
-        .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
-}
-
 /// Whether an item has no enchant slots and therefore no meaningful rarity.
 pub fn has_no_enchant_slots(item_id: i32) -> bool {
     NO_RARITY_ITEMS.contains(&item_id)
@@ -60,10 +51,7 @@ pub fn is_enchantable(item_id: i32) -> bool {
     if has_no_enchant_slots(item_id) {
         return false;
     }
-    realmhound_core::assets::get_asset_manager()
-        .get_object(item_id)
-        .map(|obj| obj.is_equipment() && has_enchant_slot_label(&obj.labels))
-        .unwrap_or(false)
+    realmhound_core::assets::get_asset_manager().is_enchantable(item_id)
 }
 
 /// The set of enchant-slot rarities an item can roll, honoring per-item

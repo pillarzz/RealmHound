@@ -354,42 +354,43 @@ pub fn build_collection_for_dungeon(dungeon_name: &str) -> DungeonCollectionDef 
             }
         }
 
-        let Some(obj) = asset_mgr.get_object(item_id) else {
+        let Some(item) = asset_mgr
+            .with_object(item_id, |obj| {
+                if !obj.is_equipment() {
+                    return None;
+                }
+                let group = if obj.is_ut() && obj.is_shiny() {
+                    ItemGroup::ShinyUt
+                } else if obj.is_ut() {
+                    ItemGroup::Ut
+                } else if obj.is_st() {
+                    ItemGroup::St
+                } else if obj.is_upgrade_material() {
+                    ItemGroup::Upgrade
+                } else {
+                    return None;
+                };
+                let slot_order = slot_order_from_labels(obj);
+                let st_set_key = if group == ItemGroup::St {
+                    Some(st_set_key_from_id_name(&obj.id_name))
+                } else {
+                    None
+                };
+                Some(CollectionItem {
+                    item_id,
+                    name: obj.name().to_string(),
+                    group,
+                    st_set_key,
+                    set_name: obj.set_name.clone(),
+                    slot_order,
+                })
+            })
+            .flatten()
+        else {
             continue;
         };
 
-        if !obj.is_equipment() {
-            continue;
-        }
-
-        let group = if obj.is_ut() && obj.is_shiny() {
-            ItemGroup::ShinyUt
-        } else if obj.is_ut() {
-            ItemGroup::Ut
-        } else if obj.is_st() {
-            ItemGroup::St
-        } else if obj.is_upgrade_material() {
-            ItemGroup::Upgrade
-        } else {
-            continue;
-        };
-
-        let slot_order = slot_order_from_labels(&obj);
-        let st_set_key = if group == ItemGroup::St {
-            Some(st_set_key_from_id_name(&obj.id_name))
-        } else {
-            None
-        };
-        let set_name = obj.set_name.clone();
-
-        items.push(CollectionItem {
-            item_id,
-            name: obj.name().to_string(),
-            group,
-            st_set_key,
-            set_name,
-            slot_order,
-        });
+        items.push(item);
     }
 
     items.sort_by(|a, b| {

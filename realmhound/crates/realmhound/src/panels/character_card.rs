@@ -307,6 +307,8 @@ pub struct CharacterCardWidget {
     /// game in safe areas/loading). Only rendered on the live card; `None`
     /// hides the boost line.
     pub loot_boost_secs: Option<u32>,
+    /// Whether the loot-drop boost is currently paused (safe area / loading).
+    pub loot_boost_paused: bool,
     /// Whether this character has a Blood Ritual in effect, resolved by the caller
     /// against the tiers the feed delivered. Passed in rather than read off the
     /// character so the pill is right regardless of refresh timing.
@@ -335,6 +337,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -355,6 +358,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -378,6 +382,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -422,6 +427,11 @@ impl CharacterCardWidget {
         self
     }
 
+    pub fn with_loot_boost_paused(mut self, paused: bool) -> Self {
+        self.loot_boost_paused = paused;
+        self
+    }
+
     /// Configure which inventory sections are shown (toggles).
     pub fn with_sections(
         mut self,
@@ -451,6 +461,13 @@ impl CharacterCardWidget {
         if item.is_empty() {
             sprite_renderer.render_empty_slot(ui, SLOT_SIZE);
         } else {
+            // Fast-path off-screen slots before string/asset lookups.
+            let est_rect = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::splat(SLOT_SIZE));
+            if !ui.is_rect_visible(est_rect) {
+                let _ = ui.allocate_exact_size(egui::Vec2::splat(SLOT_SIZE), egui::Sense::hover());
+                return;
+            }
+
             let search_active = !self.highlight_items.is_empty();
             let should_highlight = search_active && {
                 let am = realmhound_core::assets::get_asset_manager();
@@ -921,9 +938,9 @@ impl CharacterCardWidget {
                                 );
                                 ui.interact(hit, ui.id().with("loot_boost"), Sense::hover())
                                     .on_hover_text(HINT);
-                                if is_live {
+                                if is_live && !self.loot_boost_paused && ui.is_rect_visible(hit) {
                                     ui.ctx()
-                                        .request_repaint_after(std::time::Duration::from_millis(500));
+                                        .request_repaint_after(std::time::Duration::from_secs(1));
                                 }
                             }
 

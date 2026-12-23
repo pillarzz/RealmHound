@@ -902,9 +902,9 @@ pub struct CombatHistoryPanel {
     /// Currently opened selection (single fight or grouped encounter), if any.
     selected: Option<FightSelection>,
     /// Cached full record for an opened standalone fight.
-    detail: Option<FightRecord>,
+    detail: Option<std::sync::Arc<FightRecord>>,
     /// Cached full record for an opened multi-phase encounter.
-    encounter: Option<EncounterRecord>,
+    encounter: Option<std::sync::Arc<EncounterRecord>>,
     /// Which phase rows are expanded in the encounter Phases section.
     expanded_phases: std::collections::HashSet<i64>,
     /// Free-text search box contents.
@@ -924,10 +924,6 @@ pub struct CombatHistoryPanel {
     /// Whether the date-range dropdown is currently open (its popup paints over
     /// the cards without blocking them, so we suppress card clicks while open).
     date_menu_open: bool,
-    /// Last observed total fight count (for change detection).
-    last_count: i64,
-    /// Last observed total loot-drop count, so late bags refresh the links.
-    last_loot_count: i64,
     /// When the fight count was last polled.
     last_poll: Option<Instant>,
     /// Force a reload on the next frame (filters changed / tab entered).
@@ -998,6 +994,12 @@ pub struct CombatHistoryPanel {
     /// Combat history database path for the short-lived delete writers. Injected
     /// so the panel resolves no path itself.
     combat_db_path: std::path::PathBuf,
+    loot_db_path: std::path::PathBuf,
+    loot_links_slot: crate::async_slot::AsyncSlot<HashMap<FightSelection, Vec<LootDropRecord>>>,
+    autocomplete_slot: crate::async_slot::AsyncSlot<AutocompleteCache>,
+    last_combat_rev: Option<u64>,
+    last_loot_rev: Option<u64>,
+    pending_combat_mutated: bool,
 }
 
 impl Default for CombatHistoryPanel {
@@ -1017,8 +1019,6 @@ impl Default for CombatHistoryPanel {
             filter_player_count: None,
             filter_date: DateFilter::AllTime,
             date_menu_open: false,
-            last_count: -1,
-            last_loot_count: -1,
             last_poll: None,
             needs_refresh: true,
             loaded_limit: PAGE_SIZE,
@@ -1050,6 +1050,12 @@ impl Default for CombatHistoryPanel {
             reset_scroll_pending: false,
             status_message: None,
             combat_db_path: std::path::PathBuf::new(),
+            loot_db_path: std::path::PathBuf::new(),
+            loot_links_slot: crate::async_slot::AsyncSlot::new(),
+            autocomplete_slot: crate::async_slot::AsyncSlot::new(),
+            last_combat_rev: None,
+            last_loot_rev: None,
+            pending_combat_mutated: false,
         }
     }
 }
@@ -1059,10 +1065,15 @@ impl CombatHistoryPanel {
         Self::default()
     }
 
-    /// Bind the combat history database path used by the short-lived delete
-    /// writers.
-    pub fn set_database_path(&mut self, combat_db_path: std::path::PathBuf) {
+    /// Bind the combat and loot history database paths used by short-lived
+    /// delete writers and background query workers.
+    pub fn set_database_paths(
+        &mut self,
+        combat_db_path: std::path::PathBuf,
+        loot_db_path: std::path::PathBuf,
+    ) {
         self.combat_db_path = combat_db_path;
+        self.loot_db_path = loot_db_path;
     }
 
     /// Filter the list to a specific character and open the list view. Invoked
@@ -1166,7 +1177,8 @@ impl CombatHistoryPanel {
         self.selected_for_delete.clear();
         self.filtered_selection.clear();
         self.autocomplete.loaded = false;
-        self.last_count = -1;
+        self.autocomplete_slot.cancel();
+        self.loot_links_slot.cancel();
         self.loaded_limit = PAGE_SIZE;
         self.last_query = None;
         self.needs_refresh = true;
@@ -1208,7 +1220,12 @@ impl CombatHistoryPanel {
         }
     }
 
-    fn reload(&mut self, db: &CombatDatabase, loot_db: Option<&LootDatabase>) -> bool {
+    fn reload(
+        &mut self,
+        db: &CombatDatabase,
+        loot_db: Option<&LootDatabase>,
+        egui_ctx: Option<&egui::Context>,
+    ) -> bool {
         let query = self.current_query();
         // A new filter/search/date starts the window fresh at one page; a poll or
         // scroll-triggered grow keeps the (possibly enlarged) window.
@@ -1230,7 +1247,7 @@ impl CombatHistoryPanel {
                 self.summaries = list;
                 self.filtered_selection = selections;
                 self.last_query = Some(query);
-                self.rebuild_loot_links(loot_db);
+                self.rebuild_loot_links(loot_db, egui_ctx);
                 true
             }
             Err(e) => {
@@ -1241,28 +1258,19 @@ impl CombatHistoryPanel {
         }
     }
 
-    /// Rebuild the fight->loot correlation cache from the current summaries.
-    /// Only killed cards are linked, matching the loot->fight predicate, so an
-    /// escaped run never shows loot. Cheap enough to run on each list reload or
-    /// when the loot count changes.
-    fn rebuild_loot_links(&mut self, loot_db: Option<&LootDatabase>) {
-        self.loot_links.clear();
-        let Some(loot_db) = loot_db else {
-            return;
-        };
-        // Gather candidate drops per eligible (killed) fight. For back-to-back
-        // kills of the same encounter in one realm the per-fight windows overlap,
-        // so a single bag can appear as a candidate for several fights. The
-        // exclusive assignment below resolves each bag to the one closest kill so
-        // it is not shown on every neighbouring card.
+    /// Build the batched loot-link queries from the current fight summaries.
+    fn build_loot_link_queries(
+        summaries: &[FightSummary],
+    ) -> (
+        Vec<(FightSelection, i64, i64)>,
+        Vec<(i32, Vec<i32>, i64, i64)>,
+    ) {
         let mut fights: Vec<(FightSelection, i64, i64)> = Vec::new();
-        let mut candidates: Vec<(usize, LootDropRecord)> = Vec::new();
-        for summary in &self.summaries {
+        let mut queries: Vec<(i32, Vec<i32>, i64, i64)> = Vec::new();
+        for summary in summaries {
             if summary.map_seed == 0 {
                 continue;
             }
-            // Standalone escaped fights were never eligible (their single
-            // `killed_bosses` entry is synthetic), so keep skipping them.
             let is_encounter = summary.encounter_run_id.is_some();
             if !is_encounter && !summary.killed {
                 continue;
@@ -1273,10 +1281,6 @@ impl CombatHistoryPanel {
                 .map(|(object_type, _)| *object_type)
                 .filter(|object_type| *object_type > 0)
                 .collect();
-            // An escaped run still has loot worth linking for the mini-bosses that
-            // *were* completed (e.g. Beisa before an O3 nexus): its `killed_bosses`
-            // holds those killed sections. A fully escaped run has none and stays
-            // skipped.
             if boss_types.is_empty() {
                 if !summary.killed || summary.boss_object_type <= 0 {
                     continue;
@@ -1288,9 +1292,6 @@ impl CombatHistoryPanel {
             if boss_types.is_empty() {
                 continue;
             }
-            // A self-destructing boss's loot is emitted by a proxy chest whose
-            // bags carry the chest's mob_type (Legacy Lair of Draconis dragons).
-            // Query those chest types too so the bags surface on the boss's card.
             for chest in boss_types
                 .iter()
                 .filter_map(|t| realmhound_core::assets::loot_emitter_for_boss(*t))
@@ -1298,10 +1299,6 @@ impl CombatHistoryPanel {
             {
                 boss_types.push(chest);
             }
-            // Reskin variants are separate object types with the same identity;
-            // their anonymously emitted bags are attributed to the canonical boss
-            // (e.g. Janus 8200 vs the Season 31 "Infested" reskin 46385), so query
-            // the whole family or the bags never surface on the reskin's card.
             for family in boss_types
                 .iter()
                 .map(|t| realmhound_core::assets::boss_loot_family(*t))
@@ -1314,19 +1311,25 @@ impl CombatHistoryPanel {
 
             let time_lo = summary.started_at - LOOT_LINK_PRE_MS;
             let time_hi = summary.ended_at + LOOT_LINK_POST_MS;
-            match loot_db.find_drops_for_run(summary.map_seed, &boss_types, time_lo, time_hi) {
-                Ok(drops) if !drops.is_empty() => {
-                    let idx = fights.len();
-                    fights.push((summary.selection(), summary.started_at, summary.ended_at));
-                    for drop in drops {
-                        candidates.push((idx, drop));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("[COMBAT] find_drops_for_run failed: {}", e),
+            fights.push((summary.selection(), summary.started_at, summary.ended_at));
+            queries.push((summary.map_seed, boss_types, time_lo, time_hi));
+        }
+        (fights, queries)
+    }
+
+    fn assign_batched_loot_links(
+        fights: &[(FightSelection, i64, i64)],
+        per_fight_drops: Vec<Vec<LootDropRecord>>,
+    ) -> HashMap<FightSelection, Vec<LootDropRecord>> {
+        let mut candidates: Vec<(usize, LootDropRecord)> = Vec::new();
+        for (fi, drops) in per_fight_drops.into_iter().enumerate() {
+            for drop in drops {
+                candidates.push((fi, drop));
             }
         }
-
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
         let windows: Vec<(i64, i64)> = fights.iter().map(|(_, s, e)| (*s, *e)).collect();
         let assign_input: Vec<(usize, i64, i64)> = candidates
             .iter()
@@ -1334,6 +1337,7 @@ impl CombatHistoryPanel {
             .collect();
         let chosen = assign_drops_exclusive(&windows, &assign_input);
 
+        let mut links: HashMap<FightSelection, Vec<LootDropRecord>> = HashMap::new();
         let mut seen: HashSet<i64> = HashSet::new();
         for (fi, drop) in candidates {
             if chosen.get(&drop.id) != Some(&fi) {
@@ -1342,16 +1346,92 @@ impl CombatHistoryPanel {
             if !seen.insert(drop.id) {
                 continue;
             }
-            self.loot_links
-                .entry(fights[fi].0.clone())
-                .or_default()
-                .push(drop);
+            links.entry(fights[fi].0.clone()).or_default().push(drop);
+        }
+        links
+    }
+
+    /// Rebuild the fight->loot correlation cache using batched SQLite queries
+    /// on a background thread (with synchronous batched fallback for in-memory tests).
+    fn rebuild_loot_links(
+        &mut self,
+        loot_db: Option<&LootDatabase>,
+        egui_ctx: Option<&egui::Context>,
+    ) {
+        let Some(loot_db) = loot_db else {
+            self.loot_links.clear();
+            self.loot_links_slot.cancel();
+            return;
+        };
+        let (fights, queries) = Self::build_loot_link_queries(&self.summaries);
+        if queries.is_empty() {
+            self.loot_links.clear();
+            self.loot_links_slot.cancel();
+            return;
+        }
+        if !self.loot_db_path.as_os_str().is_empty() {
+            if let Some(ctx) = egui_ctx {
+                let path = self.loot_db_path.clone();
+                self.loot_links_slot
+                    .spawn("combat-loot-links", ctx.clone(), move || {
+                        match LootDatabase::open_reader_at(&path) {
+                            Ok(reader) => match reader.find_drops_for_runs(&queries) {
+                                Ok(per_fight) => {
+                                    Self::assign_batched_loot_links(&fights, per_fight)
+                                }
+                                Err(e) => {
+                                    tracing::warn!("[COMBAT] find_drops_for_runs failed: {}", e);
+                                    HashMap::new()
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!("[COMBAT] open loot reader failed: {}", e);
+                                HashMap::new()
+                            }
+                        }
+                    });
+                return;
+            }
+        }
+        match loot_db.find_drops_for_runs(&queries) {
+            Ok(per_fight) => {
+                self.loot_links = Self::assign_batched_loot_links(&fights, per_fight);
+            }
+            Err(e) => tracing::warn!("[COMBAT] find_drops_for_runs failed: {}", e),
         }
     }
 
-    /// Load distinct bosses/dungeons for autocomplete (once, until invalidated).
-    fn load_autocomplete(&mut self, db: &CombatDatabase) {
-        if self.autocomplete.loaded {
+    /// Load distinct bosses/dungeons for autocomplete lazily (only when search
+    /// is open/active), offloaded to a background thread when backed by disk.
+    fn load_autocomplete(&mut self, db: &CombatDatabase, egui_ctx: &egui::Context) {
+        if self.autocomplete.loaded || !(self.search_popup_open || !self.search.is_empty()) {
+            return;
+        }
+        if !self.combat_db_path.as_os_str().is_empty() {
+            if self.autocomplete_slot.is_pending() {
+                return;
+            }
+            let path = self.combat_db_path.clone();
+            self.autocomplete_slot
+                .spawn("combat-autocomplete", egui_ctx.clone(), move || {
+                    let mut cache = AutocompleteCache::default();
+                    if let Ok(reader) = CombatDatabase::open_reader_at(&path) {
+                        if let Ok(d) = reader.distinct_dungeons() {
+                            cache.dungeons = d;
+                        }
+                        if let Ok(b) = reader.distinct_bosses() {
+                            cache.bosses = b;
+                        }
+                        if let Ok(p) = reader.distinct_players() {
+                            cache.players = p;
+                        }
+                        if let Ok(c) = reader.distinct_participant_counts() {
+                            cache.participant_counts = c;
+                        }
+                        cache.loaded = true;
+                    }
+                    cache
+                });
             return;
         }
         if let Ok(d) = db.distinct_dungeons() {
@@ -1369,11 +1449,31 @@ impl CombatHistoryPanel {
         self.autocomplete.loaded = true;
     }
 
-    /// Poll for new fights on a throttle; reload when the count changes or a
-    /// refresh was explicitly requested. Never queries the DB every frame.
-    fn maybe_refresh(&mut self, db: &CombatDatabase, loot_db: Option<&LootDatabase>) {
+    /// Refresh when `DataRevisions` advance or an explicit reload was requested.
+    /// Zero SQLite polling on idle frames.
+    fn maybe_refresh(
+        &mut self,
+        db: &CombatDatabase,
+        loot_db: Option<&LootDatabase>,
+        data_revs: crate::panels::DataRevisions,
+        egui_ctx: &egui::Context,
+    ) {
         realmhound_core::prof_scope!("combat_db_refresh");
-        self.load_autocomplete(db);
+        if let Some(links) = self.loot_links_slot.poll() {
+            self.loot_links = links;
+        }
+        if let Some(cache) = self.autocomplete_slot.poll() {
+            self.autocomplete = cache;
+        }
+
+        let combat_changed = self.last_combat_rev != Some(data_revs.combat);
+        let loot_changed = self.last_loot_rev != Some(data_revs.loot);
+        if combat_changed {
+            self.needs_refresh = true;
+            self.autocomplete.loaded = false;
+            self.autocomplete_slot.cancel();
+        }
+        self.load_autocomplete(db, egui_ctx);
 
         let poll_due = self
             .last_poll
@@ -1381,45 +1481,24 @@ impl CombatHistoryPanel {
             .unwrap_or(true);
 
         if self.needs_refresh {
-            // A filter/search change refreshes immediately (snappy); only a
-            // failed attempt is throttled to avoid hammering an unavailable DB.
             if self.last_refresh_failed && !poll_due {
                 return;
             }
-            let ok = self.reload(db, loot_db);
+            let ok = self.reload(db, loot_db, Some(egui_ctx));
             self.last_refresh_failed = !ok;
             if ok {
                 self.needs_refresh = false;
-                if let Ok(count) = db.fight_count() {
-                    self.last_count = count;
-                }
+                self.last_combat_rev = Some(data_revs.combat);
+                self.last_loot_rev = Some(data_revs.loot);
             } else {
-                // Start a backoff window before retrying.
                 self.last_poll = Some(Instant::now());
             }
             return;
         }
 
-        if poll_due {
-            self.last_poll = Some(Instant::now());
-            if let Ok(count) = db.fight_count() {
-                if count != self.last_count && self.reload(db, loot_db) {
-                    self.last_count = count;
-                    // New fights may introduce new bosses/dungeons.
-                    self.autocomplete.loaded = false;
-                }
-            }
-            // Late-arriving loot bags (offscreen drops) don't create a fight, so
-            // refresh the correlation cache when the loot count changes even if
-            // the fight list is unchanged.
-            if let Some(loot_db) = loot_db {
-                if let Ok(loot_count) = loot_db.total_drops() {
-                    if loot_count != self.last_loot_count {
-                        self.rebuild_loot_links(Some(loot_db));
-                        self.last_loot_count = loot_count;
-                    }
-                }
-            }
+        if loot_changed {
+            self.last_loot_rev = Some(data_revs.loot);
+            self.rebuild_loot_links(loot_db, Some(egui_ctx));
         }
     }
 
@@ -2849,17 +2928,15 @@ impl CombatHistoryPanel {
                             self.encounter = None;
                         }
                         self.selected_for_delete.remove(&sel);
+                        self.pending_combat_mutated = true;
                         if let Some(db) = ctx.combat_database {
-                            if self.reload(db, ctx.loot_database) {
-                                if let Ok(count) = db.fight_count() {
-                                    self.last_count = count;
-                                }
-                            } else {
+                            if !self.reload(db, ctx.loot_database, Some(ui.ctx())) {
                                 // Retry next tick so the deleted row does not linger.
                                 self.needs_refresh = true;
                             }
                         }
                         self.autocomplete.loaded = false;
+                        self.autocomplete_slot.cancel();
                     }
                     Err(e) => tracing::warn!("[COMBAT] delete_selection failed: {}", e),
                 },
@@ -3041,18 +3118,16 @@ impl CombatHistoryPanel {
                 self.detail = None;
                 self.encounter = None;
                 self.selected_for_delete.clear();
+                self.pending_combat_mutated = true;
                 if let Some(db) = ctx.combat_database {
-                    if self.reload(db, ctx.loot_database) {
-                        if let Ok(count) = db.fight_count() {
-                            self.last_count = count;
-                        }
-                    } else {
+                    if !self.reload(db, ctx.loot_database, Some(ui.ctx())) {
                         // Reload failed this frame; force a retry next tick so
                         // deleted rows don't linger on screen.
                         self.needs_refresh = true;
                     }
                 }
                 self.autocomplete.loaded = false;
+                self.autocomplete_slot.cancel();
             }
             Err(e) => tracing::warn!("[COMBAT] batch delete failed: {}", e),
         }
@@ -3062,7 +3137,11 @@ impl CombatHistoryPanel {
         // Hydrate the detail record on demand.
         if self.detail.as_ref().map(|f| f.id) != Some(fight_id) {
             if let Some(db) = ctx.combat_database {
-                self.detail = db.fight_detail(fight_id).ok().flatten();
+                self.detail = db
+                    .fight_detail(fight_id)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new);
             }
         }
 
@@ -5328,7 +5407,11 @@ impl CombatHistoryPanel {
         // Hydrate on demand when the opened run changes.
         if self.encounter.as_ref().map(|e| e.run_id.as_str()) != Some(run_id) {
             if let Some(db) = ctx.combat_database {
-                self.encounter = db.encounter_detail(run_id).ok().flatten();
+                self.encounter = db
+                    .encounter_detail(run_id)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new);
             }
             // Default-expand the main (last real boss) section so its breakdown
             // is visible immediately on open.
@@ -5904,7 +5987,7 @@ impl Panel for CombatHistoryPanel {
             return Vec::new();
         };
 
-        self.maybe_refresh(db, ctx.loot_database);
+        self.maybe_refresh(db, ctx.loot_database, ctx.data_revs, ui.ctx());
 
         match self.selected.clone() {
             Some(FightSelection::Single(id)) => self.render_detail(ui, ctx, id),
@@ -5913,7 +5996,11 @@ impl Panel for CombatHistoryPanel {
             }
             None => self.render_list(ui, ctx),
         }
-        Vec::new()
+        if std::mem::take(&mut self.pending_combat_mutated) {
+            vec![AppAction::CombatDbMutated]
+        } else {
+            Vec::new()
+        }
     }
 }
 

@@ -305,6 +305,7 @@ fn ui_perf_benchmark() {
                         combat_database: None,
                         account_data: &account_data,
                         account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
                         shadcn: &shadcn,
                         client_launch_unix: 0,
                         account_verified: true,
@@ -362,6 +363,7 @@ fn ui_perf_benchmark() {
                         combat_database: None,
                         account_data: &account_data,
                         account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
                         shadcn: &shadcn,
                         client_launch_unix: 0,
                         account_verified: true,
@@ -628,6 +630,474 @@ fn perf_144_benchmark() {
             "[BENCH 144-3] AccountData::clone() x1000 (40 chars, 2000+2000 vault items): {:.3} ms ({:.3} µs/clone)",
             clone_ms,
             clone_ms * 1000.0 / 1000.0
+        );
+    }
+}
+
+/// Headless `--release` benchmark for issue #145 panels & SQLite queries.
+///
+/// Run with:
+/// ```text
+/// cargo test -p RealmHound --release issue_145_benchmark -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn issue_145_benchmark() {
+    use crate::panels::chat::ChatPanel;
+    use crate::panels::loot::LootPanel;
+    use crate::panels::missions::MissionsPanel;
+    use crate::panels::quest::QuestPanel;
+    use crate::panels::trophy_hall::TrophyHallPanel;
+    use crate::panels::vault::VaultPanel;
+    use crate::processing::{MissionCategory, MissionEntryView, ObjectiveKind, ObjectiveView};
+    use realmhound_core::api::MissionState;
+    use realmhound_core::combat::CombatDatabase;
+    use realmhound_core::loot::{LootDatabase, NewLootDrop, NewLootItem};
+    use realmhound_core::settings::{ChatSettings, LootSettings};
+    use realmhound_core::vault::LiveVaultData;
+    use std::path::PathBuf;
+
+    let account_data = synthetic_account_data(60, 2_000);
+    let labels: HashMap<i32, String> = HashMap::new();
+    let shadcn = Shadcn::default();
+
+    // ------------------------------------------------------------------
+    // 1. VaultPanel (2,000 live vault items)
+    // ------------------------------------------------------------------
+    {
+        let live_vault = LiveVaultData {
+            regular: Arc::clone(&account_data.regular_vault),
+            seasonal: Arc::clone(&account_data.seasonal_vault),
+        };
+        let mut panel = VaultPanel::with_live_vault_data(live_vault, PathBuf::new());
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mission_view = MissionView::default();
+        let mut times = Vec::with_capacity(60);
+        let mut last_shapes = 0usize;
+        let mut last_draw_calls = 0usize;
+        let bench_token = Some("bench-token".to_string());
+
+        for frame in 0..65 {
+            let mut show_ms = 0.0;
+            let out = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &bench_token,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: None,
+                        combat_database: None,
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let t0 = Instant::now();
+                    let _ = panel.show(ui, &mut pctx);
+                    show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            if frame >= 5 {
+                times.push(show_ms);
+                last_shapes = out.shapes.len();
+                last_draw_calls = ctx.tessellate(out.shapes, out.pixels_per_point).len();
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH 145-1] VaultPanel (2,000 items): med={:.3} ms, p95={:.3} ms, shapes={}, draw_calls={}",
+            percentile(&times, 50),
+            percentile(&times, 95),
+            last_shapes,
+            last_draw_calls
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. CharactersPanel (60 characters, 20 items each)
+    // ------------------------------------------------------------------
+    {
+        let mut panel = CharactersPanel::with_account_data(Arc::new(account_data.clone()));
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mission_view = MissionView::default();
+        let mut times = Vec::with_capacity(60);
+        let mut last_shapes = 0usize;
+        let mut last_draw_calls = 0usize;
+        let bench_token = Some("bench-token".to_string());
+
+        for frame in 0..65 {
+            let mut show_ms = 0.0;
+            let out = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &bench_token,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: None,
+                        combat_database: None,
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let t0 = Instant::now();
+                    let _ = panel.show(ui, &mut pctx);
+                    show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            if frame >= 5 {
+                times.push(show_ms);
+                last_shapes = out.shapes.len();
+                last_draw_calls = ctx.tessellate(out.shapes, out.pixels_per_point).len();
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH 145-2] CharactersPanel (60 chars): med={:.3} ms, p95={:.3} ms, shapes={}, draw_calls={}",
+            percentile(&times, 50),
+            percentile(&times, 95),
+            last_shapes,
+            last_draw_calls
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 3. ChatPanel (100,000 history entries + active search "oryx")
+    // ------------------------------------------------------------------
+    {
+        let mut panel = ChatPanel::new_with_settings(&ChatSettings::default(), PathBuf::new());
+        panel.bench_seed_history(100_000, "oryx");
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mission_view = MissionView::default();
+        let mut times = Vec::with_capacity(20);
+
+        for frame in 0..23 {
+            let mut show_ms = 0.0;
+            let _ = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &None,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: None,
+                        combat_database: None,
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let t0 = Instant::now();
+                    let _ = panel.show(ui, &mut pctx);
+                    show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            if frame >= 3 {
+                times.push(show_ms);
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH 145-3] ChatPanel (100k history, search=\"oryx\"): med={:.3} ms, p95={:.3} ms",
+            percentile(&times, 50),
+            percentile(&times, 95),
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. TrophyHallPanel (List View with in-memory SQLite DBs)
+    // ------------------------------------------------------------------
+    {
+        let loot_db = LootDatabase::open_in_memory().expect("loot db");
+        let combat_db = CombatDatabase::open_in_memory().expect("combat db");
+        let mut panel = TrophyHallPanel::new();
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mission_view = MissionView::default();
+        let mut times = Vec::with_capacity(60);
+        let mut last_shapes = 0usize;
+
+        for frame in 0..65 {
+            let mut show_ms = 0.0;
+            let out = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &None,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: Some(&loot_db),
+                        combat_database: Some(&combat_db),
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let t0 = Instant::now();
+                    let _ = panel.show(ui, &mut pctx);
+                    show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            if frame >= 5 {
+                times.push(show_ms);
+                last_shapes = out.shapes.len();
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH 145-4] TrophyHallPanel (List View): med={:.3} ms, p95={:.3} ms, shapes={}",
+            percentile(&times, 50),
+            percentile(&times, 95),
+            last_shapes
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 5. MissionsPanel (120 missions)
+    // ------------------------------------------------------------------
+    {
+        let mut mission_view = MissionView {
+            season_id: Some(52),
+            season_name: "Bench Season".to_string(),
+            defs_loaded: true,
+            entries: Vec::with_capacity(120),
+        };
+        for i in 0..120 {
+            mission_view.entries.push(MissionEntryView {
+                tree_id: 52,
+                tree_name: "Bench Season".to_string(),
+                mission_id: i + 1,
+                name: format!("Mission #{i}: Defeat Oryx and Clear Dungeons"),
+                desc: "Complete multiple challenging endgame dungeons across the Realm to earn seasonal rewards and exaltation progress.".to_string(),
+                objectives: vec![ObjectiveView {
+                    kind: ObjectiveKind::Dungeon,
+                    label: "Oryx's Sanctuary".to_string(),
+                    have: i % 5,
+                    need: 5,
+                    dungeon_name: Some("Oryx's Sanctuary".to_string()),
+                    boss_id: None,
+                    target: String::new(),
+                }],
+                rewards: vec!["1,000,000 BXP".to_string()],
+                rewards_detail: Vec::new(),
+                reward_groups: Vec::new(),
+                category: MissionCategory::Seasonal,
+                participants: 2,
+                worn_restriction: Vec::new(),
+                repeatable: i % 5 == 0,
+                icon_object_id: Some(2600),
+                icon_ref: None,
+                state: MissionState::InProgress,
+                complete: false,
+                reset_at: None,
+                one_of: false,
+                defs_loaded: true,
+            });
+        }
+        let mut panel = MissionsPanel::new();
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mut times = Vec::with_capacity(60);
+        let mut last_shapes = 0usize;
+
+        for frame in 0..65 {
+            let mut show_ms = 0.0;
+            let out = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &None,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: None,
+                        combat_database: None,
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let t0 = Instant::now();
+                    let _ = panel.show(ui, &mut pctx);
+                    show_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            if frame >= 5 {
+                times.push(show_ms);
+                last_shapes = out.shapes.len();
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH 145-5] MissionsPanel (120 missions): med={:.3} ms, p95={:.3} ms, shapes={}",
+            percentile(&times, 50),
+            percentile(&times, 95),
+            last_shapes
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Combat History loot-link SQLite lookup (200 fights, 2,000 drops)
+    // ------------------------------------------------------------------
+    {
+        let mut loot_db = LootDatabase::open_in_memory().expect("loot db");
+        let base_ts = 1_700_000_000_000i64;
+        let mut drops = Vec::with_capacity(2_000);
+        for i in 0..2_000 {
+            let mut d = synthetic_loot_drop(i);
+            d.player.map_seed = 10_000 + (i as i32 % 400);
+            d.timestamp = base_ts + (i as i64) * 5_000;
+            d.mob_type = 9000 + (i as i32 % 3);
+            drops.push(NewLootDrop {
+                timestamp: d.timestamp,
+                player: d.player,
+                bag_type: d.bag_type,
+                mob_type: d.mob_type,
+                mob_name: "Boss".to_string(),
+                items: vec![
+                    NewLootItem {
+                        slot: 0,
+                        item_id: 2600,
+                        item_name: "Item A".to_string(),
+                        enchant_ids: vec![1, 2],
+                    },
+                    NewLootItem {
+                        slot: 1,
+                        item_id: 2601,
+                        item_name: "Item B".to_string(),
+                        enchant_ids: vec![],
+                    },
+                ],
+            });
+        }
+        loot_db.insert_loot_drops(&drops).expect("insert drops");
+
+        let boss_types = vec![9000i32, 9001, 9002];
+        let queries: Vec<(i32, Vec<i32>, i64, i64)> = (0..200)
+            .map(|fight_idx| {
+                let seed = 10_000 + (fight_idx as i32);
+                let ts = base_ts + (fight_idx as i64) * 5_000;
+                (seed, boss_types.clone(), ts - 15_000, ts + 60_000)
+            })
+            .collect();
+        let t0 = Instant::now();
+        let per_fight = loot_db.find_drops_for_runs(&queries).unwrap_or_default();
+        let total_matched: usize = per_fight.iter().map(|v| v.len()).sum();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[BENCH 145-6] CombatHistory loot-link SQLite (200 fights / 2k drops, batched): {:.3} ms (matched={})",
+            elapsed_ms, total_matched
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 7. QuestPanel (expired timer) & LootPanel idle repaint delay
+    // ------------------------------------------------------------------
+    {
+        let mut quest_panel = QuestPanel::new(PathBuf::new());
+        quest_panel.bench_seed_expired_quest();
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let mission_view = MissionView::default();
+        let mut quest_repaint = Duration::MAX;
+        for _ in 0..5 {
+            let out = ctx.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &None,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: None,
+                        combat_database: None,
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let _ = quest_panel.show(ui, &mut pctx);
+                });
+            });
+            quest_repaint = out
+                .viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .unwrap_or(Duration::MAX);
+        }
+
+        let loot_db = LootDatabase::open_in_memory().expect("loot db");
+        let combat_db = CombatDatabase::open_in_memory().expect("combat db");
+        let mut loot_panel = LootPanel::new_with_settings(&LootSettings::default());
+        let ctx2 = egui::Context::default();
+        let mut loot_repaint = Duration::MAX;
+        for _ in 0..5 {
+            let out = ctx2.run(make_raw_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pctx = PanelContext {
+                        sprite_renderer: &mut sprites,
+                        access_token: &None,
+                        token_captured_at: None,
+                        labels: &labels,
+                        loot_database: Some(&loot_db),
+                        combat_database: Some(&combat_db),
+                        account_data: &account_data,
+                        account_epoch: 1,
+                        data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+                        shadcn: &shadcn,
+                        client_launch_unix: 0,
+                        account_verified: true,
+                        mission_view: &mission_view,
+                        live_char_id: Some(1),
+                        api_refresh_allowed: false,
+                    };
+                    let _ = loot_panel.show(ui, &mut pctx);
+                });
+            });
+            loot_repaint = out
+                .viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .unwrap_or(Duration::MAX);
+        }
+        println!(
+            "[BENCH 145-7] Idle repaint delays: QuestPanel(expired)={:?}, LootPanel(idle)={:?}",
+            quest_repaint, loot_repaint
         );
     }
 }

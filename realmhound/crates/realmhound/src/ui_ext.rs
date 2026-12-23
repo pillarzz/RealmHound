@@ -58,6 +58,8 @@ pub fn status_pill(ui: &mut Ui, text: &str, background: Color32) {
 }
 
 pub trait HoverTooltipExt {
+    /// Returns true if the widget's hover tooltip should be built/shown this frame.
+    fn wants_hover_tip(&self) -> bool;
     /// Hover-gated [`Response::on_hover_text`].
     fn hover_tip(self, text: impl Into<WidgetText>) -> Self;
     /// Hover-gated [`Response::on_hover_ui`].
@@ -67,6 +69,10 @@ pub trait HoverTooltipExt {
 }
 
 impl HoverTooltipExt for Response {
+    fn wants_hover_tip(&self) -> bool {
+        enabled_tip(self)
+    }
+
     fn hover_tip(self, text: impl Into<WidgetText>) -> Self {
         if enabled_tip(&self) {
             self.on_hover_text(text)

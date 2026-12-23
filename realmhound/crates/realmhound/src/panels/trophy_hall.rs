@@ -123,12 +123,9 @@ pub struct TrophyHallPanel {
     index_rows: Vec<IndexRow>,
     search_query: String,
     // Cache keys
-    cached_drop_id: Option<i64>,
+    cached_data_revs: Option<crate::panels::DataRevisions>,
     cached_account_gen: u64,
     cached_data_source: Option<DataSource>,
-    /// Signature (sum) of the combat DB per-dungeon time counters at last
-    /// rebuild; a change means newly flushed run time to fold in.
-    cached_dungeon_time_sig: Option<i64>,
     /// Set when a control changes that isn't covered by the cache keys above,
     /// forcing a rebuild on next refresh.
     force_rebuild: bool,
@@ -169,6 +166,8 @@ pub struct TrophyHallPanel {
     /// Whether we've applied the "expand all" default on first collection
     /// build. Only happens once so the user's manual collapses stick.
     expand_all_initialized: bool,
+    /// Last `SortOrder` applied to `index_rows`; avoids re-sorting every frame.
+    last_sorted_order: Option<SortOrder>,
 }
 
 impl TrophyHallPanel {
@@ -180,10 +179,9 @@ impl TrophyHallPanel {
             page: Page::Index,
             index_rows: Vec::new(),
             search_query: String::new(),
-            cached_drop_id: None,
+            cached_data_revs: None,
             cached_account_gen: 0,
             cached_data_source: None,
-            cached_dungeon_time_sig: None,
             force_rebuild: false,
             column_count: 2,
             show_no_collection_dungeons: false,
@@ -203,6 +201,7 @@ impl TrophyHallPanel {
             rarity_seen: HashMap::new(),
             expanded_collections: HashSet::new(),
             expand_all_initialized: false,
+            last_sorted_order: None,
         }
     }
 
@@ -300,6 +299,7 @@ impl TrophyHallPanel {
         account_data: &AccountData,
         account_epoch: u64,
         combat_db: Option<&realmhound_core::combat::CombatDatabase>,
+        data_revs: crate::panels::DataRevisions,
     ) {
         // Auto-load RealmShark data from the selected account's import path.
         if !self.realmshark_load_attempted {
@@ -311,13 +311,9 @@ impl TrophyHallPanel {
             }
         }
 
-        let current_drop_id = loot_db.and_then(|db| db.last_drop_id().ok().flatten());
-        let dungeon_time_sig = combat_db.and_then(|db| db.dungeon_time_signature().ok());
-
-        let stale = self.cached_drop_id != current_drop_id
+        let stale = self.cached_data_revs != Some(data_revs)
             || self.cached_account_gen != account_epoch
             || self.cached_data_source != Some(self.data_source)
-            || self.cached_dungeon_time_sig != dungeon_time_sig
             || self.force_rebuild;
 
         if !stale {
@@ -328,10 +324,9 @@ impl TrophyHallPanel {
 
         self.rebuild_index(loot_db, account_data, combat_db);
 
-        self.cached_drop_id = current_drop_id;
+        self.cached_data_revs = Some(data_revs);
         self.cached_account_gen = account_epoch;
         self.cached_data_source = Some(self.data_source);
-        self.cached_dungeon_time_sig = dungeon_time_sig;
         self.force_rebuild = false;
 
         // Rebuild collections, obtained items, and rarity-seen map
@@ -698,6 +693,7 @@ impl TrophyHallPanel {
     }
 
     fn sort_index(&mut self) {
+        self.last_sorted_order = Some(self.sort);
         match self.sort {
             SortOrder::DifficultyDesc => {
                 self.index_rows.sort_by(|a, b| {
@@ -1099,7 +1095,7 @@ impl TrophyHallPanel {
             });
         });
 
-        {
+        if self.last_sorted_order != Some(self.sort) {
             realmhound_core::prof_scope!("dstats_sort");
             self.sort_index();
         }
@@ -1136,14 +1132,14 @@ impl TrophyHallPanel {
             count.div_ceil(per_line).clamp(1, Self::MAX_ITEM_ROW_LINES)
         };
         let total = collection.items.len();
-        let visible_total = self.visible_items(&collection.items).len();
+        let visible_total = self.visible_item_count(&collection.items);
         let collapsible = collection.is_sectioned() || total > MAX_INLINE_COLLECTION_ITEMS;
         if collapsible {
             if self.expanded_collections.contains(&row.name) {
                 if let Some(sections) = &collection.sections {
                     1 + sections
                         .iter()
-                        .map(|s| lines_for(self.visible_items(&s.items).len()))
+                        .map(|s| lines_for(self.visible_item_count(&s.items)))
                         .sum::<usize>()
                 } else {
                     1 + lines_for(visible_total)
@@ -1446,7 +1442,6 @@ impl TrophyHallPanel {
                 // Collection % and item sprites
                 if let Some(collection) = self.collections.get(&row.name) {
                     let total = collection.items.len();
-                    let visible = self.visible_items(&collection.items);
                     // % and counts always reflect the full (unfiltered)
                     // collection so applying a display filter doesn't
                     // change completion progress, only which icons show.
@@ -1497,6 +1492,7 @@ impl TrophyHallPanel {
                         // Regular dungeon: render inline sprites
                         let item_size = 16.0;
                         let spacing = 1.0;
+                        let visible = self.visible_items_refs(&collection.items);
                         self.draw_collection_items_row(
                             ui, ctx, &visible, item_size, spacing, col_right,
                         );
@@ -1517,7 +1513,7 @@ impl TrophyHallPanel {
                         if let Some(sections) = &collection.sections {
                             // Sectioned: show boss groups
                             for section in sections {
-                                let visible_section = self.visible_items(&section.items);
+                                let visible_section = self.visible_items_refs(&section.items);
                                 ui.label("");
                                 if !compact {
                                     let section_obtained = section
@@ -1558,7 +1554,7 @@ impl TrophyHallPanel {
                             ui.label("");
                             ui.label("");
                             ui.label("");
-                            let visible_all = self.visible_items(&collection.items);
+                            let visible_all = self.visible_items_refs(&collection.items);
                             self.draw_collection_items_row(
                                 ui,
                                 ctx,
@@ -2067,7 +2063,6 @@ impl TrophyHallPanel {
 
         let item_size = 38.0;
         let spacing = 3.0;
-        let visible = self.visible_items(&collection.items);
         // Counts always reflect the full (unfiltered) collection so applying
         // a display filter doesn't change completion progress.
         let total = collection.items.len();
@@ -2087,7 +2082,6 @@ impl TrophyHallPanel {
 
         if let Some(sections) = &collection.sections {
             for section in sections {
-                let visible_section = self.visible_items(&section.items);
                 let sec_obtained = section
                     .items
                     .iter()
@@ -2108,7 +2102,7 @@ impl TrophyHallPanel {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
-                        for item in &visible_section {
+                        for item in section.items.iter().filter(|i| self.group_visible(i.group)) {
                             self.draw_collection_item_icon(
                                 ui,
                                 ctx,
@@ -2125,7 +2119,11 @@ impl TrophyHallPanel {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
-                for item in &visible {
+                for item in collection
+                    .items
+                    .iter()
+                    .filter(|i| self.group_visible(i.group))
+                {
                     self.draw_collection_item_icon(
                         ui,
                         ctx,
@@ -2164,13 +2162,17 @@ impl TrophyHallPanel {
         }
     }
 
-    /// Clones the subset of `items` currently visible under the ST/UT/Shiny
-    /// filters, for use anywhere a collection's items are counted or drawn.
-    fn visible_items(&self, items: &[CollectionItem]) -> Vec<CollectionItem> {
+    /// Count of `items` currently visible under the ST/UT/Shiny filters.
+    fn visible_item_count(&self, items: &[CollectionItem]) -> usize {
+        items.iter().filter(|i| self.group_visible(i.group)).count()
+    }
+
+    /// Borrowed references to the subset of `items` currently visible under
+    /// the ST/UT/Shiny filters (avoids cloning `CollectionItem` strings).
+    fn visible_items_refs<'a>(&self, items: &'a [CollectionItem]) -> Vec<&'a CollectionItem> {
         items
             .iter()
             .filter(|i| self.group_visible(i.group))
-            .cloned()
             .collect()
     }
 
@@ -2178,7 +2180,7 @@ impl TrophyHallPanel {
         &self,
         ui: &mut egui::Ui,
         ctx: &mut PanelContext,
-        items: &[CollectionItem],
+        items: &[&CollectionItem],
         item_size: f32,
         spacing: f32,
         col_right: f32,
@@ -2244,18 +2246,20 @@ impl TrophyHallPanel {
                         );
                     }
                     let hidden = remaining.len() - shown;
-                    ui.label(
+                    let more_resp = ui.label(
                         RichText::new(format!("+{hidden}"))
                             .size(10.0)
                             .color(Color32::from_rgb(150, 150, 150)),
-                    )
-                    .hover_tip(
-                        remaining[shown..]
-                            .iter()
-                            .map(|i| i.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "),
                     );
+                    if more_resp.wants_hover_tip() {
+                        more_resp.hover_tip(
+                            remaining[shown..]
+                                .iter()
+                                .map(|i| i.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
                 });
             }
         });
@@ -2331,24 +2335,26 @@ impl TrophyHallPanel {
                 );
             }
         }
-        let seen = self.rarity_seen.get(&item_id);
-        let possible: &[u8] = if has_no_enchant_slots(item_id) {
-            &[]
-        } else {
-            restricted_rarities(item_id).unwrap_or(&[0, 1, 2, 3, 4])
-        };
-        let rarities: Vec<(u8, &str, bool)> = possible
-            .iter()
-            .map(|&slots| {
-                (
-                    slots,
-                    rarity_name(slots),
-                    seen.map(|s| s.contains(&slots)).unwrap_or(false),
-                )
-            })
-            .collect();
-        ctx.sprite_renderer
-            .show_item_tooltip_with_rarities(ui, &resp, item_id, item_name, &rarities);
+        if resp.wants_hover_tip() {
+            let seen = self.rarity_seen.get(&item_id);
+            let possible: &[u8] = if has_no_enchant_slots(item_id) {
+                &[]
+            } else {
+                restricted_rarities(item_id).unwrap_or(&[0, 1, 2, 3, 4])
+            };
+            let rarities: Vec<(u8, &str, bool)> = possible
+                .iter()
+                .map(|&slots| {
+                    (
+                        slots,
+                        rarity_name(slots),
+                        seen.map(|s| s.contains(&slots)).unwrap_or(false),
+                    )
+                })
+                .collect();
+            ctx.sprite_renderer
+                .show_item_tooltip_with_rarities(ui, &resp, item_id, item_name, &rarities);
+        }
     }
 
     /// Highest non-Common enchant-slot count ever discovered for `item_id`.
@@ -2558,6 +2564,7 @@ impl Panel for TrophyHallPanel {
             ctx.account_data,
             ctx.account_epoch,
             ctx.combat_database,
+            ctx.data_revs,
         );
 
         match self.page.clone() {
@@ -2927,7 +2934,13 @@ mod gating_tests {
         let mut panel = TrophyHallPanel::new();
         panel.set_realmshark_import_path(Some(import_path));
 
-        panel.refresh_if_stale(None, &AccountData::new(), 0, None);
+        panel.refresh_if_stale(
+            None,
+            &AccountData::new(),
+            0,
+            None,
+            crate::panels::DataRevisions::default(),
+        );
 
         assert!(panel.realmshark_loaded());
     }

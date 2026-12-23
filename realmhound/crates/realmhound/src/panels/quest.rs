@@ -1131,7 +1131,7 @@ impl QuestPanel {
         let disabled = &self.disabled;
         let taskbar = &self.taskbar;
 
-        let mut any_timer = false;
+        let mut next_timer_repaint_secs: Option<i64> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1168,6 +1168,18 @@ impl QuestPanel {
                             let text = if expired {
                                 "0h 0m".to_string()
                             } else {
+                                let rem = (exp - now).num_seconds();
+                                // Schedule the next repaint when the displayed
+                                // minute/hour string actually rolls over.
+                                let wait = if rem >= 86_400 {
+                                    (rem % 3_600).max(1)
+                                } else if rem >= 60 {
+                                    (rem % 60).max(1)
+                                } else {
+                                    rem.max(1)
+                                };
+                                next_timer_repaint_secs =
+                                    Some(next_timer_repaint_secs.map_or(wait, |cur| cur.min(wait)));
                                 format_remaining_short(exp, now)
                             };
                             if is_daily_reset_section(QuestSection::for_quest(quest)) {
@@ -1176,11 +1188,6 @@ impl QuestPanel {
                                 QuestStatusTimer::Ends { text, expired }
                             }
                         });
-                        // A live per-card timer keeps the panel repainting so
-                        // the countdown ticks.
-                        if card_timer.is_some() {
-                            any_timer = true;
-                        }
                         quest_card(
                             ui,
                             quest,
@@ -1205,9 +1212,9 @@ impl QuestPanel {
                 }
             });
 
-        if any_timer {
+        if let Some(secs) = next_timer_repaint_secs {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs(1));
+                .request_repaint_after(std::time::Duration::from_secs(secs as u64));
         }
 
         for id in collapse_toggles {
@@ -2245,6 +2252,28 @@ fn section_header(
         );
     });
     acts
+}
+
+#[cfg(test)]
+impl QuestPanel {
+    pub(crate) fn bench_seed_expired_quest(&mut self) {
+        let past_exp = (chrono::Utc::now().timestamp() - 3600).to_string();
+        self.quests = vec![QuestData {
+            id: "bench_expired".to_string(),
+            name: "Expired Bench Quest".to_string(),
+            description: "Bench".to_string(),
+            expiration: past_exp,
+            category: 0,
+            unknown_int: 0,
+            requirements: vec![2600],
+            rewards: vec![2601],
+            completed: false,
+            item_of_choice: false,
+            repeatable: false,
+        }];
+        self.has_data = true;
+        self.quests_revision = self.quests_revision.wrapping_add(1);
+    }
 }
 
 impl Panel for QuestPanel {

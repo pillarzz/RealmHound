@@ -765,6 +765,8 @@ pub struct RealmHoundApp {
     /// Active tab on the previous frame, used to detect tab activation so a
     /// panel can reset transient view state (e.g. scroll position) on entry.
     last_active_tab: ActiveTab,
+    /// When the user last left the Chat tab, for 60s idle history eviction.
+    chat_left_at: Option<Instant>,
     /// Chat panel
     chat_panel: ChatPanel,
     /// Party panel
@@ -810,6 +812,7 @@ pub struct RealmHoundApp {
     owned_feed_rev: u64,
     owned_combat_history_rev: u64,
     owned_loot_history_rev: u64,
+    data_revs: crate::panels::DataRevisions,
     owned_live_loot_rev: u64,
     owned_feed_seq: u64,
     /// Handle to the packet-processing worker thread (owns the model: session,
@@ -1332,6 +1335,7 @@ impl RealmHoundApp {
             debug_log_path_copied_at: None,
             active_tab: ActiveTab::LiveFeed, // Default to Live Feed tab
             last_active_tab: ActiveTab::LiveFeed,
+            chat_left_at: None,
             chat_panel,
             party_panel,
             live_feed_panel,
@@ -1342,7 +1346,10 @@ impl RealmHoundApp {
             loot_panel,
             combat_panel: {
                 let mut panel = CombatHistoryPanel::new();
-                panel.set_database_path(persistence.combat_database().to_path_buf());
+                panel.set_database_paths(
+                    persistence.combat_database().to_path_buf(),
+                    persistence.loot_database().to_path_buf(),
+                );
                 panel
             },
             treasury_panel: TreasuryPanel::new(),
@@ -1368,6 +1375,7 @@ impl RealmHoundApp {
             owned_feed_rev: 0,
             owned_combat_history_rev: 0,
             owned_loot_history_rev: 0,
+            data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
             owned_live_loot_rev: 0,
             owned_feed_seq: 0,
             worker,
@@ -1799,10 +1807,12 @@ impl RealmHoundApp {
         }
         if snap.view.combat_history_rev != self.owned_combat_history_rev {
             self.owned_combat_history_rev = snap.view.combat_history_rev;
+            self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
             self.combat_panel.invalidate_cards();
         }
         if snap.view.loot_history_rev != self.owned_loot_history_rev {
             self.owned_loot_history_rev = snap.view.loot_history_rev;
+            self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
             self.loot_panel.invalidate_autocomplete_cache();
             self.loot_panel.mark_history_dirty();
         }
@@ -3047,6 +3057,7 @@ impl RealmHoundApp {
             match CombatDatabase::open_writer(self.persistence.combat_database()) {
                 Ok(mut writer) => match writer.clear_all() {
                     Ok(()) => {
+                        self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
                         self.combat_panel.request_reload();
                         tracing::info!("[COMBAT] all history cleared by user");
                     }
@@ -10754,6 +10765,7 @@ impl RealmHoundApp {
             combat_database: self.combat_reader.as_ref(),
             account_data: &self.account_data,
             account_epoch: self.inventory_revision,
+            data_revs: self.data_revs,
             shadcn: &shadcn,
             client_launch_unix: self.client_launch_unix,
             account_verified: self.view_state.account_verified,
@@ -10762,9 +10774,15 @@ impl RealmHoundApp {
             api_refresh_allowed,
         };
 
-        // Detect tab activation so panels can reset transient view state (e.g.
-        // scroll position) on entry instead of inheriting a stale position.
+        // Detect tab activation/leave so panels can reset transient state or
+        // schedule idle memory eviction.
         if self.active_tab != self.last_active_tab {
+            if self.last_active_tab == ActiveTab::Chat {
+                self.chat_left_at = Some(Instant::now());
+            }
+            if self.active_tab == ActiveTab::Chat {
+                self.chat_left_at = None;
+            }
             match self.active_tab {
                 ActiveTab::CombatHistory => {
                     // Cards can change while another tab is open (a loot bag
@@ -10780,6 +10798,14 @@ impl RealmHoundApp {
                 _ => {}
             }
             self.last_active_tab = self.active_tab;
+        }
+        if let Some(left_at) = self.chat_left_at {
+            if self.active_tab != ActiveTab::Chat
+                && left_at.elapsed() >= std::time::Duration::from_secs(60)
+            {
+                self.chat_panel.evict_history();
+                self.chat_left_at = None;
+            }
         }
 
         let actions = {
@@ -10901,6 +10927,12 @@ impl RealmHoundApp {
                     }
                     self.missions_panel.apply_taskbar_settings(&taskbar);
                     self.quest_panel.apply_taskbar_settings(&taskbar);
+                }
+                AppAction::CombatDbMutated => {
+                    self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
+                }
+                AppAction::LootDbMutated => {
+                    self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
                 }
                 AppAction::SaveQuickClipButtons(buttons) => {
                     if let Ok(mut s) = self.settings.write() {

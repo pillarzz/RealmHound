@@ -4818,6 +4818,9 @@ impl PacketProcessor {
     /// to the Live Feed so its run timer settles to the committed per-run value.
     fn forward_dungeon_freeze(&mut self) {
         if let Some((map_seed, elapsed_ms)) = self.combat.take_dungeon_freeze() {
+            // Incomplete runs write to `dungeon_time_totals` without recording
+            // a fight, so bump `combat_history_rev` so Trophy Hall refreshes.
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
             self.record_feed_event(FeedContextEvent::DungeonTimerFrozen {
                 map_seed,
                 elapsed_ms,

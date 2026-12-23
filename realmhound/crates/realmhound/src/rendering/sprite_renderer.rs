@@ -453,7 +453,7 @@ pub struct SpriteRenderer {
     /// Set once embedded & modifier overlays are loaded (fast-path guard).
     overlays_loaded: bool,
     /// Cache for character dye-composited sprites: (sprite_id, direction, tex1, tex2) -> texture + image
-    char_dye_cache: HashMap<CharDyeCacheKey, DyeCacheEntry>,
+    char_dye_cache: HashMap<CharDyeCacheKey, RgbaImage>,
     /// Embedded overlay texture: shiny indicator (50x50)
     shiny_texture: Option<TextureHandle>,
     /// Embedded overlay textures: enchant indicators by tier (16x16 each)
@@ -850,6 +850,21 @@ impl SpriteRenderer {
     /// idle CPU-only `characters_masks` (atlas 3).
     /// Call this every frame; returns true once primary atlases are ready.
     pub fn poll_atlas_loading(&mut self, ctx: &egui::Context) -> bool {
+        // Enforce frame-boundary VRAM caps on per-player character texture
+        // caches (clearing before panels render avoids mid-frame invalidation;
+        // visible sprites re-bake transparently on this frame).
+        const MAX_OUTLINED_DIR_CACHE: usize = 512;
+        const MAX_CHAR_GLOW_CACHE: usize = 256;
+        if self.outlined_dir_cache.len() > MAX_OUTLINED_DIR_CACHE {
+            self.outlined_dir_cache.clear();
+        }
+        if self.outlined_dir_glow_cache.len() > MAX_CHAR_GLOW_CACHE {
+            self.outlined_dir_glow_cache.clear();
+        }
+        if self.char_glow_cache.len() > MAX_CHAR_GLOW_CACHE {
+            self.char_glow_cache.clear();
+        }
+
         // Poll on-demand background reload of `characters_masks` (atlas 3).
         if let Some(rx) = &self.mask_reload_rx {
             match rx.try_recv() {
@@ -1202,7 +1217,7 @@ impl SpriteRenderer {
         let char_dye_bytes: usize = self
             .char_dye_cache
             .values()
-            .map(|e| (e.width * e.height * 4) as usize)
+            .map(|img| (img.width() * img.height() * 4) as usize)
             .sum();
         let atlas_bytes: usize = self
             .atlas_images
@@ -3134,8 +3149,8 @@ impl SpriteRenderer {
         tex2: u32,
     ) -> Option<RgbaImage> {
         let key: CharDyeCacheKey = (sprite_id, direction, tex1, tex2);
-        if let Some(entry) = self.char_dye_cache.get(&key) {
-            return Some(entry.image.clone());
+        if let Some(image) = self.char_dye_cache.get(&key) {
+            return Some(image.clone());
         }
 
         let sprite_data =
@@ -3733,26 +3748,10 @@ impl SpriteRenderer {
         }
 
         if let Some(image) = self.generate_character_dyed_image(sprite_id, direction, tex1, tex2) {
-            let (w, h) = (image.width(), image.height());
-            let color_image =
-                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!(
-                    "char_dye_{}_{}_{:08x}_{:08x}",
-                    sprite_id, direction, tex1, tex2
-                ),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.char_dye_cache.insert(
-                key,
-                DyeCacheEntry {
-                    texture,
-                    image,
-                    width: w,
-                    height: h,
-                },
-            );
+            if self.char_dye_cache.len() >= 1024 {
+                self.char_dye_cache.clear();
+            }
+            self.char_dye_cache.insert(key, image);
             true
         } else {
             false
@@ -3791,6 +3790,9 @@ impl SpriteRenderer {
         tex2: u32,
         overlay: Option<Color32>,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         // Ensure char dye cache if dyes are set
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
@@ -3854,6 +3856,9 @@ impl SpriteRenderer {
         glow_size: u8,
         overlay: Option<Color32>,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
         }
@@ -3955,6 +3960,9 @@ impl SpriteRenderer {
         overlay: Option<Color32>,
         outline: Color32,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
         }
@@ -5310,6 +5318,9 @@ impl SpriteRenderer {
         item_name: &str,
         rarities: &[(u8, &str, bool)],
     ) {
+        if !response.wants_hover_tip() {
+            return;
+        }
         let is_shiny = self.is_shiny(item_id);
         let rect = response.rect;
         let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarities
@@ -5376,24 +5387,26 @@ impl SpriteRenderer {
             })
             .inner;
 
-        let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarity_counts
-            .iter()
-            .map(|&(slots, name, count)| (slots, name, true, Some(count)))
-            .collect();
-        let rect = response.rect;
-        self.render_item_tooltip(
-            ui,
-            rect,
-            response.clone(),
-            item_id,
-            &item_name,
-            &[],
-            is_shiny,
-            stack_count,
-            true,
-            &rarities,
-            "Rarities tracked",
-        );
+        if response.wants_hover_tip() {
+            let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarity_counts
+                .iter()
+                .map(|&(slots, name, count)| (slots, name, true, Some(count)))
+                .collect();
+            let rect = response.rect;
+            self.render_item_tooltip(
+                ui,
+                rect,
+                response.clone(),
+                item_id,
+                &item_name,
+                &[],
+                is_shiny,
+                stack_count,
+                true,
+                &rarities,
+                "Rarities tracked",
+            );
+        }
 
         response
     }

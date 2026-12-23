@@ -83,6 +83,7 @@ fn run_frame(
                 combat_database: None,
                 account_data,
                 account_epoch: 1,
+                data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
                 shadcn,
                 client_launch_unix: 0,
                 account_verified: true,

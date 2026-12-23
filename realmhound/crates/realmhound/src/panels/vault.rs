@@ -58,7 +58,7 @@ pub enum VaultFetchState {
     Loading,
     /// Successfully loaded account data (with optional cache timestamp)
     Loaded {
-        data: Box<AccountData>,
+        data: std::sync::Arc<AccountData>,
         cached_at: Option<SystemTime>,
     },
     /// Error occurred
@@ -102,7 +102,7 @@ impl VaultPanel {
         // Try to load cached account data (API data for gifts, etc.)
         let fetch_state = match Self::load_cached_data(&char_list_cache_path) {
             Some((data, cached_at)) => VaultFetchState::Loaded {
-                data: Box::new(data),
+                data: std::sync::Arc::new(data),
                 cached_at: Some(cached_at),
             },
             None => VaultFetchState::NoToken,
@@ -139,6 +139,7 @@ impl VaultPanel {
         let VaultFetchState::Loaded { data, .. } = &mut self.fetch_state else {
             return;
         };
+        let data = std::sync::Arc::make_mut(data);
         for api_char in data.characters.iter_mut() {
             let Some(cached) = cache
                 .characters
@@ -224,7 +225,7 @@ impl VaultPanel {
                         self.save_cache(&xml);
                     }
                     self.fetch_state = VaultFetchState::Loaded {
-                        data: Box::new(account_data),
+                        data: std::sync::Arc::new(account_data),
                         cached_at: Some(SystemTime::now()),
                     };
                     self.api_result_rx = None;
@@ -335,7 +336,7 @@ impl VaultPanel {
         // Update state if token became available and we have no data
         if access_token.is_some() && matches!(self.fetch_state, VaultFetchState::NoToken) {
             self.fetch_state = VaultFetchState::Loaded {
-                data: Box::new(AccountData::default()),
+                data: std::sync::Arc::new(AccountData::default()),
                 cached_at: None,
             };
         }
@@ -348,7 +349,7 @@ impl VaultPanel {
                 self.render_loading(ui);
             }
             VaultFetchState::Loaded { data, cached_at } => {
-                let data = data.clone();
+                let data = std::sync::Arc::clone(data);
                 let cached_at = *cached_at;
                 self.render_storage(
                     ui,
@@ -663,11 +664,9 @@ impl VaultPanel {
         shadcn: &Shadcn,
     ) {
         let source = self.get_data_source(vault_type, api_data);
-        let live_storage = self
-            .live_vault_data
-            .as_ref()
-            .map(|d| d.get(vault_type).clone());
-        let has_live = live_storage.as_ref().map(|s| s.has_data()).unwrap_or(false);
+        let live_vault = self.live_vault_data.clone();
+        let live_storage = live_vault.as_deref().map(|d| d.get(vault_type));
+        let has_live = live_storage.map(|s| s.has_data()).unwrap_or(false);
 
         // Check if we have data for this vault type (including pets from CharacterCache or API)
         let has_pet = !Self::get_pets_from_cache(character_cache, vault_type).is_empty()
@@ -794,7 +793,7 @@ impl VaultPanel {
                 vault_type,
                 api_data,
                 has_live,
-                &live_storage,
+                live_storage,
                 sprite_renderer,
             ),
             VaultSubTab::Gifts => Self::render_gift_items(
@@ -802,7 +801,7 @@ impl VaultPanel {
                 vault_type,
                 api_data,
                 has_live,
-                &live_storage,
+                live_storage,
                 sprite_renderer,
             ),
             VaultSubTab::Storage => Self::render_storage_items(
@@ -810,11 +809,11 @@ impl VaultPanel {
                 vault_type,
                 api_data,
                 has_live,
-                &live_storage,
+                live_storage,
                 sprite_renderer,
                 character_cache,
             ),
-            VaultSubTab::Spoils => Self::render_spoils_items(ui, &live_storage, sprite_renderer),
+            VaultSubTab::Spoils => Self::render_spoils_items(ui, live_storage, sprite_renderer),
         }
     }
 
@@ -824,7 +823,7 @@ impl VaultPanel {
         vault_type: VaultType,
         api_data: &AccountData,
         has_live: bool,
-        live_storage: &Option<LiveVaultStorage>,
+        live_storage: Option<&LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
         if has_live {
@@ -858,7 +857,7 @@ impl VaultPanel {
         vault_type: VaultType,
         api_data: &AccountData,
         has_live: bool,
-        live_storage: &Option<LiveVaultStorage>,
+        live_storage: Option<&LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
         if has_live {
@@ -890,7 +889,7 @@ impl VaultPanel {
         vault_type: VaultType,
         api_data: &AccountData,
         has_live: bool,
-        live_storage: &Option<LiveVaultStorage>,
+        live_storage: Option<&LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
         character_cache: Option<&CharacterCache>,
     ) {
@@ -1042,7 +1041,7 @@ impl VaultPanel {
     /// Render seasonal spoils items (only in regular vault).
     fn render_spoils_items(
         ui: &mut egui::Ui,
-        live_storage: &Option<LiveVaultStorage>,
+        live_storage: Option<&LiveVaultStorage>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
         if let Some(storage) = live_storage {
@@ -1121,16 +1120,20 @@ impl VaultPanel {
         let cached_ids: std::collections::HashSet<i32> =
             cached_pets.iter().map(|p| p.instance_id).collect();
 
-        // Collect all pets to render (cache first, then API fallbacks)
-        let mut all_pets: Vec<CachedPet> = cached_pets.iter().map(|p| (*p).clone()).collect();
+        // Collect all pets to render (borrow cached pets, own API fallbacks)
+        let mut all_pets: Vec<std::borrow::Cow<'_, CachedPet>> = cached_pets
+            .iter()
+            .filter(|p| p.has_inventory())
+            .map(|p| std::borrow::Cow::Borrowed(*p))
+            .collect();
         for pet in Self::get_pets_from_api(api_data, vault_type) {
             if !cached_ids.contains(&pet.instance_id) {
-                all_pets.push(CachedPet::from(pet));
+                let converted = CachedPet::from(pet);
+                if converted.has_inventory() {
+                    all_pets.push(std::borrow::Cow::Owned(converted));
+                }
             }
         }
-
-        // Only show pets whose inventory is actually unlocked
-        all_pets.retain(|p| p.has_inventory());
 
         // Render pets horizontally, wrapping to next row
         if all_pets.is_empty() {
@@ -1369,6 +1372,96 @@ impl VaultPanel {
         columns
     }
 
+    /// Render a single 8-column block of 38x38 vault slots using `clip_rect`
+    /// row culling and `paint_batched_slots` so off-screen rows do zero work.
+    fn render_virtualized_8col_block(
+        ui: &mut egui::Ui,
+        total_items: usize,
+        sprite_renderer: &mut SpriteRenderer,
+        mut item_at: impl FnMut(usize) -> Option<(i32, [i32; 4], usize)>,
+    ) {
+        const COLS: usize = 8;
+        const SLOT_SIZE: f32 = 38.0;
+        const SPACING: f32 = 8.0;
+        const PITCH: f32 = SLOT_SIZE + SPACING;
+        const BLOCK_WIDTH: f32 = (COLS as f32) * SLOT_SIZE + ((COLS - 1) as f32) * SPACING;
+
+        if total_items == 0 {
+            return;
+        }
+        let total_rows = total_items.div_ceil(COLS);
+
+        ui.vertical(|ui| {
+            ui.set_min_width(BLOCK_WIDTH);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let top_y = ui.cursor().top();
+            let clip = ui.clip_rect();
+            let first_row =
+                (((clip.min.y - top_y) / PITCH).floor().max(0.0) as usize).min(total_rows);
+            let last_row =
+                (((clip.max.y - top_y) / PITCH).ceil().max(0.0) as usize).min(total_rows);
+
+            if first_row > 0 {
+                let lead = if first_row < total_rows {
+                    first_row as f32 * PITCH
+                } else {
+                    first_row as f32 * PITCH - SPACING
+                };
+                ui.add_space(lead);
+            }
+
+            let visible_rows = last_row.saturating_sub(first_row);
+            let mut batch: Vec<crate::rendering::sprite_renderer::BatchedSlot> =
+                Vec::with_capacity(visible_rows * COLS);
+
+            for row in first_row..last_row {
+                let row_start = row * COLS;
+                let row_end = (row_start + COLS).min(total_items);
+                ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACING;
+                        for idx in row_start..row_end {
+                            if let Some((item_id, enchant_buf, enchant_count)) = item_at(idx) {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(SLOT_SIZE),
+                                    egui::Sense::hover(),
+                                );
+                                batch.push(crate::rendering::sprite_renderer::BatchedSlot {
+                                    rect,
+                                    response,
+                                    item_id,
+                                    enchant_buf,
+                                    enchant_count,
+                                    size: SLOT_SIZE,
+                                    highlight: false,
+                                    clickable: false,
+                                    dim: false,
+                                    totals_count: None,
+                                });
+                            } else {
+                                sprite_renderer.render_empty_slot(ui, SLOT_SIZE);
+                            }
+                        }
+                    });
+                });
+                if row + 1 < last_row {
+                    ui.add_space(SPACING);
+                }
+            }
+
+            let trailing_rows = total_rows.saturating_sub(last_row);
+            if trailing_rows > 0 {
+                let gap = if last_row > first_row { SPACING } else { 0.0 };
+                ui.add_space(trailing_rows as f32 * PITCH - SPACING + gap);
+            }
+
+            if !batch.is_empty() {
+                sprite_renderer.paint_batched_slots(ui, &batch);
+            }
+        });
+    }
+
     /// Render a grid of live vault items with scroll area and multi-column layout.
     fn render_live_item_grid(
         ui: &mut egui::Ui,
@@ -1393,17 +1486,26 @@ impl VaultPanel {
                     let end = (offset + col_item_count).min(items.len());
                     let col_items = &items[offset..end];
 
-                    egui::Grid::new(format!("{}_{}", grid_id, col_idx))
-                        .num_columns(8)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            for (idx, item) in col_items.iter().enumerate() {
-                                Self::render_live_item_slot(ui, item, idx, sprite_renderer);
-                                if (idx + 1) % 8 == 0 {
-                                    ui.end_row();
+                    ui.push_id((grid_id, col_idx), |ui| {
+                        Self::render_virtualized_8col_block(
+                            ui,
+                            col_items.len(),
+                            sprite_renderer,
+                            |idx| {
+                                let item = &col_items[idx];
+                                if item.is_empty() {
+                                    None
+                                } else {
+                                    let (buf, count) = enchant_slot_buffer(
+                                        &item.enchant_ids,
+                                        item.empty_enchant_slots,
+                                        item.locked_enchant_slots,
+                                    );
+                                    Some((item.item_id, buf, count))
                                 }
-                            }
-                        });
+                            },
+                        );
+                    });
 
                     if col_idx < columns.len() - 1 {
                         ui.add_space(16.0);
@@ -1423,17 +1525,21 @@ impl VaultPanel {
         items: &[LiveVaultItem],
         sprite_renderer: &mut SpriteRenderer,
     ) {
-        egui::Grid::new(grid_id)
-            .num_columns(8)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (idx, item) in items.iter().enumerate() {
-                    Self::render_live_item_slot(ui, item, idx, sprite_renderer);
-                    if (idx + 1) % 8 == 0 {
-                        ui.end_row();
-                    }
+        ui.push_id(grid_id, |ui| {
+            Self::render_virtualized_8col_block(ui, items.len(), sprite_renderer, |idx| {
+                let item = &items[idx];
+                if item.is_empty() {
+                    None
+                } else {
+                    let (buf, count) = enchant_slot_buffer(
+                        &item.enchant_ids,
+                        item.empty_enchant_slots,
+                        item.locked_enchant_slots,
+                    );
+                    Some((item.item_id, buf, count))
                 }
             });
+        });
     }
 
     /// Render a grid of API storage items with scroll area and multi-column layout.
@@ -1460,17 +1566,27 @@ impl VaultPanel {
                     let end = (offset + col_item_count).min(items.len());
                     let col_items = &items[offset..end];
 
-                    egui::Grid::new(format!("{}_{}", grid_id, col_idx))
-                        .num_columns(8)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            for (idx, item) in col_items.iter().enumerate() {
-                                Self::render_item_slot(ui, item, idx, sprite_renderer);
-                                if (idx + 1) % 8 == 0 {
-                                    ui.end_row();
+                    ui.push_id((grid_id, col_idx), |ui| {
+                        Self::render_virtualized_8col_block(
+                            ui,
+                            col_items.len(),
+                            sprite_renderer,
+                            |idx| {
+                                let item = col_items[idx];
+                                if item.is_empty() {
+                                    None
+                                } else {
+                                    let slots = item.enchant_slots();
+                                    let (buf, count) = enchant_slot_buffer(
+                                        &slots.filled,
+                                        slots.empty,
+                                        slots.locked,
+                                    );
+                                    Some((item.item_id, buf, count))
                                 }
-                            }
-                        });
+                            },
+                        );
+                    });
 
                     if col_idx < columns.len() - 1 {
                         ui.add_space(16.0);
@@ -1490,54 +1606,19 @@ impl VaultPanel {
         items: &[&StorageItem],
         sprite_renderer: &mut SpriteRenderer,
     ) {
-        egui::Grid::new(grid_id)
-            .num_columns(8)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (idx, item) in items.iter().enumerate() {
-                    Self::render_item_slot(ui, item, idx, sprite_renderer);
-                    if (idx + 1) % 8 == 0 {
-                        ui.end_row();
-                    }
+        ui.push_id(grid_id, |ui| {
+            Self::render_virtualized_8col_block(ui, items.len(), sprite_renderer, |idx| {
+                let item = items[idx];
+                if item.is_empty() {
+                    None
+                } else {
+                    let slots = item.enchant_slots();
+                    let (buf, count) =
+                        enchant_slot_buffer(&slots.filled, slots.empty, slots.locked);
+                    Some((item.item_id, buf, count))
                 }
             });
-    }
-
-    /// Render a single live vault item slot.
-    fn render_live_item_slot(
-        ui: &mut egui::Ui,
-        item: &LiveVaultItem,
-        _idx: usize,
-        sprite_renderer: &mut SpriteRenderer,
-    ) {
-        if item.is_empty() {
-            sprite_renderer.render_empty_slot(ui, 38.0);
-        } else {
-            // Include empty (-1) and locked (-2) markers so an item with slots
-            // but no enchants still renders as slotted with the right rarity.
-            let (enchant_buf, enchant_count) = enchant_slot_buffer(
-                &item.enchant_ids,
-                item.empty_enchant_slots,
-                item.locked_enchant_slots,
-            );
-            sprite_renderer.render_item_tile(ui, item.item_id, None, &enchant_buf[..enchant_count]);
-        }
-    }
-
-    fn render_item_slot(
-        ui: &mut egui::Ui,
-        item: &StorageItem,
-        _idx: usize,
-        sprite_renderer: &mut SpriteRenderer,
-    ) {
-        if item.is_empty() {
-            sprite_renderer.render_empty_slot(ui, 38.0);
-        } else {
-            let slots = item.enchant_slots();
-            let (enchant_buf, enchant_count) =
-                enchant_slot_buffer(&slots.filled, slots.empty, slots.locked);
-            sprite_renderer.render_item_tile(ui, item.item_id, None, &enchant_buf[..enchant_count]);
-        }
+        });
     }
 }
 

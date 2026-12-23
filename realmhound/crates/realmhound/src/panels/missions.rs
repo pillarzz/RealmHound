@@ -136,6 +136,12 @@ pub struct MissionsPanel {
     /// Live Feed Taskbar tracking settings (mirrors `LiveFeedSettings.taskbar`).
     /// Drives the per-card compass toggle and its persistence.
     taskbar: realmhound_core::settings::TaskbarSettings,
+    /// Cached mission title widths `(uid, name.len()) -> width` (invalidated on DPI change).
+    name_width_cache: std::collections::HashMap<(i64, usize), f32>,
+    /// Cached wrapped description line counts `(uid, desc.len()) -> lines`.
+    desc_lines_cache: std::collections::HashMap<(i64, usize), usize>,
+    /// Last `pixels_per_point` used to populate the text-metric caches.
+    cached_ppp_bits: u32,
 }
 
 impl MissionsPanel {
@@ -178,14 +184,6 @@ impl MissionsPanel {
             hide_claimed: self.hide_claimed,
             hide_name_icon: self.hide_name_icon,
         }
-    }
-
-    /// Position of `id` in the user drag order, or `usize::MAX` if unranked.
-    fn order_pos(&self, id: i64) -> usize {
-        self.user_order
-            .iter()
-            .position(|&x| x == id)
-            .unwrap_or(usize::MAX)
     }
 
     /// Re-rank `section_ids` to the given order, then persist. Only these ids'
@@ -3168,6 +3166,7 @@ fn mission_card(
     tracked: bool,
     toggle_track: &mut Option<i64>,
     show_tree: bool,
+    desc_lines_cache: &mut std::collections::HashMap<(i64, usize), usize>,
 ) -> egui::Response {
     let claimed = e.state == MissionState::Claimed;
     let locked = e.state == MissionState::Locked;
@@ -3187,18 +3186,21 @@ fn mission_card(
     let compact = is_compact_icon_and(e);
     let obj_rows = if compact { 1 } else { e.objectives.len() };
     // Wrap the description across the objective column; taller cards get the
-    // extra rows so nothing is clipped.
+    // extra rows so nothing is clipped. Cached per (uid, desc.len()) at current DPI.
     let desc_lines = if has_desc {
-        ui.painter()
-            .layout(
-                e.desc.clone(),
-                FontId::proportional(12.5),
-                Color32::WHITE,
-                W_OBJ - OBJ_INDENT,
-            )
-            .rows
-            .len()
-            .max(1)
+        let key = (e.uid(), e.desc.len());
+        *desc_lines_cache.entry(key).or_insert_with(|| {
+            ui.painter()
+                .layout(
+                    e.desc.clone(),
+                    FontId::proportional(12.5),
+                    Color32::WHITE,
+                    W_OBJ - OBJ_INDENT,
+                )
+                .rows
+                .len()
+                .max(1)
+        })
     } else {
         0
     };
@@ -3218,6 +3220,10 @@ fn mission_card(
     let avail = ui.available_width();
     let (card_rect, resp) =
         ui.allocate_exact_size(egui::vec2(avail, card_h), Sense::click_and_drag());
+    if !ui.is_rect_visible(card_rect) {
+        ui.add_space(CARD_GAP);
+        return resp;
+    }
     let fill = if dragged {
         Color32::from_rgba_unmultiplied(card_fill.r(), card_fill.g(), card_fill.b(), 150)
     } else {
@@ -3839,15 +3845,19 @@ impl Panel for MissionsPanel {
             .filter(|e| !(self.hide_claimed && e.state == MissionState::Claimed && !e.repeatable))
             .collect();
 
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        if self.cached_ppp_bits != ppp_bits {
+            self.cached_ppp_bits = ppp_bits;
+            self.name_width_cache.clear();
+            self.desc_lines_cache.clear();
+        }
+
         // When missions from more than one battlepass tree are visible, each
         // card shows its tree name so merged trees stay distinguishable.
         let multi_tree = view
             .entries
-            .iter()
-            .map(|e| e.tree_id)
-            .collect::<HashSet<i32>>()
-            .len()
-            > 1;
+            .first()
+            .is_some_and(|first| view.entries.iter().any(|e| e.tree_id != first.tree_id));
 
         // Mission column width = the widest visible name (clamped), so names are
         // never clipped and don't spill into the objective column. Skipped when
@@ -3857,12 +3867,18 @@ impl Panel for MissionsPanel {
         } else {
             let mut maxw = 0.0_f32;
             for e in &entries {
-                let g = ui.painter().layout_no_wrap(
-                    e.name.clone(),
-                    FontId::proportional(NAME_SIZE),
-                    Color32::WHITE,
-                );
-                maxw = maxw.max(g.size().x);
+                let key = (e.uid(), e.name.len());
+                let w = *self.name_width_cache.entry(key).or_insert_with(|| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            e.name.clone(),
+                            FontId::proportional(NAME_SIZE),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                });
+                maxw = maxw.max(w);
             }
             (maxw + 6.0).clamp(W_NAME_MIN, W_NAME_MAX)
         };
@@ -3933,6 +3949,12 @@ impl Panel for MissionsPanel {
                 // cooldown" missions are all 100% complete, so they instead
                 // default to soonest-reset-first (least time left at the top).
                 const COOLDOWN_BUCKET: usize = 2;
+                let order_map: std::collections::HashMap<i64, usize> = self
+                    .user_order
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &id)| (id, pos))
+                    .collect();
                 for (idx, bucket) in buckets.iter_mut().enumerate() {
                     let cooldown_section = idx == COOLDOWN_BUCKET;
                     bucket.sort_by(|a, b| {
@@ -3946,10 +3968,9 @@ impl Panel for MissionsPanel {
                                 .partial_cmp(&completion_fraction(a))
                                 .unwrap_or(std::cmp::Ordering::Equal)
                         };
-                        self.order_pos(a.uid())
-                            .cmp(&self.order_pos(b.uid()))
-                            .then(default)
-                            .then(a.uid().cmp(&b.uid()))
+                        let pa = order_map.get(&a.uid()).copied().unwrap_or(usize::MAX);
+                        let pb = order_map.get(&b.uid()).copied().unwrap_or(usize::MAX);
+                        pa.cmp(&pb).then(default).then(a.uid().cmp(&b.uid()))
                     });
                 }
                 let titles = [
@@ -3999,6 +4020,7 @@ impl Panel for MissionsPanel {
                             self.taskbar.mission_tracked(e.uid()),
                             &mut toggle_track,
                             multi_tree,
+                            &mut self.desc_lines_cache,
                         );
                         rects.push((e.uid(), resp.rect));
                         if resp.drag_started() {
@@ -4082,6 +4104,7 @@ impl Panel for MissionsPanel {
                                 false,
                                 &mut toggle_track,
                                 multi_tree,
+                                &mut self.desc_lines_cache,
                             );
                         }
                     }

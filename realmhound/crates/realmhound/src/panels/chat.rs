@@ -1086,6 +1086,12 @@ impl ChatPanel {
         &self.filters
     }
 
+    /// Block until any background chat-log loader thread exits and closes its
+    /// file handles (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.history_load_slot.drain();
+    }
+
     /// Drop loaded chat history buffers to reclaim 30-60 MB after the user has
     /// been away from the Chat tab for an idle grace period.
     pub fn evict_history(&mut self) {

@@ -995,8 +995,12 @@ pub struct CombatHistoryPanel {
     /// so the panel resolves no path itself.
     combat_db_path: std::path::PathBuf,
     loot_db_path: std::path::PathBuf,
-    loot_links_slot: crate::async_slot::AsyncSlot<HashMap<FightSelection, Vec<LootDropRecord>>>,
-    autocomplete_slot: crate::async_slot::AsyncSlot<AutocompleteCache>,
+    loot_links_slot:
+        crate::async_slot::AsyncSlot<Result<HashMap<FightSelection, Vec<LootDropRecord>>, String>>,
+    autocomplete_slot: crate::async_slot::AsyncSlot<Result<AutocompleteCache, String>>,
+    loot_links_retry_at: Option<Instant>,
+    loot_links_pending_retry: bool,
+    autocomplete_retry_at: Option<Instant>,
     last_combat_rev: Option<u64>,
     last_loot_rev: Option<u64>,
     pending_combat_mutated: bool,
@@ -1053,6 +1057,9 @@ impl Default for CombatHistoryPanel {
             loot_db_path: std::path::PathBuf::new(),
             loot_links_slot: crate::async_slot::AsyncSlot::new(),
             autocomplete_slot: crate::async_slot::AsyncSlot::new(),
+            loot_links_retry_at: None,
+            loot_links_pending_retry: false,
+            autocomplete_retry_at: None,
             last_combat_rev: None,
             last_loot_rev: None,
             pending_combat_mutated: false,
@@ -1074,6 +1081,13 @@ impl CombatHistoryPanel {
     ) {
         self.combat_db_path = combat_db_path;
         self.loot_db_path = loot_db_path;
+    }
+
+    /// Block until any background loot-link or autocomplete reader threads exit
+    /// and close their SQLite handles (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.loot_links_slot.drain();
+        self.autocomplete_slot.drain();
     }
 
     /// Filter the list to a specific character and open the list view. Invoked
@@ -1177,7 +1191,10 @@ impl CombatHistoryPanel {
         self.selected_for_delete.clear();
         self.filtered_selection.clear();
         self.autocomplete.loaded = false;
+        self.autocomplete_retry_at = None;
         self.autocomplete_slot.cancel();
+        self.loot_links_retry_at = None;
+        self.loot_links_pending_retry = false;
         self.loot_links_slot.cancel();
         self.loaded_limit = PAGE_SIZE;
         self.last_query = None;
@@ -1360,35 +1377,32 @@ impl CombatHistoryPanel {
     ) {
         let Some(loot_db) = loot_db else {
             self.loot_links.clear();
+            self.loot_links_retry_at = None;
+            self.loot_links_pending_retry = false;
             self.loot_links_slot.cancel();
             return;
         };
         let (fights, queries) = Self::build_loot_link_queries(&self.summaries);
         if queries.is_empty() {
             self.loot_links.clear();
+            self.loot_links_retry_at = None;
+            self.loot_links_pending_retry = false;
             self.loot_links_slot.cancel();
             return;
         }
         if !self.loot_db_path.as_os_str().is_empty() {
             if let Some(ctx) = egui_ctx {
                 let path = self.loot_db_path.clone();
+                self.loot_links_retry_at = None;
+                self.loot_links_pending_retry = false;
                 self.loot_links_slot
                     .spawn("combat-loot-links", ctx.clone(), move || {
-                        match LootDatabase::open_reader_at(&path) {
-                            Ok(reader) => match reader.find_drops_for_runs(&queries) {
-                                Ok(per_fight) => {
-                                    Self::assign_batched_loot_links(&fights, per_fight)
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[COMBAT] find_drops_for_runs failed: {}", e);
-                                    HashMap::new()
-                                }
-                            },
-                            Err(e) => {
-                                tracing::warn!("[COMBAT] open loot reader failed: {}", e);
-                                HashMap::new()
-                            }
-                        }
+                        let reader = LootDatabase::open_reader_at(&path)
+                            .map_err(|e| format!("open loot reader failed: {e}"))?;
+                        let per_fight = reader
+                            .find_drops_for_runs(&queries)
+                            .map_err(|e| format!("find_drops_for_runs failed: {e}"))?;
+                        Ok(Self::assign_batched_loot_links(&fights, per_fight))
                     });
                 return;
             }
@@ -1396,6 +1410,8 @@ impl CombatHistoryPanel {
         match loot_db.find_drops_for_runs(&queries) {
             Ok(per_fight) => {
                 self.loot_links = Self::assign_batched_loot_links(&fights, per_fight);
+                self.loot_links_retry_at = None;
+                self.loot_links_pending_retry = false;
             }
             Err(e) => tracing::warn!("[COMBAT] find_drops_for_runs failed: {}", e),
         }
@@ -1407,6 +1423,14 @@ impl CombatHistoryPanel {
         if self.autocomplete.loaded || !(self.search_popup_open || !self.search.is_empty()) {
             return;
         }
+        if let Some(retry_at) = self.autocomplete_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                egui_ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.autocomplete_retry_at = None;
+        }
         if !self.combat_db_path.as_os_str().is_empty() {
             if self.autocomplete_slot.is_pending() {
                 return;
@@ -1414,23 +1438,23 @@ impl CombatHistoryPanel {
             let path = self.combat_db_path.clone();
             self.autocomplete_slot
                 .spawn("combat-autocomplete", egui_ctx.clone(), move || {
+                    let reader = CombatDatabase::open_reader_at(&path)
+                        .map_err(|e| format!("open combat reader failed: {e}"))?;
                     let mut cache = AutocompleteCache::default();
-                    if let Ok(reader) = CombatDatabase::open_reader_at(&path) {
-                        if let Ok(d) = reader.distinct_dungeons() {
-                            cache.dungeons = d;
-                        }
-                        if let Ok(b) = reader.distinct_bosses() {
-                            cache.bosses = b;
-                        }
-                        if let Ok(p) = reader.distinct_players() {
-                            cache.players = p;
-                        }
-                        if let Ok(c) = reader.distinct_participant_counts() {
-                            cache.participant_counts = c;
-                        }
-                        cache.loaded = true;
-                    }
-                    cache
+                    cache.dungeons = reader
+                        .distinct_dungeons()
+                        .map_err(|e| format!("distinct_dungeons failed: {e}"))?;
+                    cache.bosses = reader
+                        .distinct_bosses()
+                        .map_err(|e| format!("distinct_bosses failed: {e}"))?;
+                    cache.players = reader
+                        .distinct_players()
+                        .map_err(|e| format!("distinct_players failed: {e}"))?;
+                    cache.participant_counts = reader
+                        .distinct_participant_counts()
+                        .map_err(|e| format!("distinct_participant_counts failed: {e}"))?;
+                    cache.loaded = true;
+                    Ok(cache)
                 });
             return;
         }
@@ -1458,12 +1482,36 @@ impl CombatHistoryPanel {
         data_revs: crate::panels::DataRevisions,
         egui_ctx: &egui::Context,
     ) {
+        const BG_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
         realmhound_core::prof_scope!("combat_db_refresh");
-        if let Some(links) = self.loot_links_slot.poll() {
-            self.loot_links = links;
+
+        if let Some(result) = self.loot_links_slot.poll() {
+            match result {
+                Ok(links) => {
+                    self.loot_links = links;
+                    self.loot_links_retry_at = None;
+                    self.loot_links_pending_retry = false;
+                }
+                Err(e) => {
+                    tracing::warn!("[COMBAT] {e}; preserving cached loot links and retrying");
+                    self.loot_links_retry_at = Some(Instant::now() + BG_RETRY_BACKOFF);
+                    self.loot_links_pending_retry = true;
+                    egui_ctx.request_repaint_after(BG_RETRY_BACKOFF);
+                }
+            }
         }
-        if let Some(cache) = self.autocomplete_slot.poll() {
-            self.autocomplete = cache;
+        if let Some(result) = self.autocomplete_slot.poll() {
+            match result {
+                Ok(cache) => {
+                    self.autocomplete = cache;
+                    self.autocomplete_retry_at = None;
+                }
+                Err(e) => {
+                    tracing::warn!("[COMBAT] {e}; preserving cached autocomplete and retrying");
+                    self.autocomplete_retry_at = Some(Instant::now() + BG_RETRY_BACKOFF);
+                    egui_ctx.request_repaint_after(BG_RETRY_BACKOFF);
+                }
+            }
         }
 
         let combat_changed = self.last_combat_rev != Some(data_revs.combat);
@@ -1471,6 +1519,7 @@ impl CombatHistoryPanel {
         if combat_changed {
             self.needs_refresh = true;
             self.autocomplete.loaded = false;
+            self.autocomplete_retry_at = None;
             self.autocomplete_slot.cancel();
         }
         self.load_autocomplete(db, egui_ctx);
@@ -1499,6 +1548,15 @@ impl CombatHistoryPanel {
         if loot_changed {
             self.last_loot_rev = Some(data_revs.loot);
             self.rebuild_loot_links(loot_db, Some(egui_ctx));
+        } else if self.loot_links_pending_retry {
+            if let Some(retry_at) = self.loot_links_retry_at {
+                let now = Instant::now();
+                if retry_at <= now {
+                    self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                } else {
+                    egui_ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                }
+            }
         }
     }
 

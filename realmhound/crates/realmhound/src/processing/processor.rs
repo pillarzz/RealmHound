@@ -4833,7 +4833,9 @@ impl PacketProcessor {
     /// History view to re-read its summaries. Awards for those cards are already
     /// reconciled by the manager.
     fn forward_combat_history_changes(&mut self) {
-        if !self.combat.take_pending_history_changes().is_empty() {
+        let persisted = self.combat.take_persisted_fights_dirty();
+        let changed = !self.combat.take_pending_history_changes().is_empty();
+        if persisted || changed {
             self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
     }

@@ -53,6 +53,7 @@ pub struct CombatManager {
     /// view only polls the fight count, so the processor drains these to tell it
     /// to re-read its summaries.
     pending_history_changes: Vec<FightSelection>,
+    pending_persisted_fights: bool,
     loot_path: Option<std::path::PathBuf>,
     totals_sync_cursor: Option<i32>,
     maintenance_log: crate::maintenance::MaintenanceLog,
@@ -98,6 +99,7 @@ impl CombatManager {
             pending_loot_completions: std::collections::HashSet::new(),
             pending_kill_proofs: std::collections::HashSet::new(),
             pending_history_changes: Vec::new(),
+            pending_persisted_fights: false,
             loot_path: None,
             totals_sync_cursor: Some(i32::MIN),
             maintenance_log: crate::maintenance::MaintenanceLog::default(),
@@ -508,6 +510,12 @@ impl CombatManager {
         std::mem::take(&mut self.pending_history_changes)
     }
 
+    /// Returns whether one or more fights were successfully persisted to the
+    /// combat database since the last call.
+    pub fn take_persisted_fights_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.pending_persisted_fights)
+    }
+
     /// Disconnected from the server.
     pub fn on_disconnect(&mut self, time_ms: i64) {
         let finished = self.tracker.on_disconnect(time_ms);
@@ -817,6 +825,7 @@ impl CombatManager {
         }
         // A newly recorded fight may complete a qualifying card; award it now.
         if !changed_cards.is_empty() {
+            self.pending_persisted_fights = true;
             // A buffered loot bag (Towering Perfection core) latches Completed on
             // the escaped segment run that was just persisted. Loot-completed
             // encounters are currently non-Exaltation; if that changes, include

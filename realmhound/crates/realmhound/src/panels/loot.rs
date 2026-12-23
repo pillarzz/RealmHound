@@ -129,6 +129,7 @@ struct PendingFightLinks {
     generation: u64,
     start: usize,
     result: Receiver<FightLinkResult>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -187,6 +188,9 @@ impl FightLinkCache {
                 }
             };
             let pending = self.pending.take().unwrap();
+            if let Some(handle) = pending.handle {
+                let _ = handle.join();
+            }
             if pending.generation == self.generation {
                 match result {
                     Ok(links) => {
@@ -236,11 +240,12 @@ impl FightLinkCache {
                 let _ = tx.send(result);
                 repaint.request_repaint();
             }) {
-            Ok(_) => {
+            Ok(handle) => {
                 self.pending = Some(PendingFightLinks {
                     generation: self.generation,
                     start: self.resolved,
                     result,
+                    handle: Some(handle),
                 });
             }
             Err(error) => self.failed(format!("starting fight-link worker: {error}"), ctx),
@@ -251,6 +256,16 @@ impl FightLinkCache {
         tracing::warn!("[LOOT] {error}; retrying fight links");
         self.retry_at = Some(Instant::now() + Self::RETRY_DELAY);
         ctx.request_repaint_after(Self::RETRY_DELAY);
+    }
+
+    fn drain(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(pending) = self.pending.take() {
+            drop(pending.result);
+            if let Some(handle) = pending.handle {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -408,6 +423,12 @@ impl LootPanel {
         self.fight_links.combat_rev = None;
         self.loot_db_path = loot_db_path;
         self.combat_db_path = combat_db_path;
+    }
+
+    /// Block until any background fight-link reader thread exits and closes its
+    /// SQLite handle (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.fight_links.drain();
     }
 
     /// Get a reference to the current filters (for saving).
@@ -2654,6 +2675,7 @@ mod fight_link_tests {
             generation,
             start: 0,
             result,
+            handle: None,
         });
         writer.delete_fight(id).unwrap();
         let mut replacement = fight(true);

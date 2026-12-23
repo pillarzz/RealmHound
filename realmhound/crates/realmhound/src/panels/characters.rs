@@ -1828,7 +1828,10 @@ impl CharactersPanel {
                         let row_end = (row_start + cols).min(characters.len());
                         let mut row_max_h = 0.0f32;
                         ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = CARD_SPACING;
+                            // Restore card-local spacing so the outer row container's
+                            // zero vertical spacing does not leak into card contents
+                            // (matching the drag fallback's `CARD_SPACING` geometry).
+                            ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
                             for (offset, char) in characters[row_start..row_end].iter().enumerate()
                             {
                                 let card_rect = self.render_character_card_draggable(

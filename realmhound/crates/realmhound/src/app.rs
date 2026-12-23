@@ -1653,8 +1653,11 @@ impl RealmHoundApp {
             return;
         }
 
-        // Active-account deletion: close readers first, then delete.
+        // Active-account deletion: drain background readers and close app readers first, then delete.
         if reason == RelaunchReason::AccountDeletion {
+            self.combat_panel.drain_background_readers();
+            self.loot_panel.drain_background_readers();
+            self.chat_panel.drain_background_readers();
             self.loot_reader.take();
             self.combat_reader.take();
 

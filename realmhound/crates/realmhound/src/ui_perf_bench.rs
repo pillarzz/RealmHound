@@ -74,7 +74,7 @@ fn synthetic_account_data(num_chars: usize, vault_items: usize) -> AccountData {
             ch.inventory
                 .push(CharacterItem::new(2800 + ((c * 16 + slot) as i32 % 200)));
         }
-        data.characters.characters.push(ch);
+        data.characters_mut().characters.push(ch);
     }
 
     let mut storage = LiveVaultStorage::default();
@@ -86,7 +86,8 @@ fn synthetic_account_data(num_chars: usize, vault_items: usize) -> AccountData {
             locked_enchant_slots: 0,
         });
     }
-    data.regular_vault = storage.clone();
+    let storage = Arc::new(storage);
+    data.regular_vault = Arc::clone(&storage);
     data.seasonal_vault = storage;
     data
 }
@@ -417,6 +418,216 @@ fn ui_perf_benchmark() {
             total_counted,
             snap.recent.len(),
             elapsed_ms
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn perf_144_benchmark() {
+    use realmhound_core::combat::CombatManager;
+    use realmhound_core::loot::{LootDatabase, LootDetector, NewLootDrop, NewLootItem};
+    use realmhound_core::protocol::data::{ObjectStatusData, StatData, StatType, WorldPosData};
+
+    // ------------------------------------------------------------------
+    // 1. Batched SQLite loot insert + CombatManager idle on_tick (WAL)
+    // ------------------------------------------------------------------
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let loot_path = temp.path().join("loot.db");
+        let combat_path = temp.path().join("combat.db");
+        let mut loot_db = LootDatabase::open_writer(&loot_path, None).unwrap();
+        let mut combat_mgr = CombatManager::new();
+        combat_mgr
+            .open_database_strict(&combat_path, Some(&loot_path))
+            .unwrap();
+
+        let batch: Vec<NewLootDrop> = (0..10)
+            .map(|i| {
+                let d = synthetic_loot_drop(i);
+                NewLootDrop {
+                    timestamp: d.timestamp,
+                    player: d.player,
+                    bag_type: d.bag_type,
+                    mob_type: d.mob_type,
+                    mob_name: d.mob_name,
+                    items: d
+                        .items
+                        .into_iter()
+                        .map(|it| NewLootItem {
+                            slot: it.slot,
+                            item_id: it.item_id,
+                            item_name: it.item_name,
+                            enchant_ids: it.enchant_ids,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let ids = loot_db.insert_loot_drops(&batch).unwrap();
+            assert_eq!(ids.len(), 10);
+        }
+        let batch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        for tick in 0..500i64 {
+            combat_mgr.on_tick(1_700_000_000_000 + tick * 200);
+        }
+        let tick_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[BENCH 144-1a] LootDatabase::insert_loot_drops (10 bags/tx x20 = 200 bags): {:.3} ms ({:.3} ms/tx)",
+            batch_ms,
+            batch_ms / 20.0
+        );
+        println!(
+            "[BENCH 144-1b] CombatManager::on_tick idle x500: {:.3} ms ({:.3} µs/tick)",
+            tick_ms,
+            tick_ms * 1000.0 / 500.0
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. 60-player Update + NewTick (5 Hz x 5s) + 1,000 DamagePackets
+    // ------------------------------------------------------------------
+    {
+        let mut combat = realmhound_core::combat::CombatTracker::new();
+        let mut detector = LootDetector::new();
+        let now = 1_700_000_000_000i64;
+        combat.on_map_change("Oryx's Sanctuary", 42, now, &[]);
+        combat.on_player_loaded(1, 1);
+
+        let stat = |st: StatType, v: i32| StatData {
+            stat_type_id: st as u8,
+            stat_type: st,
+            stat_value: v,
+            stat_value_two: 0,
+            string_stat_value: None,
+        };
+        let str_stat = |st: StatType, s: &str| StatData {
+            stat_type_id: st as u8,
+            stat_type: st,
+            stat_value: 0,
+            stat_value_two: 0,
+            string_stat_value: Some(s.to_string()),
+        };
+
+        let t_spawn = Instant::now();
+        // Boss (high HP)
+        let boss_status = ObjectStatusData {
+            object_id: 9000,
+            pos: WorldPosData { x: 50.0, y: 50.0 },
+            stats: vec![
+                stat(StatType::MaxHP, 1_000_000),
+                stat(StatType::HP, 1_000_000),
+            ],
+        };
+        combat.on_object_spawn(9000, 45363, &boss_status, now);
+        detector.on_object_spawn(9000, 45363, &boss_status, now as u64);
+
+        // 60 players + 60 pets + 150 mobs
+        for i in 1..=60 {
+            let p_status = ObjectStatusData {
+                object_id: i,
+                pos: WorldPosData {
+                    x: 45.0 + (i % 10) as f32,
+                    y: 45.0 + (i / 10) as f32,
+                },
+                stats: vec![
+                    str_stat(StatType::Name, &format!("Player{i}")),
+                    stat(StatType::Inventory0, 2594),
+                    stat(StatType::Inventory1, 2600),
+                    stat(StatType::Inventory2, 2601),
+                    stat(StatType::Inventory3, 2602),
+                ],
+            };
+            combat.on_object_spawn(i, 798, &p_status, now);
+            detector.on_object_spawn(i, 798, &p_status, now as u64);
+
+            let pet_id = 1000 + i;
+            let pet_status = ObjectStatusData {
+                object_id: pet_id,
+                pos: WorldPosData {
+                    x: 45.5 + (i % 10) as f32,
+                    y: 45.5 + (i / 10) as f32,
+                },
+                stats: vec![
+                    stat(StatType::PetType, 32645),
+                    stat(StatType::PetFirstAbilityType, 407),
+                ],
+            };
+            combat.on_object_spawn(pet_id, 32645, &pet_status, now);
+            detector.on_object_spawn(pet_id, 32645, &pet_status, now as u64);
+        }
+        for i in 1..=150 {
+            let mob_id = 2000 + i;
+            let m_status = ObjectStatusData {
+                object_id: mob_id,
+                pos: WorldPosData { x: 60.0, y: 60.0 },
+                stats: vec![stat(StatType::MaxHP, 5000), stat(StatType::HP, 5000)],
+            };
+            combat.on_object_spawn(mob_id, 0x0917, &m_status, now);
+            detector.on_object_spawn(mob_id, 0x0917, &m_status, now as u64);
+        }
+        let spawn_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
+
+        // 25 NewTicks (5 s at 5 Hz) of pet + player status updates
+        let pet_update = ObjectStatusData {
+            object_id: 1001,
+            pos: WorldPosData { x: 46.0, y: 46.0 },
+            stats: vec![],
+        };
+        let t_ticks = Instant::now();
+        for tick in 0..25 {
+            let ts = now + (tick + 1) * 200;
+            for i in 1..=60 {
+                combat.on_object_status(1000 + i, &pet_update, ts);
+                detector.on_object_update(1000 + i, &pet_update, ts as u64);
+            }
+        }
+        let ticks_ms = t_ticks.elapsed().as_secs_f64() * 1000.0;
+
+        // 1,000 remote DamagePackets
+        let t_dmg = Instant::now();
+        for i in 0..1_000 {
+            let attacker = 2 + (i % 59);
+            combat.on_damage(9000, attacker, 350, now + 500 + i as i64);
+        }
+        let dmg_ms = t_dmg.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[BENCH 144-2] 60p spawn={:.3} ms, 25x NewTick (60 pets)={:.3} ms, 1000x Damage={:.3} ms ({:.3} µs/pkt)",
+            spawn_ms,
+            ticks_ms,
+            dmg_ms,
+            dmg_ms * 1000.0 / 1000.0
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 3. AccountData::clone() on large account (CoW Arc sub-domains)
+    // ------------------------------------------------------------------
+    {
+        let mut data = synthetic_account_data(40, 2_000);
+        let t0 = Instant::now();
+        let mut last = Arc::new(data.clone());
+        for i in 0..1_000u64 {
+            // Simulate dust / account-stats ticks (no vault or character mutation)
+            data.bump_generation();
+            let cloned = Arc::new(data.clone());
+            assert!(Arc::ptr_eq(&cloned.regular_vault, &last.regular_vault));
+            assert!(Arc::ptr_eq(&cloned.characters, &last.characters));
+            if i == 999 {
+                last = cloned;
+            }
+        }
+        let clone_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(last.generation(), 1_000);
+        println!(
+            "[BENCH 144-3] AccountData::clone() x1000 (40 chars, 2000+2000 vault items): {:.3} ms ({:.3} µs/clone)",
+            clone_ms,
+            clone_ms * 1000.0 / 1000.0
         );
     }
 }

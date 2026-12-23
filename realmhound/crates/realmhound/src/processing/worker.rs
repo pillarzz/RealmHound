@@ -14,13 +14,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use realmhound_core::account::AccountContext;
 use realmhound_core::capture::PacketReceiver;
+use realmhound_core::vault::{AccountData, AccountDataRepository};
 use realmhound_core::watchlist::Watchlist;
 use realmhound_core::Settings;
 
@@ -55,6 +56,139 @@ const PIPELINE_EXTREME_WORK: Duration = Duration::from_secs(1);
 const PIPELINE_WARN_THROTTLE: Duration = Duration::from_secs(2);
 #[cfg(feature = "latency-diagnostics")]
 const HEALTH_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Single-slot coalescing background persistence thread for `AccountData`.
+///
+/// Keeps JSON serialization and `sync_all()` (`fsync`) off the packet worker
+/// thread. Multiple pending saves coalesce to the latest `Arc<AccountData>`.
+/// On shutdown, `shutdown_and_join` discards any unstarted queued periodic save
+/// and joins the thread before the worker runs an authoritative exit save (only
+/// if `dirty_seq != last_saved_seq`), preserving profile-lock safety.
+struct AccountDataSaver {
+    state: Arc<(Mutex<(Option<(u64, Arc<AccountData>)>, bool)>, Condvar)>,
+    results_rx: Receiver<Result<u64, String>>,
+    handle: Option<JoinHandle<()>>,
+    last_saved_seq: Option<u64>,
+}
+
+impl AccountDataSaver {
+    fn spawn(repository: AccountDataRepository) -> Self {
+        let state: Arc<(Mutex<(Option<(u64, Arc<AccountData>)>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((None, false)), Condvar::new()));
+        let (results_tx, results_rx) = channel::<Result<u64, String>>();
+        let thread_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("realmhound-account-saver".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                loop {
+                    let next = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.0.is_none() && !guard.1 {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.1 {
+                            break;
+                        }
+                        guard.0.take()
+                    };
+                    if let Some((seq, data)) = next {
+                        let outcome = match repository.save(&data) {
+                            Ok(()) => Ok(seq),
+                            Err(e) => {
+                                tracing::warn!("[ACCOUNT] Periodic background save failed: {}", e);
+                                Err(e.to_string())
+                            }
+                        };
+                        let _ = results_tx.send(outcome);
+                    }
+                }
+            })
+            .ok();
+        Self {
+            state,
+            results_rx,
+            handle,
+            last_saved_seq: None,
+        }
+    }
+
+    fn enqueue(&self, seq: u64, data: Arc<AccountData>) -> bool {
+        if self.handle.is_none() {
+            return false;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.1 {
+            return false;
+        }
+        guard.0 = Some((seq, data));
+        cvar.notify_one();
+        true
+    }
+
+    fn poll_results(&mut self, health: &HealthCounters) -> Option<u64> {
+        let mut newest_saved = None;
+        while let Ok(res) = self.results_rx.try_recv() {
+            match res {
+                Ok(seq) => {
+                    let updated = self.last_saved_seq.map_or(seq, |prev| prev.max(seq));
+                    self.last_saved_seq = Some(updated);
+                    newest_saved = Some(updated);
+                }
+                Err(error) => {
+                    health.record_persistence_failure(format!("periodic account save: {error}"));
+                }
+            }
+        }
+        newest_saved
+    }
+
+    fn shutdown_and_join(&mut self, health: &HealthCounters) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Drop any unstarted periodic save; worker will flush latest state once if needed.
+            guard.0 = None;
+            guard.1 = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = self.poll_results(health);
+    }
+
+    fn last_saved_seq(&self) -> Option<u64> {
+        self.last_saved_seq
+    }
+}
+
+impl Drop for AccountDataSaver {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = None;
+            guard.1 = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Automatic dungeon callout currently on the clipboard.
 struct AutoCallout {
@@ -263,8 +397,10 @@ pub fn spawn(
         processor.live_char_id(),
     ))));
 
+    let account_saver = AccountDataSaver::spawn(processor.account_repository().clone());
     let worker = Worker {
         processor,
+        account_saver,
         audio_tx,
         snapshot: snapshot.clone(),
         health: health.clone(),
@@ -284,6 +420,8 @@ pub fn spawn(
         next_maintenance: None,
         maintenance_history_dirty: false,
         next_maintenance_refresh: Instant::now(),
+        last_maintenance_loot_rev: 0,
+        last_maintenance_combat_rev: 0,
         pub_char_gen: u64::MAX,
         pub_account_gen: u64::MAX,
         pub_vault_gen: u64::MAX,
@@ -317,6 +455,7 @@ pub fn spawn(
 
 struct Worker {
     processor: PacketProcessor,
+    account_saver: AccountDataSaver,
     audio_tx: AudioSender,
     snapshot: Arc<Mutex<Arc<ModelSnapshot>>>,
     /// Always-on health counters shared with the UI.
@@ -346,6 +485,8 @@ struct Worker {
     next_maintenance: Option<Instant>,
     maintenance_history_dirty: bool,
     next_maintenance_refresh: Instant,
+    last_maintenance_loot_rev: u64,
+    last_maintenance_combat_rev: u64,
     pub_char_gen: u64,
     pub_account_gen: u64,
     pub_vault_gen: u64,
@@ -716,13 +857,26 @@ impl Worker {
                 }
             }
 
+            // Re-arm maintenance when new loot or combat history arrives so
+            // live-loot-proofs recovery runs event-driven without 1 Hz polling.
+            let cur_loot_rev = self.processor.loot_history_rev();
+            let cur_combat_rev = self.processor.combat_history_rev();
+            if cur_loot_rev != self.last_maintenance_loot_rev
+                || cur_combat_rev != self.last_maintenance_combat_rev
+            {
+                self.last_maintenance_loot_rev = cur_loot_rev;
+                self.last_maintenance_combat_rev = cur_combat_rev;
+                self.next_maintenance
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            }
+
             if queue_remaining == 0
                 && self
                     .next_maintenance
                     .is_some_and(|due| Instant::now() >= due)
             {
                 maintenance_log.begin_batch("history-maintenance");
-                let delay = match self.processor.historical_maintenance_batch() {
+                let next_due = match self.processor.historical_maintenance_batch() {
                     Ok((changed, pending)) => {
                         maintenance_log.finish(&Ok(()));
                         self.maintenance_history_dirty |= changed;
@@ -732,19 +886,22 @@ impl Worker {
                             self.processor.publish_repaired_history();
                             self.maintenance_history_dirty = false;
                             self.next_maintenance_refresh = Instant::now() + Duration::from_secs(5);
+                            // Sync revisions so our own repair publish doesn't re-arm idle polling.
+                            self.last_maintenance_loot_rev = self.processor.loot_history_rev();
+                            self.last_maintenance_combat_rev = self.processor.combat_history_rev();
                         }
                         if pending {
-                            Duration::from_millis(50)
+                            Some(Instant::now() + Duration::from_millis(50))
                         } else {
-                            Duration::from_secs(1)
+                            None
                         }
                     }
                     Err(error) => {
                         maintenance_log.failed(&error);
-                        Duration::from_secs(5)
+                        Some(Instant::now() + Duration::from_secs(5))
                     }
                 };
-                self.next_maintenance = Some(Instant::now() + delay);
+                self.next_maintenance = next_due;
                 if self.publish_snapshot() {
                     self.wake.request(&self.ctx);
                 }
@@ -797,7 +954,14 @@ impl Worker {
             self.health
                 .record_persistence_failure(format!("loot insert: {error}"));
         }
-        let persistence = self.processor.save_account_on_exit();
+        self.account_saver.shutdown_and_join(&self.health);
+        let current_seq = self.processor.account_dirty_seq();
+        let persistence = if self.account_saver.last_saved_seq() == Some(current_seq) {
+            self.processor.mark_account_saved_if_current(current_seq);
+            Ok(())
+        } else {
+            self.processor.save_account_on_exit()
+        };
         let db_close = self.processor.close_databases();
         let report = ShutdownReport::from_results(persistence, db_close);
         match &report {
@@ -1221,9 +1385,33 @@ impl Worker {
         });
     }
 
-    /// Periodic account save, mirroring the App's prior 60s/dirty policy.
+    /// Periodic account save offloaded to `AccountDataSaver` (60s/dirty policy).
     fn maybe_periodic_save(&mut self) {
-        if self.last_save.elapsed() >= SAVE_INTERVAL {
+        if let Some(saved_seq) = self.account_saver.poll_results(&self.health) {
+            self.processor.mark_account_saved_if_current(saved_seq);
+        }
+        if self.last_save.elapsed() < SAVE_INTERVAL {
+            return;
+        }
+        let seq = self.processor.account_dirty_seq();
+        if !self.processor.account_data().is_dirty()
+            || self.account_saver.last_saved_seq() == Some(seq)
+        {
+            return;
+        }
+        // Reuse the latest published Arc<AccountData> when its dirty_seq matches;
+        // otherwise clone (O(1) Arc refcount bumps for untouched sub-domains).
+        let arc_data = self
+            .snapshot
+            .lock()
+            .ok()
+            .filter(|snap| snap.account_data.dirty_seq() == seq)
+            .map(|snap| Arc::clone(&snap.account_data))
+            .unwrap_or_else(|| Arc::new(self.processor.account_data().clone()));
+        if self.account_saver.enqueue(seq, arc_data) {
+            self.last_save = Instant::now();
+        } else {
+            // Fallback if saver thread failed to spawn.
             match self.processor.save_account_if_dirty() {
                 Ok(true) => self.last_save = Instant::now(),
                 Ok(false) => {}
@@ -2108,10 +2296,12 @@ mod staging_tests {
             None,
         )
         .with_live_fights(vec![held.clone()]);
+        let account_saver = AccountDataSaver::spawn(processor.account_repository().clone());
         let mut worker = Worker {
             settings: processor.settings_handle(),
             pub_view: Some(processor.view_state()),
             processor,
+            account_saver,
             audio_tx: AudioSender::disconnected(),
             snapshot: Arc::new(Mutex::new(Arc::new(snapshot))),
             health: Arc::new(HealthCounters::new()),
@@ -2136,6 +2326,8 @@ mod staging_tests {
             next_maintenance: None,
             maintenance_history_dirty: false,
             next_maintenance_refresh: Instant::now(),
+            last_maintenance_loot_rev: 0,
+            last_maintenance_combat_rev: 0,
             pub_char_gen: u64::MAX,
             pub_account_gen: u64::MAX,
             pub_vault_gen: u64::MAX,
@@ -2295,5 +2487,37 @@ mod staging_tests {
             changed,
             "the UI-ready signal automatically starts repairs without capture"
         );
+    }
+
+    #[test]
+    fn account_data_saver_coalesces_and_flushes_latest_on_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("account_data.json");
+        let repo = AccountDataRepository::for_profile(path.clone());
+        let health = HealthCounters::new();
+
+        let mut saver = AccountDataSaver::spawn(repo.clone());
+        for gen in 1..=5u64 {
+            let mut data = AccountData::new();
+            data.generation = gen;
+            data.max_num_chars = gen as i32;
+            assert!(saver.enqueue(gen, Arc::new(data)));
+        }
+
+        // Wait until the latest enqueued generation (5) is durably persisted.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while saver.last_saved_seq() != Some(5) && Instant::now() < deadline {
+            saver.poll_results(&health);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saver.last_saved_seq(), Some(5));
+
+        saver.shutdown_and_join(&health);
+        // After shutdown, new enqueues are rejected cleanly.
+        assert!(!saver.enqueue(6, Arc::new(AccountData::new())));
+
+        let reloaded = repo.load_strict().unwrap();
+        assert_eq!(reloaded.generation, 5);
+        assert_eq!(reloaded.max_num_chars, 5);
     }
 }

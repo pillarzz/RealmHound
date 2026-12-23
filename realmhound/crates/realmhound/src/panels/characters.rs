@@ -769,7 +769,7 @@ impl CharactersPanel {
     /// Create a new characters panel from a standalone `CharacterCache`.
     pub fn with_cache(cache: CharacterCache) -> Self {
         let mut acct = realmhound_core::vault::AccountData::new();
-        acct.characters = cache;
+        acct.characters = std::sync::Arc::new(cache);
         Self::with_account_data(std::sync::Arc::new(acct))
     }
 
@@ -960,7 +960,7 @@ impl CharactersPanel {
     /// Remove a dead character from the cache.
     pub fn remove_character(&mut self, char_id: i32) {
         std::sync::Arc::make_mut(&mut self.account_data)
-            .characters
+            .characters_mut()
             .remove_character(char_id);
         self.recompute_tab_counts();
         self.pending_edits.push(AppAction::RemoveCharacter(char_id));
@@ -980,7 +980,7 @@ impl CharactersPanel {
                         account_data.characters.len(),
                         account_data.exaltation_stats.len()
                     );
-                    let cache = &mut std::sync::Arc::make_mut(&mut self.account_data).characters;
+                    let cache = std::sync::Arc::make_mut(&mut self.account_data).characters_mut();
                     let applied = cache.update_from_api_quiet(
                         &account_data.characters,
                         account_data.account_id.as_deref(),
@@ -1855,7 +1855,7 @@ impl CharactersPanel {
                 // Use the already computed drop target
                 if let Some(target_index) = self.drop_target_index {
                     std::sync::Arc::make_mut(&mut self.account_data)
-                        .characters
+                        .characters_mut()
                         .move_character(dragging_id, target_index, show_seasonal);
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::MoveCharacter {
@@ -3628,7 +3628,7 @@ impl CharactersPanel {
                 // Enter key saves
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     std::sync::Arc::make_mut(&mut self.account_data)
-                        .characters
+                        .characters_mut()
                         .set_label(char_id, self.label_edit_buffer.clone());
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::SetCharacterLabel {
@@ -3649,7 +3649,7 @@ impl CharactersPanel {
 
                         if shadcn.button(ui, "OK").clicked() {
                             std::sync::Arc::make_mut(&mut self.account_data)
-                                .characters
+                                .characters_mut()
                                 .set_label(char_id, self.label_edit_buffer.clone());
                             self.mark_needs_save();
                             self.pending_edits.push(AppAction::SetCharacterLabel {

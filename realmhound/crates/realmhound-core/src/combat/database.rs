@@ -329,6 +329,10 @@ pub struct ParticipantRecord {
 /// Combat history database manager.
 pub struct CombatDatabase {
     conn: Connection,
+    /// Lazily opened read-only connection to `loot_history.db` for maintenance.
+    loot_reader: Option<(std::path::PathBuf, Connection)>,
+    /// Cached JSON array of boss-mark item IDs once game assets are loaded.
+    boss_mark_ids_json: Option<String>,
 }
 
 /// A lightweight fight summary for the list view (no full participant rows).
@@ -539,7 +543,11 @@ impl CombatDatabase {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         crate::compat::check_db_compat_epoch(&conn, min_supported_epoch)?;
         Self::apply_concurrency_pragmas(&conn)?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(loot_path)?;
         Ok(db)
     }
@@ -554,7 +562,16 @@ impl CombatDatabase {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(Self { conn })
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
+        Ok(Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        })
     }
 
     /// Changes committed by other connections, compared on this connection only.
@@ -566,13 +583,18 @@ impl CombatDatabase {
     /// Open an in-memory database (for tests).
     pub fn open_in_memory() -> SqlResult<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None)?;
         Ok(db)
     }
 
     /// Checkpoint the WAL and close, so a following relaunch leaves no `-wal` tail.
-    pub fn close(self) -> SqlResult<()> {
+    pub fn close(mut self) -> SqlResult<()> {
+        self.loot_reader = None;
         let _: (i64, i64, i64) =
             self.conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -584,6 +606,11 @@ impl CombatDatabase {
     fn apply_concurrency_pragmas(conn: &Connection) -> SqlResult<()> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         Ok(())
     }
 
@@ -3167,6 +3194,56 @@ impl CombatDatabase {
         Ok(())
     }
 
+    /// Insert a batch of death broadcasts in a single transaction.
+    pub fn insert_death_broadcasts(
+        &mut self,
+        broadcasts: &[(&str, &str, i32, i64)],
+    ) -> SqlResult<usize> {
+        if broadcasts.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO death_broadcasts (player, killer, grave_type, occurred_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for &(player, killer, grave_type, occurred_at) in broadcasts {
+                let player = player.trim();
+                if player.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![player, killer.trim(), grave_type, occurred_at])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Whether any unprocessed death broadcast rows remain in the retry queue.
+    pub fn has_unprocessed_death_broadcasts(&self) -> SqlResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM death_broadcasts WHERE processed = 0 LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Prune processed death broadcasts older than 30 days (coarse housekeeping).
+    pub fn prune_old_death_broadcasts(&mut self) -> SqlResult<usize> {
+        const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+        const BATCH: i64 = 128;
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "DELETE FROM death_broadcasts WHERE id IN (
+                 SELECT id FROM death_broadcasts WHERE processed=1 AND occurred_at<?1
+                 ORDER BY occurred_at, id LIMIT ?2)",
+            params![now.saturating_sub(RETENTION_MS), BATCH],
+        )
+    }
+
     /// Mark stored participants as `died` when a captured death broadcast names
     /// them inside their fight's window.
     ///
@@ -3191,8 +3268,6 @@ impl CombatDatabase {
         /// backlog is drained in bounded batches instead of one unbounded scan.
         const BATCH: i64 = 16;
         const RETRY_MS: i64 = 1000;
-        /// Applied broadcasts are kept for diagnosis, then pruned.
-        const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
         let now = chrono::Utc::now().timestamp_millis();
         let broadcasts: Vec<(i64, String, i32, i64)> = {
@@ -3206,14 +3281,18 @@ impl CombatDatabase {
             })?;
             rows.collect::<SqlResult<Vec<_>>>()?
         };
+        if broadcasts.is_empty() {
+            return Ok(0);
+        }
 
+        let tx = self.conn.savepoint()?;
         let mut repaired = 0usize;
         for (id, player, grave_type, occurred_at) in broadcasts {
             let key = super::tracker::sanitize_player_name(&player).to_ascii_lowercase();
             let mut repaired_for_broadcast = 0usize;
             if !key.is_empty() {
                 let candidates: Vec<(i64, String)> = {
-                    let mut stmt = self.conn.prepare(REMOTE_DEATH_CANDIDATES_SQL)?;
+                    let mut stmt = tx.prepare(REMOTE_DEATH_CANDIDATES_SQL)?;
                     let rows = stmt.query_map(
                         params![
                             occurred_at - super::tracker::DEATH_MATCH_GRACE_MS,
@@ -3227,7 +3306,7 @@ impl CombatDatabase {
                     if super::tracker::sanitize_player_name(&name).to_ascii_lowercase() != key {
                         continue;
                     }
-                    repaired_for_broadcast += self.conn.execute(
+                    repaired_for_broadcast += tx.execute(
                         "UPDATE fight_participants SET end_status = 'died', grave_type = ?2
                          WHERE id = ?1 AND end_status = 'nexused'",
                         params![participant_id, grave_type],
@@ -3242,25 +3321,18 @@ impl CombatDatabase {
                 || key.is_empty()
                 || now.saturating_sub(occurred_at) >= CATCHUP_MS
             {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE death_broadcasts SET processed = 1 WHERE id = ?1",
                     params![id],
                 )?;
             } else {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE death_broadcasts SET next_attempt_at=?2 WHERE id=?1",
                     params![id, now.saturating_add(RETRY_MS)],
                 )?;
             }
         }
-
-        // Bounded retention: the raw rows are for diagnosis, not a permanent log.
-        self.conn.execute(
-            "DELETE FROM death_broadcasts WHERE id IN (
-                 SELECT id FROM death_broadcasts WHERE processed=1 AND occurred_at<?1
-                 ORDER BY occurred_at, id LIMIT ?2)",
-            params![now.saturating_sub(RETENTION_MS), BATCH],
-        )?;
+        tx.commit()?;
         Ok(repaired)
     }
 
@@ -3774,7 +3846,9 @@ impl CombatDatabase {
         };
         let fight_ids: Vec<i64> = fight_ids.into_iter().collect();
         let run_ids: Vec<String> = run_ids.into_iter().collect();
-        let variants = self.display_variants()?;
+        // Stat awards do not read `display_object_type`; skip the full-table
+        // `display_variants()` scan on every persisted fight.
+        let variants = HashMap::new();
         let mut cards = Vec::new();
         for chunk in fight_ids.chunks(SELECTION_CHUNK_SIZE) {
             cards.extend(self.standalone_summaries(&query, i64::MAX, Some(chunk), &variants)?);
@@ -3870,6 +3944,15 @@ impl CombatDatabase {
             }
         }
         Ok(totals)
+    }
+
+    /// Sum lifetime close calls for the given characters using the indexed
+    /// `fight_close_calls` trigger ledger (avoids scanning `fights`).
+    pub fn reconcile_close_calls_for_chars(
+        &self,
+        char_ids: &HashSet<i32>,
+    ) -> SqlResult<HashMap<i32, i64>> {
+        self.close_call_ledger_totals(char_ids)
     }
 
     /// Minimum share of the boss's max HP a participant must deal to count as
@@ -8918,6 +9001,8 @@ mod tests {
         std::fs::copy(&path, &reference_path).unwrap();
         let mut reference = CombatDatabase {
             conn: Connection::open(&reference_path).unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         let started = std::time::Instant::now();
         reference.migrate_legacy_reference(4).unwrap();
@@ -11398,7 +11483,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
 
@@ -13838,7 +13927,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -13910,7 +14003,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
 
@@ -13954,7 +14051,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -14011,7 +14112,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -14120,7 +14225,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -14140,6 +14249,8 @@ mod tests {
     fn v23_to_v24_purges_mv_non_bosses_and_reclassifies_fishing_loot() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14254,6 +14365,8 @@ mod tests {
     fn v24_to_v25_purges_encounter_minion_spam() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14364,6 +14477,8 @@ mod tests {
     fn v28_to_v29_purges_baneserpent_segments() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14447,6 +14562,8 @@ mod tests {
     fn v37_to_v38_purges_specpen_tutorial_objects() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14530,6 +14647,8 @@ mod tests {
     fn v38_to_v39_adds_aux_member_count_column() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         // A pre-v39 fights table lacks the aux_member_count column.
         db.conn
@@ -14575,6 +14694,8 @@ mod tests {
     fn v58_to_v59_relabels_reskinned_janus_and_stone_guardians() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14632,6 +14753,8 @@ mod tests {
     fn backfill_groups_legacy_oryxs_castle_bosses() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         // Legacy realm-locked rows (no synthetic run) for the same instance: the
@@ -14695,6 +14818,8 @@ mod tests {
     fn v59_to_v60_relabels_reskinned_oryx() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14740,6 +14865,8 @@ mod tests {
     fn v39_to_v40_purges_turret_left_behind_by_v38() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14794,6 +14921,8 @@ mod tests {
     fn v40_to_v41_purges_specpen_switches_and_gravestones() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14894,6 +15023,8 @@ mod tests {
     fn v30_to_v31_purges_city_rat_minions() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14977,6 +15108,8 @@ mod tests {
     fn v31_to_v32_renames_marble_colossus_survival_segments() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15027,6 +15160,8 @@ mod tests {
     fn v45_to_v46_relabels_collapsed_marble_colossus_full_kills() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15115,6 +15250,8 @@ mod tests {
     fn v46_to_v47_purges_legacy_shatters_and_woodland_trash() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15202,6 +15339,8 @@ mod tests {
     fn v54_to_v55_adds_the_petless_flag() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15246,6 +15385,8 @@ mod tests {
     fn v55_to_v56_adds_the_spectral_hm_flag() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15329,6 +15470,8 @@ mod tests {
     fn v53_to_v54_renames_the_shattered_queen() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15382,6 +15525,8 @@ mod tests {
     fn v49_to_v50_purges_galleon_admiral() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15471,7 +15616,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db

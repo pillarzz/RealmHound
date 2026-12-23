@@ -3048,6 +3048,17 @@ impl AssetManager {
             .unwrap_or_default()
     }
 
+    /// Allocation-free check for boss-damaging dungeon mechanics (barrels,
+    /// cannons, gunpowder).
+    pub fn is_boss_damaging_mechanic(&self, object_type: i32) -> bool {
+        self.try_load();
+        let guard = self.objects.read().unwrap();
+        guard
+            .as_ref()
+            .map(|list| list.is_boss_damaging_mechanic(object_type))
+            .unwrap_or(false)
+    }
+
     /// Parse a " xN" stack-count suffix from an item name.
     ///
     /// Returns `Some((base_name, count))` when the name ends with " x<digits>",

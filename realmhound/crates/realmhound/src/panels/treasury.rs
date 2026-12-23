@@ -950,8 +950,8 @@ impl TreasuryPanel {
         if self.dirty {
             let (chars, vaults) = match self.account_data.as_deref() {
                 Some(data) => (
-                    Some(&data.characters),
-                    Some((&data.regular_vault, &data.seasonal_vault)),
+                    Some(&*data.characters),
+                    Some((&*data.regular_vault, &*data.seasonal_vault)),
                 ),
                 None => (None, None),
             };

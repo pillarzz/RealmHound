@@ -6321,7 +6321,7 @@ mod tests {
         let mut account_data = realmhound_core::vault::AccountData::default();
         let mut pet = realmhound_core::vault::CachedPet::default();
         pet.skin = 19140;
-        account_data.characters.regular_pets.insert(7, pet);
+        account_data.characters_mut().regular_pets.insert(7, pet);
 
         let mut renderer = SpriteRenderer::new();
         renderer.update_owned_unlocks(&account_data);
@@ -6331,9 +6331,9 @@ mod tests {
     #[test]
     fn owned_unlocks_rebuild_from_account_data() {
         let mut account_data = realmhound_core::vault::AccountData::default();
-        account_data.owned_wardrobe_ids = vec![64979];
-        account_data.unlocked_blueprints_regular = vec![8386];
-        account_data.unlocked_blueprints_seasonal = vec![8386, 306];
+        account_data.owned_wardrobe_ids = std::sync::Arc::new(vec![64979]);
+        account_data.unlocked_blueprints_regular = std::sync::Arc::new(vec![8386]);
+        account_data.unlocked_blueprints_seasonal = std::sync::Arc::new(vec![8386, 306]);
         let mut renderer = SpriteRenderer::new();
         renderer.update_owned_unlocks(&account_data);
         assert_eq!(renderer.owned_tag(64979), Some(false));
@@ -6366,11 +6366,14 @@ mod tests {
             },
         );
         let mut account_data = AccountData::default();
-        account_data.characters.characters.push(CachedCharacter {
-            char_id: 1,
-            equipment: vec![item],
-            ..Default::default()
-        });
+        account_data
+            .characters_mut()
+            .characters
+            .push(CachedCharacter {
+                char_id: 1,
+                equipment: vec![item],
+                ..Default::default()
+            });
 
         let mut renderer = SpriteRenderer::new();
         let account_gen = account_data.generation;
@@ -6380,7 +6383,9 @@ mod tests {
         // A live inventory update removes the item but only advances the
         // character-view generation; the account generation is unchanged. The
         // map must still rebuild or the count stays stuck.
-        account_data.characters.characters[0].equipment.clear();
+        account_data.characters_mut().characters[0]
+            .equipment
+            .clear();
         renderer.update_owned_rarities(&account_data, (account_gen, 2, 1));
         assert_eq!(renderer.owned_rarities.get(&1228).map_or(0, |c| c[1]), 0);
     }

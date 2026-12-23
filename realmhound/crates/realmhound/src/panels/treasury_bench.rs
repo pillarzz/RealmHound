@@ -232,8 +232,8 @@ fn build_synthetic_veteran_account(pool: &[i32]) -> (AccountData, LiveVaultData,
     fill_vault(&mut rng, &mut seasonal_vault, 400, 500, 160, 80, 0);
 
     let live_vault = LiveVaultData {
-        regular: regular_vault.clone(),
-        seasonal: seasonal_vault.clone(),
+        regular: Arc::new(regular_vault.clone()),
+        seasonal: Arc::new(seasonal_vault.clone()),
     };
 
     let mut characters = CharacterCache::default();
@@ -287,9 +287,9 @@ fn build_synthetic_veteran_account(pool: &[i32]) -> (AccountData, LiveVaultData,
     }
 
     let mut account_data = AccountData::default();
-    account_data.regular_vault = regular_vault;
-    account_data.seasonal_vault = seasonal_vault;
-    account_data.characters = characters.clone();
+    account_data.regular_vault = Arc::new(regular_vault);
+    account_data.seasonal_vault = Arc::new(seasonal_vault);
+    account_data.characters = Arc::new(characters.clone());
 
     (account_data, live_vault, characters)
 }

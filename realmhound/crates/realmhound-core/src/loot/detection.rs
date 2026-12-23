@@ -32,26 +32,24 @@ impl PendingBag {
         }
     }
 
-    /// Parse inventory and enchants from the entity's stats.
-    pub fn parse_inventory(&mut self) {
-        // Parse items from INVENTORY_0 through INVENTORY_7
-        for i in 0..8 {
-            let stat_id = StatType::Inventory0 as u8 + i as u8;
-            if let Some(stat) = self.entity.stats.get(&stat_id) {
+    /// Parse inventory and enchants directly from `ObjectStatusData` at bag
+    /// spawn time, avoiding populating `LootEntity::stats` on every world entity.
+    pub fn parse_from_status(&mut self, status: &ObjectStatusData) {
+        let inv0 = StatType::Inventory0 as u8;
+        let inv7 = inv0 + 7;
+        let udata_id = StatType::UniqueDataString as u8;
+        for stat in &status.stats {
+            if stat.stat_type_id >= inv0 && stat.stat_type_id <= inv7 {
                 if stat.stat_value > 0 {
-                    self.items[i] = stat.stat_value;
+                    self.items[(stat.stat_type_id - inv0) as usize] = stat.stat_value;
                 }
-            }
-        }
-
-        // Parse enchants from UNIQUE_DATA_STRING
-        // Format: "enchant1,enchant2,enchant3,..." (base64 encoded per slot)
-        if let Some(udata) = self.entity.get_unique_data_string() {
-            let parts: Vec<&str> = udata.split(',').collect();
-            for (i, part) in parts.iter().enumerate().take(8) {
-                if !part.is_empty() && *part != "AAIE_f_9__3__f8=" {
-                    // AAIE_f_9__3__f8= is the "empty" marker
-                    self.enchants[i] = Some(part.to_string());
+            } else if stat.stat_type_id == udata_id {
+                if let Some(udata) = stat.string_stat_value.as_deref() {
+                    for (i, part) in udata.split(',').enumerate().take(8) {
+                        if !part.is_empty() && part != "AAIE_f_9__3__f8=" {
+                            self.enchants[i] = Some(part.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -362,6 +360,12 @@ impl LootDetector {
         is_any_loot_bag(object_type)
     }
 
+    /// Whether the previous tick's buffer has any pending bags waiting to be
+    /// processed by `begin_tick()`.
+    pub fn has_pending_bags_for_tick(&self) -> bool {
+        !self.tick_buffers[self.tick_toggle ^ 1].is_empty()
+    }
+
     /// Process a new object spawn from Update packet.
     /// Returns true if this was a new loot bag.
     ///
@@ -372,20 +376,22 @@ impl LootDetector {
         status: &ObjectStatusData,
         time_ms: u64,
     ) -> bool {
-        // Update entity list
+        // Update entity list (only position is needed for attribution; bag
+        // inventory/enchants are parsed directly from `status` below).
         let entity = self
             .entity_list
             .entry(object_id)
             .or_insert_with(|| LootEntity::new(object_id, object_type, time_ms));
-        entity.update_stats(status, time_ms);
+        entity.object_type = object_type;
+        entity.pos = status.pos.clone();
 
         // Check if this is a new loot bag
         if Self::is_loot_bag(object_type) && !self.seen_bag_ids.contains(&object_id) {
             self.seen_bag_ids.insert(object_id);
 
-            // Create pending bag and parse inventory
+            // Create pending bag and parse inventory directly from `status`.
             let mut pending = PendingBag::new(entity.clone());
-            pending.parse_inventory();
+            pending.parse_from_status(status);
 
             let bag_type = pending.bag_type();
             let item_count = pending.items.iter().filter(|&&id| id > 0).count();
@@ -406,9 +412,9 @@ impl LootDetector {
     }
 
     /// Process an object status update.
-    pub fn on_object_update(&mut self, object_id: i32, status: &ObjectStatusData, time_ms: u64) {
+    pub fn on_object_update(&mut self, object_id: i32, status: &ObjectStatusData, _time_ms: u64) {
         if let Some(entity) = self.entity_list.get_mut(&object_id) {
-            entity.update_stats(status, time_ms);
+            entity.pos = status.pos.clone();
         }
     }
 
@@ -429,30 +435,31 @@ impl LootDetector {
         // Normal droppers are entities the player has hit. A small whitelist of
         // "forced droppers" (Ice Tomb souls) drop loot without ever being hit,
         // so they count as droppers too.
-        if let Some(entity) = self.entity_list.get(&object_id).cloned() {
-            let forced = super::is_forced_loot_dropper(entity.object_type);
-            if !(self.entity_hit_list.contains(&object_id) || forced) {
+        let Some(entity) = self.entity_list.get(&object_id) else {
+            return;
+        };
+        let forced = super::is_forced_loot_dropper(entity.object_type);
+        if !(self.entity_hit_list.contains(&object_id) || forced) {
+            return;
+        }
+        // Never attribute a bag to an environmental structure (wall/gate/
+        // pillar/room-check). Such objects can register hits via
+        // EnemyOccupySquare and get removed when a gate unlocks, stealing
+        // attribution from the real nearby enemy. Only block objects the
+        // catalog positively knows are non-valid sources (fail-open on
+        // unknown types); forced droppers bypass the check.
+        if !forced {
+            let mgr = get_asset_manager();
+            let known_invalid = mgr.object_class(entity.object_type).is_some()
+                && !mgr.is_valid_drop_source(entity.object_type);
+            if known_invalid {
                 return;
             }
-            // Never attribute a bag to an environmental structure (wall/gate/
-            // pillar/room-check). Such objects can register hits via
-            // EnemyOccupySquare and get removed when a gate unlocks, stealing
-            // attribution from the real nearby enemy. Only block objects the
-            // catalog positively knows are non-valid sources (fail-open on
-            // unknown types); forced droppers bypass the check.
-            if !forced {
-                let mgr = get_asset_manager();
-                let known_invalid = mgr.object_class(entity.object_type).is_some()
-                    && !mgr.is_valid_drop_source(entity.object_type);
-                if known_invalid {
-                    return;
-                }
-            }
-            self.killed_entities.push(KilledEntity {
-                entity,
-                kill_time: time_ms,
-            });
         }
+        self.killed_entities.push(KilledEntity {
+            entity: entity.clone(),
+            kill_time: time_ms,
+        });
     }
 
     /// Remove an entity (on death or despawn).
@@ -695,30 +702,30 @@ mod tests {
 
     #[test]
     fn test_pending_bag_inventory() {
-        let mut entity = LootEntity::new(100, 1292, 1000);
-        entity.stats.insert(
-            StatType::Inventory0 as u8,
-            StatData {
-                stat_type_id: StatType::Inventory0 as u8,
-                stat_type: StatType::Inventory0,
-                stat_value: 1234,
-                string_stat_value: None,
-                stat_value_two: 0,
-            },
-        );
-        entity.stats.insert(
-            StatType::Inventory2 as u8,
-            StatData {
-                stat_type_id: StatType::Inventory2 as u8,
-                stat_type: StatType::Inventory2,
-                stat_value: 5678,
-                string_stat_value: None,
-                stat_value_two: 0,
-            },
-        );
+        let entity = LootEntity::new(100, 1292, 1000);
+        let status = ObjectStatusData {
+            object_id: 100,
+            pos: WorldPosData { x: 0.0, y: 0.0 },
+            stats: vec![
+                StatData {
+                    stat_type_id: StatType::Inventory0 as u8,
+                    stat_type: StatType::Inventory0,
+                    stat_value: 1234,
+                    string_stat_value: None,
+                    stat_value_two: 0,
+                },
+                StatData {
+                    stat_type_id: StatType::Inventory2 as u8,
+                    stat_type: StatType::Inventory2,
+                    stat_value: 5678,
+                    string_stat_value: None,
+                    stat_value_two: 0,
+                },
+            ],
+        };
 
         let mut pending = PendingBag::new(entity);
-        pending.parse_inventory();
+        pending.parse_from_status(&status);
 
         assert_eq!(pending.items[0], 1234);
         assert_eq!(pending.items[1], -1);

@@ -230,6 +230,12 @@ impl BossGroup {
 /// Object type of Jotunn, the winter Runic Tundra event boss.
 pub const JOTUNN_BOSS_ID: i32 = 42371;
 
+/// Object type of Snowy the Frost God, the Oryxmas realm event boss.
+pub const SNOWY_FROST_GOD_BOSS_ID: i32 = 25611;
+
+/// Object type of Jack Frost, the player-summoned Oryxmas realm event boss.
+pub const JACK_FROST_BOSS_ID: i32 = 46045;
+
 /// In-game object type of the Kogbold Expedition Engine locomotive (`0x3987`,
 /// id_name "Train Encounter"). The realm train is spawned, tracked and labeled
 /// under several segment object types whose sprites are mid-train cars, so

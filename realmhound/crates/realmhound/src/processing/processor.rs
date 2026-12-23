@@ -5494,7 +5494,7 @@ mod join_gate_tests {
 
     fn jotunn_announcement() -> GameEvent {
         GameEvent::TextReceived(TextPacket {
-            name: "Jotunn".to_string(),
+            name: "#Jotunn".to_string(),
             object_id: realmhound_core::assets::JOTUNN_BOSS_ID,
             num_stars: 0,
             bubble_time: 0,

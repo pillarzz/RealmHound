@@ -301,7 +301,7 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::processing::realm_discovery::TOTALIA_TYPE;
-    use realmhound_core::assets::JOTUNN_BOSS_ID;
+    use realmhound_core::assets::{JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID};
     use realmhound_core::settings::{EventMode, EventOverride, EventSection};
 
     use crate::processing::realm_discovery::CRYSTAL_TYPE;
@@ -492,6 +492,65 @@ mod tests {
             Some(&JOTUNN_BOSS_ID)
         );
         assert_eq!(EventSets::from_assets().seasonal.get(&19246), Some(&19246));
+    }
+
+    #[test]
+    fn snowy_and_jack_frost_resolve_in_the_seasonal_section() {
+        let mut synthetic = sets();
+        synthetic
+            .seasonal
+            .insert(SNOWY_FROST_GOD_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID);
+        synthetic
+            .seasonal
+            .insert(JACK_FROST_BOSS_ID, JACK_FROST_BOSS_ID);
+        for (boss_id, name) in [
+            (SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"),
+            (JACK_FROST_BOSS_ID, "Jack Frost"),
+        ] {
+            let t = resolve(&events(), boss_id, name, &synthetic).unwrap();
+            assert_eq!(t.sound, EventSound::Seasonal, "{name}");
+            assert_eq!(
+                t.custom_key,
+                format!("event:seasonal:default:{boss_id}"),
+                "{name}"
+            );
+        }
+
+        let mut selected = events();
+        selected.seasonal.mode = EventMode::Selected;
+        selected.seasonal.overrides = vec![EventOverride {
+            boss_id: JACK_FROST_BOSS_ID,
+            name: "Jack Frost".to_string(),
+            volume: 0.1,
+        }];
+        let jack = resolve(&selected, JACK_FROST_BOSS_ID, "Jack Frost", &synthetic).unwrap();
+        assert_eq!(
+            jack.custom_key,
+            format!("event:seasonal:{JACK_FROST_BOSS_ID}")
+        );
+        assert_eq!(jack.volume, 0.1);
+        assert!(resolve(
+            &selected,
+            SNOWY_FROST_GOD_BOSS_ID,
+            "Snowy The Frost God",
+            &synthetic
+        )
+        .is_none());
+
+        let _guard = crate::test_support::asset_manager_guard();
+        let mgr = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            mgr.set_assets_dir(&dir);
+        }
+        if mgr.try_load() && mgr.object_labels(SNOWY_FROST_GOD_BOSS_ID).is_some() {
+            let assets = EventSets::from_assets();
+            for (boss_id, name) in [
+                (SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"),
+                (JACK_FROST_BOSS_ID, "Jack Frost"),
+            ] {
+                assert_eq!(assets.seasonal.get(&boss_id), Some(&boss_id), "{name}");
+            }
+        }
     }
 
     #[test]

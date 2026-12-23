@@ -22,8 +22,76 @@ const STATUS_DURATION: Duration = Duration::from_millis(2_600);
 /// Blank physical-pixel margin kept around clipped content on every side.
 pub const TRIM_RIGHT_PAD_PX: usize = 6;
 const CLIP_MARGIN_PX: usize = TRIM_RIGHT_PAD_PX;
+const FRAME_LINE_PX: usize = 1;
+const FRAME_BAND_PX: usize = 10;
+const FRAME_INSET_PX: usize = FRAME_LINE_PX + FRAME_BAND_PX + FRAME_LINE_PX;
+const SNAPSHOT_INSET_PX: usize = FRAME_INSET_PX + CLIP_MARGIN_PX;
 /// Keep clipboard PNGs under Discord's 20 MB attachment cap, with a safety margin.
 const DISCORD_PNG_TARGET_BYTES: usize = 19_500_000;
+
+#[derive(Clone, Copy, Debug)]
+struct SnapshotFrameStyle {
+    background: egui::Color32,
+    band: egui::Color32,
+    line: egui::Color32,
+}
+
+impl SnapshotFrameStyle {
+    fn from_visuals(visuals: &egui::Visuals) -> Self {
+        let background = visuals.panel_fill;
+        Self {
+            background,
+            band: darken_color(background, 0.55),
+            line: visuals.window_stroke.color,
+        }
+    }
+}
+
+fn darken_color(color: egui::Color32, factor: f32) -> egui::Color32 {
+    let scale = |c: u8| (c as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(scale(color.r()), scale(color.g()), scale(color.b()))
+}
+
+/// Clip a reported panel viewport to the pixels actually present in the window
+/// screenshot. Horizontal rows that overflow a narrow window (notably the main
+/// tab bar) can expand the parent egui `Ui`, making a `ScrollArea` report a
+/// viewport wider than the framebuffer; clipping it keeps the capture tiles
+/// sized to real screen pixels while requested scroll offsets still reach the
+/// full scrollable content.
+fn visible_viewport(viewport: PixelRect, image_size: [usize; 2]) -> Option<PixelRect> {
+    if viewport.x >= image_size[0] || viewport.y >= image_size[1] {
+        return None;
+    }
+    let width = viewport.width.min(image_size[0] - viewport.x);
+    let height = viewport.height.min(image_size[1] - viewport.y);
+    (width > 0 && height > 0).then_some(PixelRect {
+        x: viewport.x,
+        y: viewport.y,
+        width,
+        height,
+    })
+}
+
+fn rgba(color: egui::Color32) -> [u8; 4] {
+    [color.r(), color.g(), color.b(), 255]
+}
+
+fn fill_rgba_rect(
+    pixels: &mut [u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    color: [u8; 4],
+) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * stride + x) * 4;
+            pixels[i..i + 4].copy_from_slice(&color);
+        }
+    }
+}
 
 /// What the clip view should render.
 #[derive(Clone, Debug)]
@@ -113,6 +181,7 @@ struct StitchState {
     height_px: usize,
     ppp: f32,
     viewport_px: PixelRect,
+    shot_size: [usize; 2],
     tiles: Vec<Tile>,
     next_tile: usize,
     pixels: Vec<u8>,
@@ -123,7 +192,7 @@ struct Tile {
     offset_points: Vec2,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PixelRect {
     x: usize,
     y: usize,
@@ -305,11 +374,43 @@ impl ImageClipController {
         tracing::warn!("[IMAGE CLIP] {message}");
     }
 
+    fn restart_capture(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        active.generation = self.generation;
+        active.render_offset = Vec2::ZERO;
+        active.last_report = None;
+        active.stitch = None;
+        request_screenshot(ctx, self.generation);
+    }
+
     fn handle_screenshot(&mut self, ctx: &egui::Context, image: std::sync::Arc<ColorImage>) {
         let Some(report) = self.active.as_ref().and_then(|a| a.last_report) else {
             self.fail("Image copy failed: the clip view did not report its size");
             return;
         };
+        let ppp = ctx.pixels_per_point();
+        let Some(reported_viewport) = PixelRect::from_points(report.viewport_rect, ppp) else {
+            self.fail("Image copy failed: the clip view has no viewport");
+            return;
+        };
+        let Some(viewport) = visible_viewport(reported_viewport, image.size) else {
+            self.restart_capture(ctx);
+            return;
+        };
+        let frame_matches = self
+            .active
+            .as_ref()
+            .and_then(|active| active.stitch.as_ref())
+            .map_or(true, |stitch| {
+                stitch.viewport_px == viewport && stitch.shot_size == image.size
+            });
+        if !frame_matches {
+            self.restart_capture(ctx);
+            return;
+        }
         let generation = self.generation;
         let target = self
             .active
@@ -321,8 +422,7 @@ impl ImageClipController {
             .as_ref()
             .is_some_and(|active| active.stitch.is_none())
         {
-            let ppp = ctx.pixels_per_point();
-            match StitchState::new(&target, &report, ppp) {
+            match StitchState::new(&target, &report, ppp, image.size) {
                 Some(stitch) => {
                     if let Some(active) = self.active.as_mut() {
                         active.stitch = Some(stitch);
@@ -340,10 +440,11 @@ impl ImageClipController {
                 return;
             };
             active.last_progress = Instant::now();
+            let requested_offset = active.render_offset;
             let Some(stitch) = active.stitch.as_mut() else {
                 return;
             };
-            if let Err(message) = stitch.blit(&image, &report) {
+            if let Err(message) = stitch.blit(&image, requested_offset) {
                 self.fail(message);
                 return;
             }
@@ -373,12 +474,12 @@ impl ImageClipController {
         let height = stitch.height_px;
         let pixels = stitch.pixels;
         let repaint_ctx = ctx.clone();
-        let background = ctx.style().visuals.panel_fill;
+        let frame_style = SnapshotFrameStyle::from_visuals(&ctx.style().visuals);
         let spawn = std::thread::Builder::new()
             .name("image-clip".to_string())
             .spawn(move || {
                 let (width, height, pixels) =
-                    normalize_clip_margins(width, height, pixels, background);
+                    normalize_clip_margins(width, height, pixels, frame_style);
                 let (width, height, pixels) = fit_image_for_discord(width, height, pixels);
                 let ok = crate::clipboard::set_image(width, height, pixels);
                 let _ = tx.send(ok);
@@ -438,19 +539,23 @@ fn png_encoded_size(width: usize, height: usize, rgba: &[u8]) -> Option<usize> {
     Some(buf.len())
 }
 
-/// Crop the stitched image to its non-background content and re-pad it with a
-/// uniform margin on all four sides. Full-width rule rows are ignored while
-/// finding the bounds so separator lines never count as content.
+/// Crop the stitched image to its non-background content and surround it with
+/// the selected theme's darker decorative frame. Full-width rule rows are
+/// ignored while finding the bounds so separator lines never count as content.
 fn normalize_clip_margins(
     width: usize,
     height: usize,
     pixels: Vec<u8>,
-    background: egui::Color32,
+    frame_style: SnapshotFrameStyle,
 ) -> (usize, usize, Vec<u8>) {
     if width == 0 || height == 0 || pixels.len() != width.saturating_mul(height).saturating_mul(4) {
         return (width, height, pixels);
     }
-    let bg = [background.r(), background.g(), background.b()];
+    let bg = [
+        frame_style.background.r(),
+        frame_style.background.g(),
+        frame_style.background.b(),
+    ];
     let mut rows: Vec<(usize, usize, bool)> = Vec::with_capacity(height);
     for y in 0..height {
         let base = y * width * 4;
@@ -495,16 +600,86 @@ fn normalize_clip_margins(
 
     let content_w = max_x - min_x + 1;
     let content_h = max_y - min_y + 1;
-    let out_w = content_w + CLIP_MARGIN_PX * 2;
-    let out_h = content_h + CLIP_MARGIN_PX * 2;
+    let out_w = content_w + SNAPSHOT_INSET_PX * 2;
+    let out_h = content_h + SNAPSHOT_INSET_PX * 2;
     let mut out = vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)];
-    let bg_px = [bg[0], bg[1], bg[2], 255];
+    let band_px = rgba(frame_style.band);
     for chunk in out.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&bg_px);
+        chunk.copy_from_slice(&band_px);
     }
+    let line_px = rgba(frame_style.line);
+    fill_rgba_rect(&mut out, out_w, 0, 0, out_w, FRAME_LINE_PX, line_px);
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        0,
+        out_h - FRAME_LINE_PX,
+        out_w,
+        out_h,
+        line_px,
+    );
+    fill_rgba_rect(&mut out, out_w, 0, 0, FRAME_LINE_PX, out_h, line_px);
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        out_w - FRAME_LINE_PX,
+        0,
+        out_w,
+        out_h,
+        line_px,
+    );
+    let inner_border = FRAME_LINE_PX + FRAME_BAND_PX;
+    let inner_right = out_w - inner_border;
+    let inner_bottom = out_h - inner_border;
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        inner_border,
+        inner_border,
+        inner_right,
+        inner_border + FRAME_LINE_PX,
+        line_px,
+    );
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        inner_border,
+        inner_bottom - FRAME_LINE_PX,
+        inner_right,
+        inner_bottom,
+        line_px,
+    );
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        inner_border,
+        inner_border,
+        inner_border + FRAME_LINE_PX,
+        inner_bottom,
+        line_px,
+    );
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        inner_right - FRAME_LINE_PX,
+        inner_border,
+        inner_right,
+        inner_bottom,
+        line_px,
+    );
+    let bg_px = rgba(frame_style.background);
+    fill_rgba_rect(
+        &mut out,
+        out_w,
+        FRAME_INSET_PX,
+        FRAME_INSET_PX,
+        out_w - FRAME_INSET_PX,
+        out_h - FRAME_INSET_PX,
+        bg_px,
+    );
     for y in min_y..=max_y {
         let src_start = (y * width + min_x) * 4;
-        let dst_start = ((y - min_y + CLIP_MARGIN_PX) * out_w + CLIP_MARGIN_PX) * 4;
+        let dst_start = ((y - min_y + SNAPSHOT_INSET_PX) * out_w + SNAPSHOT_INSET_PX) * 4;
         out[dst_start..dst_start + content_w * 4]
             .copy_from_slice(&pixels[src_start..src_start + content_w * 4]);
     }
@@ -563,14 +738,17 @@ fn fit_image_for_discord_with_limit(
 }
 
 impl StitchState {
-    fn new(target: &ClipTarget, report: &ClipReport, ppp: f32) -> Option<Self> {
+    fn new(
+        target: &ClipTarget,
+        report: &ClipReport,
+        ppp: f32,
+        image_size: [usize; 2],
+    ) -> Option<Self> {
         if !ppp.is_finite() || ppp <= 0.0 {
             return None;
         }
-        let viewport = PixelRect::from_points(report.viewport_rect, ppp)?;
-        if viewport.width == 0 || viewport.height == 0 {
-            return None;
-        }
+        let reported = PixelRect::from_points(report.viewport_rect, ppp)?;
+        let viewport = visible_viewport(reported, image_size)?;
 
         let (width_px, height_px) = if target.single_tile() {
             let w = match report.content_width {
@@ -633,21 +811,25 @@ impl StitchState {
             height_px,
             ppp,
             viewport_px: viewport,
+            shot_size: image_size,
             tiles,
             next_tile: 0,
             pixels: vec![0_u8; width_px.saturating_mul(height_px).saturating_mul(4)],
         })
     }
 
-    fn blit(&mut self, image: &ColorImage, report: &ClipReport) -> Result<(), &'static str> {
+    fn blit(&mut self, image: &ColorImage, requested_offset: Vec2) -> Result<(), &'static str> {
         let src_w = image.size[0];
         let src_h = image.size[1];
         let src_bytes = image.as_raw();
         if src_bytes.len() != src_w.saturating_mul(src_h).saturating_mul(4) {
             return Err("Image copy failed: unexpected screenshot layout");
         }
-        let dest_x = (report.applied_offset.x * self.ppp).round().max(0.0) as usize;
-        let dest_y = (report.applied_offset.y * self.ppp).round().max(0.0) as usize;
+        // The clip view is rendered with the requested offset. egui clamps its
+        // reported offset after laying out the content, so the screenshot is
+        // positioned by what we asked for, not by the clamped report.
+        let dest_x = (requested_offset.x * self.ppp).round().max(0.0) as usize;
+        let dest_y = (requested_offset.y * self.ppp).round().max(0.0) as usize;
         let vp = self.viewport_px;
         if vp.x >= src_w || vp.y >= src_h {
             return Err("Image copy failed: screenshot viewport is off-screen");
@@ -843,11 +1025,43 @@ pub fn rect_from_origin(x: f32, y: f32, w: f32, h: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::{
-        tile_offsets, ClipReport, ClipTarget, ColorImage, ImageClipController, PixelRect, Rect,
-        StitchState, Vec2,
+        tile_offsets, visible_viewport, ClipReport, ClipTarget, ColorImage, ImageClipController,
+        PixelRect, Rect, SnapshotFrameStyle, StitchState, Vec2,
     };
     use crate::panels::vault::{VaultSubTab, VaultTopTab};
     use eframe::egui::Color32;
+
+    #[test]
+    fn oversized_viewport_is_clipped_to_the_screenshot() {
+        let viewport = PixelRect {
+            x: 9,
+            y: 16,
+            width: 1060,
+            height: 950,
+        };
+        assert_eq!(visible_viewport(viewport, [1077, 1000]), Some(viewport));
+        assert_eq!(
+            visible_viewport(viewport, [898, 1000]),
+            Some(PixelRect {
+                x: 9,
+                y: 16,
+                width: 889,
+                height: 950,
+            })
+        );
+        assert_eq!(
+            visible_viewport(
+                PixelRect {
+                    x: 900,
+                    y: 16,
+                    width: 100,
+                    height: 50,
+                },
+                [898, 1000]
+            ),
+            None
+        );
+    }
 
     #[test]
     fn tiles_cover_the_full_scrollable_range() {
@@ -919,7 +1133,7 @@ mod tests {
             content_width: None,
             content_height: None,
         };
-        let mut stitch = StitchState::new(&target, &base_report, 1.0).unwrap();
+        let mut stitch = StitchState::new(&target, &base_report, 1.0, [200, 200]).unwrap();
         assert_eq!((stitch.width_px, stitch.height_px), (content_w, content_h));
         assert_eq!(stitch.tiles.len(), 3);
 
@@ -927,7 +1141,7 @@ mod tests {
             let mut report = base_report;
             report.applied_offset = tile.offset_points;
             let shot = synthetic_screenshot(&report, content_w, content_h);
-            stitch.blit(&shot, &report).unwrap();
+            stitch.blit(&shot, tile.offset_points).unwrap();
         }
 
         for y in 0..content_h {
@@ -936,6 +1150,89 @@ mod tests {
                 assert_eq!(stitch.pixels[idx], (x % 256) as u8, "x={x} y={y}");
                 assert_eq!(stitch.pixels[idx + 1], (y % 256) as u8, "x={x} y={y}");
                 assert_eq!(stitch.pixels[idx + 3], 255, "x={x} y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn requested_tile_offset_covers_the_trimmed_width() {
+        let target = ClipTarget::CharacterStats { char_id: 0 };
+        let base_report = ClipReport {
+            viewport_rect: Rect::from_min_size(
+                eframe::egui::pos2(10.0, 20.0),
+                Vec2::new(60.0, 40.0),
+            ),
+            viewport_size: Vec2::new(60.0, 40.0),
+            content_size: Vec2::new(100.0, 40.0),
+            applied_offset: Vec2::ZERO,
+            content_width: Some(100.0),
+            content_height: None,
+        };
+        let mut stitch = StitchState::new(&target, &base_report, 1.0, [78, 68]).unwrap();
+        assert_eq!(stitch.width_px, 100 + super::TRIM_RIGHT_PAD_PX);
+        assert_eq!(stitch.tiles.len(), 2);
+        for tile in stitch.tiles.clone() {
+            let mut report = base_report;
+            report.applied_offset = tile.offset_points;
+            let shot = synthetic_screenshot(&report, 100, 40);
+            stitch.blit(&shot, tile.offset_points).unwrap();
+        }
+        for y in 0..40 {
+            for x in 0..100 {
+                let idx = (y * stitch.width_px + x) * 4;
+                assert_eq!(stitch.pixels[idx], (x % 256) as u8, "x={x} y={y}");
+                assert_eq!(stitch.pixels[idx + 3], 255, "x={x} y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn captured_content_covers_width_when_viewport_is_wider_than_window() {
+        let target = ClipTarget::CharacterStats { char_id: 0 };
+        let report = ClipReport {
+            viewport_rect: Rect::from_min_size(
+                eframe::egui::pos2(0.0, 0.0),
+                Vec2::new(120.0, 40.0),
+            ),
+            viewport_size: Vec2::new(120.0, 40.0),
+            content_size: Vec2::new(120.0, 40.0),
+            applied_offset: Vec2::ZERO,
+            content_width: Some(120.0),
+            content_height: None,
+        };
+        let image_size = [80, 40];
+        let mut stitch = StitchState::new(&target, &report, 1.0, image_size).unwrap();
+        assert_eq!(stitch.viewport_px.width, 80);
+        assert_eq!(stitch.width_px, 120 + super::TRIM_RIGHT_PAD_PX);
+        assert_eq!(stitch.tiles.len(), 2);
+
+        for tile in stitch.tiles.clone() {
+            let base_x = tile.offset_points.x.round() as usize;
+            let mut pixels = vec![Color32::from_rgb(10, 20, 30); image_size[0] * image_size[1]];
+            for y in 0..image_size[1] {
+                for x in 0..image_size[0] {
+                    let cx = base_x + x;
+                    if cx < 120 {
+                        pixels[y * image_size[0] + x] = Color32::from_rgba_unmultiplied(
+                            (cx % 256) as u8,
+                            (y % 256) as u8,
+                            77,
+                            255,
+                        );
+                    }
+                }
+            }
+            let shot = ColorImage::new(image_size, pixels);
+            stitch.blit(&shot, tile.offset_points).unwrap();
+        }
+
+        for y in 0..40 {
+            for x in 0..stitch.width_px {
+                let idx = (y * stitch.width_px + x) * 4;
+                assert_eq!(stitch.pixels[idx + 3], 255, "x={x} y={y}");
+                if x < 120 {
+                    assert_eq!(stitch.pixels[idx], (x % 256) as u8, "x={x} y={y}");
+                }
             }
         }
     }
@@ -951,7 +1248,7 @@ mod tests {
             content_width: None,
             content_height: None,
         };
-        let stitch = StitchState::new(&target, &report, 1.0).unwrap();
+        let stitch = StitchState::new(&target, &report, 1.0, [200, 200]).unwrap();
         assert_eq!((stitch.width_px, stitch.height_px), (80, 40));
         assert_eq!(stitch.tiles.len(), 1);
     }
@@ -973,13 +1270,13 @@ mod tests {
             content_width: Some(40.0),
             content_height: None,
         };
-        let mut stitch = StitchState::new(&target, &report, 1.0).unwrap();
+        let mut stitch = StitchState::new(&target, &report, 1.0, [108, 108]).unwrap();
         assert_eq!(
             (stitch.width_px, stitch.height_px),
             (40 + super::TRIM_RIGHT_PAD_PX, 80)
         );
         let shot = synthetic_screenshot(&report, 40, 80);
-        stitch.blit(&shot, &report).unwrap();
+        stitch.blit(&shot, Vec2::ZERO).unwrap();
         for y in 0..stitch.height_px {
             for x in 0..stitch.width_px {
                 let idx = (y * stitch.width_px + x) * 4;
@@ -995,6 +1292,11 @@ mod tests {
     #[test]
     fn margins_are_uniform_and_full_width_rules_are_ignored() {
         let bg = Color32::from_rgb(25, 23, 36);
+        let style = SnapshotFrameStyle {
+            background: bg,
+            band: super::darken_color(bg, 0.55),
+            line: Color32::from_rgb(64, 61, 82),
+        };
         let (w, h) = (60usize, 50usize);
         let mut pixels = Vec::with_capacity(w * h * 4);
         for _ in 0..w * h {
@@ -1012,15 +1314,39 @@ mod tests {
         for x in 0..w {
             set(&mut pixels, x, 40, [100, 100, 100, 255]);
         }
-        let (nw, nh, out) = super::normalize_clip_margins(w, h, pixels, bg);
-        assert_eq!(nw, (24 - 4 + 1) + super::CLIP_MARGIN_PX * 2);
-        assert_eq!(nh, (30 - 5 + 1) + super::CLIP_MARGIN_PX * 2);
-        assert_eq!(&out[0..4], &[25, 23, 36, 255]);
-        let margin = super::CLIP_MARGIN_PX;
-        let first = (margin * nw + margin) * 4;
+        let (nw, nh, out) = super::normalize_clip_margins(w, h, pixels, style);
+        let content_w = 24 - 4 + 1;
+        let content_h = 30 - 5 + 1;
+        assert_eq!(nw, content_w + super::SNAPSHOT_INSET_PX * 2);
+        assert_eq!(nh, content_h + super::SNAPSHOT_INSET_PX * 2);
+        assert_eq!(&out[0..4], &[64, 61, 82, 255]);
+        let band = super::rgba(style.band);
+        let band_i = (nw + 1) * 4;
+        assert_eq!(&out[band_i..band_i + 4], &band);
+        let background = super::rgba(bg);
+        let background_i = (super::FRAME_INSET_PX * nw + super::FRAME_INSET_PX) * 4;
+        assert_eq!(&out[background_i..background_i + 4], &background);
+        let inset = super::SNAPSHOT_INSET_PX;
+        let first = (inset * nw + inset) * 4;
         assert_eq!(&out[first..first + 3], &[200, 100, 50]);
-        let last = ((nh - margin - 1) * nw + (nw - margin - 1)) * 4;
+        let last = ((nh - inset - 1) * nw + (nw - inset - 1)) * 4;
         assert_eq!(&out[last..last + 3], &[200, 100, 50]);
+        assert!(style.band.r() < bg.r());
+        assert!(style.band.g() < bg.g());
+        assert!(style.band.b() < bg.b());
+    }
+
+    #[test]
+    fn snapshot_frame_uses_darker_theme_background() {
+        let mut visuals = eframe::egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(46, 52, 64);
+        visuals.window_stroke.color = Color32::from_rgb(76, 86, 106);
+        let style = SnapshotFrameStyle::from_visuals(&visuals);
+        assert_eq!(style.background, visuals.panel_fill);
+        assert_eq!(style.line, visuals.window_stroke.color);
+        assert!(style.band.r() < style.background.r());
+        assert!(style.band.g() < style.background.g());
+        assert!(style.band.b() < style.background.b());
     }
 
     #[test]

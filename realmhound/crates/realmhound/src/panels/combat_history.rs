@@ -4739,6 +4739,7 @@ impl CombatHistoryPanel {
         const DARK_YELLOW: Color32 = Color32::from_rgb(0xab, 0x83, 0x00);
         const DARK_BG: Color32 = Color32::from_rgb(0x0b, 0x0a, 0x10);
 
+        const LEFT_PAD: f32 = 1.0;
         const PORTAL: f32 = 40.0;
         const GAP: f32 = 10.0;
         const BAR_WIDTH: f32 = 360.0;
@@ -4749,22 +4750,25 @@ impl CombatHistoryPanel {
 
         // The diamond overhangs the bar's right end, so reserve half of it.
         let bar_inset = PORTAL + GAP;
-        let total_w = bar_inset + BAR_WIDTH + DIAMOND * 0.5;
+        let total_w = LEFT_PAD + bar_inset + BAR_WIDTH + DIAMOND * 0.5;
         let row_h = DIAMOND;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
         let painter = ui.painter().clone();
+        let content_left = rect.left() + LEFT_PAD;
 
-        // Location portal on the far left, vertically centered.
+        // Location portal on the far left, vertically centered. The baked 1px
+        // outline extends 1px past the 40x40 sprite rect, so keep it inside the
+        // allocated rect; clip captures crop at the scroll viewport's left edge.
         if portal_id != 0 {
             let p_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + PORTAL * 0.5, rect.center().y),
+                egui::pos2(content_left + PORTAL * 0.5, rect.center().y),
                 egui::vec2(PORTAL, PORTAL),
             );
             sprite_renderer.draw_outlined_sprite_in_rect(ui, portal_id, p_rect);
         }
 
         // Fixed-width bar, vertically centered in the row.
-        let bar_left = rect.left() + bar_inset;
+        let bar_left = content_left + bar_inset;
         let bar_rect = egui::Rect::from_min_size(
             egui::pos2(bar_left, rect.center().y - BAR_HEIGHT * 0.5),
             egui::vec2(BAR_WIDTH, BAR_HEIGHT),
@@ -4854,7 +4858,7 @@ impl CombatHistoryPanel {
              scaling); once real damage lands the pool is frozen."
         });
 
-        bar_inset
+        LEFT_PAD + bar_inset
     }
 
     /// Render the participant DPS table for a set of rows.

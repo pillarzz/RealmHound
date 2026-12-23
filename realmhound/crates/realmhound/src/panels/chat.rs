@@ -4,7 +4,9 @@ use crate::ui_ext::HoverTooltipExt;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, TextFormat, Ui};
-use realmhound_core::assets::{get_asset_manager, JOTUNN_BOSS_ID};
+use realmhound_core::assets::{
+    get_asset_manager, JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -267,11 +269,14 @@ impl ChatMessage {
 
         // Parse boss spawn JSON first (needed to filter Oryx messages)
         let (mut text, mut boss_id) = Self::parse_boss_spawn_text(&packet.text);
-        let is_jotunn = chat_type == ChatType::Announcement
-            && Self::is_jotunn_announcement(&packet.name, &packet.text);
-        if is_jotunn && boss_id.is_none() {
-            boss_id = Some(JOTUNN_BOSS_ID);
-            text = "Jotunn".to_string();
+        let special_boss = (chat_type == ChatType::Announcement)
+            .then(|| Self::special_announcement_boss(&packet.name, &packet.text))
+            .flatten();
+        if let Some((id, name)) = special_boss {
+            if boss_id.is_none() {
+                boss_id = Some(id);
+                text = name.to_string();
+            }
         }
 
         // Filter announcements - only keep Oryx the Mad God, Mysterious Crystal,
@@ -281,8 +286,9 @@ impl ChatMessage {
             let is_crystal = packet.name.contains("Mysterious Crystal");
             let is_calbrik = packet.name.contains("Commander Calbrik");
             let is_herman = packet.name.contains("Herman the Rodent Hunter");
+            let is_special = special_boss.is_some();
 
-            if !is_oryx && !is_crystal && !is_calbrik && !is_herman && !is_jotunn {
+            if !is_oryx && !is_crystal && !is_calbrik && !is_herman && !is_special {
                 return None;
             }
 
@@ -441,9 +447,9 @@ impl ChatMessage {
         matches!(key, "AI_Alien_Taunt")
     }
 
-    /// Jotunn announces his Runic Tundra spawn as an enemy chat line rather than
-    /// an Oryx stringlist announcement.
-    fn is_jotunn_announcement(name: &str, text: &str) -> bool {
+    /// Seasonal realm bosses that announce their spawn as enemy chat lines
+    /// rather than Oryx stringlist announcements.
+    fn special_announcement_boss(name: &str, text: &str) -> Option<(i32, &'static str)> {
         let sender = name
             .split(',')
             .next()
@@ -452,11 +458,26 @@ impl ChatMessage {
             .trim_start_matches('#')
             .trim()
             .to_lowercase();
-        if !(sender.contains("jotunn") || sender.contains("jötunn")) {
-            return false;
-        }
         let body = text.to_lowercase();
-        body.contains("come face me") && body.contains("runic tundra")
+        if (sender.contains("jotunn") || sender.contains("jötunn"))
+            && body.contains("come face me")
+            && body.contains("runic tundra")
+        {
+            return Some((JOTUNN_BOSS_ID, "Jotunn"));
+        }
+        if sender.contains("snowy")
+            && sender.contains("frost god")
+            && body.contains("come see the snowman")
+        {
+            return Some((SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"));
+        }
+        if sender.contains("jack frost")
+            && body.contains("given life to a soul")
+            && body.contains("neither jolly nor happy")
+        {
+            return Some((JACK_FROST_BOSS_ID, "Jack Frost"));
+        }
+        None
     }
 
     /// Detect an Alien Invasion wave from Commander Calbrik's taunt text.
@@ -2367,6 +2388,72 @@ mod tests {
         let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
         assert_eq!(msg.boss_id, None);
         assert_eq!(msg.text, "You fight well, mortal.");
+    }
+
+    #[test]
+    fn snowy_spawn_announcement_resolves_to_boss_call() {
+        for (name, object_id) in [
+            ("#Snowy The Frost God", 100),
+            ("Snowy The Frost God,a1b2", -1),
+            ("Snowy The Frost God", -1),
+        ] {
+            let mut packet = make_packet(name, "", "Come see the Snowman!");
+            packet.object_id = object_id;
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+            assert_eq!(msg.boss_id, Some(SNOWY_FROST_GOD_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Snowy The Frost God", "{name}");
+        }
+    }
+
+    #[test]
+    fn snowy_spawn_announcement_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet("Snowy The Frost God", "", "Come see the Snowman!");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "Come see the Snowman!");
+    }
+
+    #[test]
+    fn jack_frost_spawn_announcement_resolves_to_boss_call() {
+        let spawn = "Brrrrr! You've given life to a soul that is neither jolly nor happy!";
+        for (name, object_id) in [
+            ("#Jack Frost", 100),
+            ("Jack Frost,a1b2", -1),
+            ("Jack Frost", -1),
+        ] {
+            let mut packet = make_packet(name, "", spawn);
+            packet.object_id = object_id;
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+            assert_eq!(msg.boss_id, Some(JACK_FROST_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Jack Frost", "{name}");
+        }
+    }
+
+    #[test]
+    fn jack_frost_combat_taunt_is_not_a_spawn_call() {
+        let packet = make_packet(
+            "#Jack Frost",
+            "",
+            "Your dreams of a White Oryxmas shall only be nightmares!",
+        );
+        assert!(ChatMessage::from_text_packet(&packet).is_none());
+    }
+
+    #[test]
+    fn jack_frost_spawn_announcement_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet(
+            "Jack Frost",
+            "",
+            "Brrrrr! You've given life to a soul that is neither jolly nor happy!",
+        );
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
     }
 
     #[test]

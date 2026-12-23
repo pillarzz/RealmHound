@@ -5924,7 +5924,7 @@ impl RealmHoundApp {
         }
     }
 
-    /// General sound sub-tab: master volume and dungeon alerts.
+    /// General sound sub-tab: master volume, social/custom alerts, and key pops.
     fn render_sound_general(
         &mut self,
         ui: &mut egui::Ui,
@@ -6303,35 +6303,6 @@ impl RealmHoundApp {
                     );
                 }
             });
-        });
-
-        ui.add_space(12.0);
-
-        // Dungeon alerts section
-        let dangerous_mods_tip = format!(
-            "Plays a warning sound when entering a dungeon with a dangerous \
-             (red-outline) modifier:\n{}",
-            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
-        );
-        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon Alerts", |ui| {
-            egui::Grid::new("dungeon_alerts_grid")
-                .num_columns(5)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.dimitus_dungeon, "Dimitus mod")
-                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::DimitusAlert, current_settings);
-                    ui.end_row();
-
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.bad_mod_warning, "Dangerous mods")
-                        .hover_tip(dangerous_mods_tip.as_str())
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::BadModWarning, current_settings);
-                    ui.end_row();
-                });
         });
 
         ui.add_space(12.0);
@@ -7064,7 +7035,7 @@ impl RealmHoundApp {
         changed
     }
 
-    /// Render the Dungeons notification sound sub-tab (chat pings + FOV portals).
+    /// Render the Dungeons sub-tab: ping/portal notifications and dungeon mod alerts.
     fn render_dungeon_sounds(
         &mut self,
         ui: &mut egui::Ui,
@@ -7087,7 +7058,7 @@ impl RealmHoundApp {
         let label_w = Self::dungeon_label_col_width(ui, &catalog);
         let mut changed = false;
 
-        shadcn.card(ui, "snd_dungeons", "Dungeons", |ui| {
+        shadcn.card(ui, "snd_dungeons", "Dungeon pings and portals", |ui| {
             let section = &mut current.dungeons;
 
             ui.horizontal(|ui| {
@@ -7315,6 +7286,44 @@ impl RealmHoundApp {
                     changed = true;
                 }
             }
+        });
+
+        ui.add_space(12.0);
+
+        let dangerous_mods_tip = format!(
+            "Plays a warning sound when entering a dungeon with a dangerous \
+             (red-outline) modifier:\n{}",
+            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
+        );
+        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon mods", |ui| {
+            egui::Grid::new("dungeon_alerts_grid")
+                .num_columns(5)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    changed |= shadcn
+                        .switch(ui, &mut current.dimitus_dungeon, "Dimitus mod")
+                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::DimitusAlert,
+                        current,
+                    );
+                    ui.end_row();
+
+                    changed |= shadcn
+                        .switch(ui, &mut current.bad_mod_warning, "Dangerous mods")
+                        .hover_tip(dangerous_mods_tip.as_str())
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::BadModWarning,
+                        current,
+                    );
+                    ui.end_row();
+                });
         });
 
         changed

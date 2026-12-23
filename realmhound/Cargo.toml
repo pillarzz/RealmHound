@@ -22,7 +22,7 @@ eframe = "0.33"
 egui = "0.33"
 
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 
 # Logging

@@ -3,6 +3,7 @@
 use crate::api::character::{parse_enchant_slots, EnchantSlots};
 use crate::protocol::VaultContentPacket;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Helper for serde `skip_serializing_if`.
@@ -594,9 +595,9 @@ impl ParsedEnchants {
 #[serde(default)]
 pub struct LiveVaultData {
     /// Regular vault storage
-    pub regular: LiveVaultStorage,
+    pub regular: Arc<LiveVaultStorage>,
     /// Seasonal vault storage
-    pub seasonal: LiveVaultStorage,
+    pub seasonal: Arc<LiveVaultStorage>,
 }
 
 impl LiveVaultData {
@@ -613,11 +614,11 @@ impl LiveVaultData {
         }
     }
 
-    /// Get mutable storage for a specific vault type.
+    /// Get mutable storage for a specific vault type (copy-on-write).
     pub fn get_mut(&mut self, vault_type: VaultType) -> &mut LiveVaultStorage {
         match vault_type {
-            VaultType::Regular => &mut self.regular,
-            VaultType::Seasonal => &mut self.seasonal,
+            VaultType::Regular => Arc::make_mut(&mut self.regular),
+            VaultType::Seasonal => Arc::make_mut(&mut self.seasonal),
         }
     }
 
@@ -714,8 +715,12 @@ mod tests {
     #[test]
     fn test_vault_type() {
         let mut data = LiveVaultData::new();
-        data.regular.vault_items.push(LiveVaultItem::new(1));
-        data.seasonal.vault_items.push(LiveVaultItem::new(2));
+        data.get_mut(VaultType::Regular)
+            .vault_items
+            .push(LiveVaultItem::new(1));
+        data.get_mut(VaultType::Seasonal)
+            .vault_items
+            .push(LiveVaultItem::new(2));
 
         assert_eq!(data.get(VaultType::Regular).vault_items[0].item_id, 1);
         assert_eq!(data.get(VaultType::Seasonal).vault_items[0].item_id, 2);
@@ -724,12 +729,15 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip() {
         let mut data = LiveVaultData::new();
-        data.regular.vault_items.push(LiveVaultItem::new(100));
-        data.regular
+        let regular = data.get_mut(VaultType::Regular);
+        regular.vault_items.push(LiveVaultItem::new(100));
+        regular
             .vault_items
             .push(LiveVaultItem::with_enchants(200, vec![1, 2, 3]));
-        data.regular.last_updated = Some(SystemTime::now());
-        data.seasonal.gift_items.push(LiveVaultItem::new(300));
+        regular.last_updated = Some(SystemTime::now());
+        data.get_mut(VaultType::Seasonal)
+            .gift_items
+            .push(LiveVaultItem::new(300));
 
         // Serialize to JSON
         let json = serde_json::to_string(&data).unwrap();
@@ -839,7 +847,7 @@ mod tests {
     #[test]
     fn vault_item_serialization_keeps_slot_markers() {
         let mut data = LiveVaultData::new();
-        data.regular
+        data.get_mut(VaultType::Regular)
             .vault_items
             .push(LiveVaultItem::with_enchant_slots(
                 1228,

@@ -770,7 +770,10 @@ impl TcpReassembler {
             tracing::debug!("[CAPTURE] Connection closing: {}", key);
             self.connections.remove(&key);
             self.ignored_connections.remove(&key);
-            self.recently_closed.insert(key, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            self.recently_closed
+                .retain(|_, closed_at| now.saturating_duration_since(*closed_at).as_secs() < 5);
+            self.recently_closed.insert(key, now);
             self.refresh_sync_state();
             return Vec::new();
         }

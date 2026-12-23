@@ -194,15 +194,7 @@ const LOCAL_SUMMON_MAX_AGE_MS: i64 = 60_000;
 /// mechanics damage the boss when they despawn.
 fn is_boss_damaging_mechanic(object_type: i32) -> bool {
     matches!(object_type, 0x0786 | 0x0796)
-        || get_asset_manager()
-            .object_name(object_type)
-            .map(|name| {
-                let lower = name.to_lowercase();
-                ["barrel", "cannon", "gunpowder"]
-                    .iter()
-                    .any(|key| lower.contains(key))
-            })
-            .unwrap_or(false)
+        || get_asset_manager().is_boss_damaging_mechanic(object_type)
 }
 
 /// The object type a mechanic's row is named and drawn by.
@@ -403,8 +395,10 @@ struct IdentitySnapshot {
 /// Apply a non-empty identity snapshot onto a participant accumulator (each field
 /// only overwrites when the snapshot carries a resolved value).
 fn apply_identity_snapshot(accum: &mut ParticipantAccum, snap: &IdentitySnapshot) {
-    if snap.name.is_some() {
-        accum.last_name = snap.name.clone();
+    if let Some(name) = snap.name.as_deref() {
+        if accum.last_name.as_deref() != Some(name) {
+            accum.last_name = Some(name.to_string());
+        }
     }
     if snap.object_type != 0 {
         accum.last_object_type = snap.object_type;
@@ -510,6 +504,8 @@ struct TrackedObject {
     /// Pet ability type ids (StatType::Pet{First,Second,Third}AbilityType);
     /// 0 in unused slots.
     pet_abilities: [i32; 3],
+    /// Memoized `is_boss()` result keyed by `(assets_loaded, object_type, max_hp)`.
+    is_boss_cache: Option<(bool, i32, i32, bool)>,
 }
 
 impl Default for TrackedObject {
@@ -551,6 +547,7 @@ impl Default for TrackedObject {
             is_pet: false,
             pet_type: 0,
             pet_abilities: [0; 3],
+            is_boss_cache: None,
         }
     }
 }
@@ -588,6 +585,21 @@ impl TrackedObject {
     /// which damage dealt is "wasted" and risks his Silence counter.
     fn is_o3_guarding(&self) -> bool {
         self.object_type == O3_BOSS_TYPE && O3_GUARD_ANIM.contains(&self.animation)
+    }
+
+    fn is_boss_cached(&mut self) -> bool {
+        let loaded = get_asset_manager().is_loaded();
+        if let Some((cached_loaded, cached_type, cached_hp, result)) = self.is_boss_cache {
+            if cached_loaded == loaded
+                && cached_type == self.object_type
+                && cached_hp == self.max_hp
+            {
+                return result;
+            }
+        }
+        let result = self.is_boss();
+        self.is_boss_cache = Some((loaded, self.object_type, self.max_hp, result));
+        result
     }
 
     fn is_boss(&self) -> bool {
@@ -658,7 +670,7 @@ impl TrackedObject {
 /// A local shot awaiting its `EnemyHit` confirmation, keyed by bullet id. The
 /// base (pre-defense) damage is rolled at shoot time; defense is applied per hit
 /// against the target's live stats (a piercing bullet may hit several targets).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PendingShot {
     base_damage: i32,
     armor_piercing: bool,
@@ -671,7 +683,7 @@ struct PendingShot {
     /// and a loot-bonus weapon equipped for the last moments of a fight would
     /// otherwise collect every shot still in the air (the loot swapout then reads
     /// as the main damage weapon).
-    shot_gear: ([i32; 4], [Vec<u16>; 4]),
+    shot_gear: LoadoutKey,
     /// When this shot was fired (epoch millis), used to test membership in a
     /// Lethal Strike window at hit time (hits arrive after the window is known).
     shot_time: i64,
@@ -727,6 +739,14 @@ struct WeaponIdentity {
 }
 
 impl WeaponIdentity {
+    const fn empty() -> Self {
+        Self {
+            item_id: -1,
+            enchants: [0; 4],
+            len: 0,
+        }
+    }
+
     fn new(item_id: i32, enchants: &[u16]) -> Self {
         let mut packed = [0u16; 4];
         let len = enchants.len().min(packed.len());
@@ -744,6 +764,54 @@ impl WeaponIdentity {
 
     fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// Fixed-size `Copy` representation of a 4-slot loadout (weapon, ability, armor, ring)
+/// with up to 4 enchant IDs per slot (RotMG's protocol cap). Keeps per-hit
+/// `damage_by_equipment` lookups and `PendingShot` allocation-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LoadoutKey([WeaponIdentity; 4]);
+
+impl Default for LoadoutKey {
+    fn default() -> Self {
+        Self([WeaponIdentity::empty(); 4])
+    }
+}
+
+impl LoadoutKey {
+    fn from_gear(equipment: [i32; 4], enchants: &[Vec<u16>; 4]) -> Self {
+        Self([
+            WeaponIdentity::new(equipment[0], &enchants[0]),
+            WeaponIdentity::new(equipment[1], &enchants[1]),
+            WeaponIdentity::new(equipment[2], &enchants[2]),
+            WeaponIdentity::new(equipment[3], &enchants[3]),
+        ])
+    }
+
+    fn weapon(self) -> WeaponIdentity {
+        self.0[WEAPON_SLOT]
+    }
+
+    fn has_any_item(self) -> bool {
+        self.0.iter().any(|w| w.item_id != -1)
+    }
+
+    fn to_gear(self) -> ([i32; 4], [Vec<u16>; 4]) {
+        (
+            [
+                self.0[0].item_id,
+                self.0[1].item_id,
+                self.0[2].item_id,
+                self.0[3].item_id,
+            ],
+            [
+                self.0[0].as_slice().to_vec(),
+                self.0[1].as_slice().to_vec(),
+                self.0[2].as_slice().to_vec(),
+                self.0[3].as_slice().to_vec(),
+            ],
+        )
     }
 }
 
@@ -788,7 +856,7 @@ struct ParticipantAccum {
     /// worn at the moment of each hit. Used to surface the gear the player did
     /// the most damage with -- and its matching enchants -- rather than whatever
     /// they happened to have equipped when the boss died.
-    damage_by_equipment: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)>,
+    damage_by_equipment: HashMap<LoadoutKey, (i64, u64)>,
     /// Damage + hits fired from a specific firing pattern, keyed by
     /// `(weapon identity, reported projectile id, enchant that supplied it)`.
     /// Always a subset of `damage_by_equipment`, so the weapon row keeps the
@@ -1730,6 +1798,14 @@ pub struct CombatTracker {
     /// each of the run's bosses is labelled from its own evidence. Reset on map
     /// change.
     shatters_hm_named: HashSet<i32>,
+    /// Currently spawned player-class object positions `(x, y)` (kept in sync
+    /// with `objects` on spawn, status update, type reuse, removal, map change,
+    /// and disconnect) so pet proximity voting scans a compact L1-resident map
+    /// with zero secondary `objects.get()` lookups.
+    active_player_pos: HashMap<i32, (f32, f32)>,
+    /// Cached activation-spawned summon creature IDs for the local player's
+    /// equipment: `(assets_loaded, equipment, creature_types)`.
+    cached_summon_loadout: Option<(bool, [i32; 4], Vec<i32>)>,
 }
 
 impl Default for CombatTracker {
@@ -1811,6 +1887,8 @@ impl CombatTracker {
             shatters_hm_late: false,
             shatters_bridge_engaged: false,
             shatters_hm_named: HashSet::new(),
+            active_player_pos: HashMap::new(),
+            cached_summon_loadout: None,
         }
     }
 
@@ -2088,6 +2166,8 @@ impl CombatTracker {
         self.shatters_hm_late = false;
         self.shatters_bridge_engaged = false;
         self.shatters_hm_named.clear();
+        self.active_player_pos.clear();
+        self.cached_summon_loadout = None;
         finished
     }
 
@@ -2142,6 +2222,8 @@ impl CombatTracker {
         self.shatters_hm_late = false;
         self.shatters_bridge_engaged = false;
         self.shatters_hm_named.clear();
+        self.active_player_pos.clear();
+        self.cached_summon_loadout = None;
         finished
     }
 
@@ -2195,6 +2277,10 @@ impl CombatTracker {
         // teammate who later despawns still counts as "another player present".
         if class_ids::is_player_class(object_type) {
             self.seen_player_ids.insert(object_id);
+            self.active_player_pos
+                .insert(object_id, (status.pos.x, status.pos.y));
+        } else {
+            self.active_player_pos.remove(&object_id);
         }
         // Reset pet state: a recycled object ID must not inherit a prior pet.
         entry.is_pet = false;
@@ -2295,17 +2381,32 @@ impl CombatTracker {
         if object_id == self.local_object_id {
             return;
         }
-        let declared = self
-            .activation_spawned_summons_of_local_loadout()
-            .into_iter()
-            .any(|(creature, _)| creature == object_type);
-        if !declared {
-            return;
-        }
         let Some(local) = self.objects.get(&self.local_object_id) else {
             return;
         };
-        let (dx, dy) = (x - local.last_x, y - local.last_y);
+        let local_equipment = local.equipment;
+        let (lx, ly) = (local.last_x, local.last_y);
+        let assets_loaded = get_asset_manager().is_loaded();
+        let needs_rebuild = match &self.cached_summon_loadout {
+            Some((loaded, eq, _)) => *loaded != assets_loaded || *eq != local_equipment,
+            None => true,
+        };
+        if needs_rebuild {
+            let creatures: Vec<i32> = self
+                .activation_spawned_summons_of_local_loadout()
+                .into_iter()
+                .map(|(creature, _)| creature)
+                .collect();
+            self.cached_summon_loadout = Some((assets_loaded, local_equipment, creatures));
+        }
+        let declared = self
+            .cached_summon_loadout
+            .as_ref()
+            .is_some_and(|(_, _, creatures)| creatures.contains(&object_type));
+        if !declared {
+            return;
+        }
+        let (dx, dy) = (x - lx, y - ly);
         if dx * dx + dy * dy > PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST {
             return;
         }
@@ -2433,7 +2534,7 @@ impl CombatTracker {
         } else {
             0
         };
-        let (new_hp, obj_type, obj_max_hp, previous_hp, previous_max_hp) = {
+        let (new_hp, obj_type, obj_max_hp, previous_hp, previous_max_hp, is_pet) = {
             let entry = self.objects.entry(object_id).or_default();
             let previous_hp = entry.hp as i64;
             let previous_max_hp = entry.max_hp;
@@ -2444,6 +2545,7 @@ impl CombatTracker {
                 entry.max_hp,
                 previous_hp,
                 previous_max_hp,
+                entry.is_pet,
             )
         };
         // Diff the local player's boost-relevant stats against the snapshot taken
@@ -2485,13 +2587,11 @@ impl CombatTracker {
                 self.open_lethal_strike_window(time_ms);
             }
         }
+        if let Some(pos) = self.active_player_pos.get_mut(&object_id) {
+            *pos = (status.pos.x, status.pos.y);
+        }
         // A pet's per-tick position feeds owner-proximity voting.
-        if self
-            .objects
-            .get(&object_id)
-            .map(|o| o.is_pet)
-            .unwrap_or(false)
-        {
+        if is_pet {
             self.record_pet_observation(object_id);
         }
         // A tracked summoned creature keeps its last-seen position and time, which
@@ -2966,6 +3066,7 @@ impl CombatTracker {
         self.local_summons.remove(&object_id);
         self.pending_summon_shots
             .retain(|&(owner, _), _| owner != object_id);
+        self.active_player_pos.remove(&object_id);
         let last = self.objects.remove(&object_id);
         // Remember what left the world, when it is the kind of object that damages the
         // boss *for* the player (see [`is_boss_damaging_mechanic`]). Everything else is
@@ -3181,21 +3282,6 @@ impl CombatTracker {
             .get(&target_id)
             .map(|o| o.is_o3_guarding())
             .unwrap_or(false);
-        let (name, object_type, equipment, enchants, skin_id, tex1, tex2) = self
-            .objects
-            .get(&attacker_id)
-            .map(|o| {
-                (
-                    o.name.clone(),
-                    o.object_type,
-                    o.equipment,
-                    o.equipment_enchants.clone(),
-                    o.skin_id,
-                    o.tex1,
-                    o.tex2,
-                )
-            })
-            .unwrap_or((None, 0, [-1; 4], Default::default(), 0, 0, 0));
         // Boss uptime also accrues from other players' damage, so a fight the
         // local player is only watching still records a meaningful denominator.
         let vulnerable = if is_boss {
@@ -3214,8 +3300,11 @@ impl CombatTracker {
                 .map(|f| f.destination)
                 .expect("fight ensured"),
         };
+        if let Some(aux) = aux {
+            self.ensure_aux_fight(aux, time_ms);
+        }
         let fight = match aux {
-            Some(aux) => self.ensure_aux_fight(aux, time_ms),
+            Some(aux) => self.aux_fights.get_mut(aux.category).expect("aux ensured"),
             None => self.fights.get_mut(&target_id).expect("fight ensured"),
         };
         fight.account_uptime(time_ms, vulnerable);
@@ -3231,21 +3320,28 @@ impl CombatTracker {
             accum.guarded_hits += 1;
         }
         accum.is_local = is_local;
-        if name.is_some() {
-            accum.last_name = name;
-        }
-        if object_type != 0 {
-            accum.last_object_type = object_type;
-        }
-        if skin_id != 0 {
-            accum.last_skin_id = skin_id;
-        }
-        if tex1 != 0 {
-            accum.last_tex1 = tex1;
-        }
-        if tex2 != 0 {
-            accum.last_tex2 = tex2;
-        }
+        let loadout = if let Some(o) = self.objects.get(&attacker_id) {
+            if let Some(name) = o.name.as_deref() {
+                if accum.last_name.as_deref() != Some(name) {
+                    accum.last_name = Some(name.to_string());
+                }
+            }
+            if o.object_type != 0 {
+                accum.last_object_type = o.object_type;
+            }
+            if o.skin_id != 0 {
+                accum.last_skin_id = o.skin_id;
+            }
+            if o.tex1 != 0 {
+                accum.last_tex1 = o.tex1;
+            }
+            if o.tex2 != 0 {
+                accum.last_tex2 = o.tex2;
+            }
+            LoadoutKey::from_gear(o.equipment, &o.equipment_enchants)
+        } else {
+            LoadoutKey::default()
+        };
         if is_local {
             // A local damage packet is the server reporting damage it attributes to
             // the local player -- the only local damage that is packet-borne, since
@@ -3263,10 +3359,7 @@ impl CombatTracker {
                 removal: self.object_removal_near(target_id, time_ms),
             });
         } else {
-            let bucket = accum
-                .damage_by_equipment
-                .entry((equipment, enchants))
-                .or_default();
+            let bucket = accum.damage_by_equipment.entry(loadout).or_default();
             bucket.0 += amount;
             bucket.1 += 1;
         }
@@ -4413,17 +4506,16 @@ impl CombatTracker {
             damage::roll_base_damage(&mut self.rng, min, max, min_mult, max_mult, slot, &atk);
         // The gear this shot is credited to, snapshotted now: the hit may arrive
         // after a swap (see `PendingShot::shot_gear`).
-        let mut shot_gear = (local_equipment, local_enchants);
+        let mut shot_gear = LoadoutKey::from_gear(local_equipment, &local_enchants);
         if ability_item.is_some() {
             // The firing item is the ability, not a weapon, so the weapon slot
             // keeps the gear actually worn: overwriting it here is what turned an
             // ability's shots into a weapon row named after the ability.
-        } else if shot_gear.0[WEAPON_SLOT] != weapon_id {
+        } else if shot_gear.0[WEAPON_SLOT].item_id != weapon_id {
             // The equipment snapshot lags the swap (same condition the damage-roll
             // guard above covers): trust the packet's weapon and drop the stale
             // weapon enchants rather than pair one weapon with another's.
-            shot_gear.0[WEAPON_SLOT] = weapon_id;
-            shot_gear.1[WEAPON_SLOT].clear();
+            shot_gear.0[WEAPON_SLOT] = WeaponIdentity::new(weapon_id, &[]);
         }
         self.pending_shots.insert(
             bullet_id,
@@ -4734,7 +4826,7 @@ impl CombatTracker {
         let shot_gear = self
             .pending_shots
             .get(&bullet_id)
-            .map(|shot| shot.shot_gear.clone());
+            .map(|shot| shot.shot_gear);
         // Set when this hit came from a volley the server fired for a local
         // ability activation; its damage is that ability's, not the weapon's.
         let mut volley_item: Option<i32> = None;
@@ -4762,7 +4854,7 @@ impl CombatTracker {
         let resolved = if shooter_id == self.local_object_id {
             // Weapon shot: damage was rolled from the map RNG at shoot time.
             let weapon_resolved = if self.self_damage_available {
-                self.pending_shots.get(&bullet_id).cloned().map(|shot| {
+                self.pending_shots.get(&bullet_id).copied().map(|shot| {
                     enchant_source = shot.enchant_source;
                     raw_projectile_id = shot.raw_projectile_id;
                     ls_cloak = shot.ls_cloak;
@@ -4973,21 +5065,19 @@ impl CombatTracker {
         } else {
             None
         };
-        let (name, object_type, equipment, enchants, skin_id, tex1, tex2) = self
+        let (object_type, loadout, skin_id, tex1, tex2) = self
             .objects
             .get(&local_id)
             .map(|o| {
                 (
-                    o.name.clone(),
                     o.object_type,
-                    o.equipment,
-                    o.equipment_enchants.clone(),
+                    LoadoutKey::from_gear(o.equipment, &o.equipment_enchants),
                     o.skin_id,
                     o.tex1,
                     o.tex2,
                 )
             })
-            .unwrap_or((None, 0, [-1; 4], Default::default(), 0, 0, 0));
+            .unwrap_or((0, LoadoutKey::default(), 0, 0, 0));
         // Boss uptime advances on every hit: the boss was reachable and being shot
         // at. Aux summaries have no invulnerability concept, so they count as
         // always vulnerable.
@@ -5007,8 +5097,11 @@ impl CombatTracker {
                 .map(|f| f.destination)
                 .expect("fight ensured"),
         };
+        if let Some(aux) = aux {
+            self.ensure_aux_fight(aux, time_ms);
+        }
         let fight = match aux {
-            Some(aux) => self.ensure_aux_fight(aux, time_ms),
+            Some(aux) => self.aux_fights.get_mut(aux.category).expect("aux ensured"),
             None => self.fights.get_mut(&target_id).expect("fight ensured"),
         };
         fight.account_uptime(time_ms, vulnerable);
@@ -5020,8 +5113,10 @@ impl CombatTracker {
         if target_guarded {
             accum.guarded_hits += 1;
         }
-        if name.is_some() {
-            accum.last_name = name;
+        if let Some(name) = self.objects.get(&local_id).and_then(|o| o.name.as_deref()) {
+            if accum.last_name.as_deref() != Some(name) {
+                accum.last_name = Some(name.to_string());
+            }
         }
         if object_type != 0 {
             accum.last_object_type = object_type;
@@ -5047,9 +5142,8 @@ impl CombatTracker {
                 // own shot has no weapon row to sit under, so it is left out here
                 // and credited to the ability activation below.
                 if ability_shot_item.is_none() {
-                    if let Some((gear, gear_enchants)) = shot_gear.as_ref() {
-                        let weapon =
-                            WeaponIdentity::new(gear[WEAPON_SLOT], &gear_enchants[WEAPON_SLOT]);
+                    if let Some(gear_key) = shot_gear {
+                        let weapon = gear_key.weapon();
                         let entry = accum
                             .damage_by_pattern
                             .entry((weapon, raw_projectile_id, enchant_source))
@@ -5071,14 +5165,9 @@ impl CombatTracker {
                 // weapon, so it belongs to that weapon's line with the item's icon.
                 if let Some(item_id) = proc_item {
                     if local_weapon >= 0 {
-                        let weapon = shot_gear
-                            .as_ref()
-                            .map(|(gear, gear_enchants)| {
-                                WeaponIdentity::new(gear[WEAPON_SLOT], &gear_enchants[WEAPON_SLOT])
-                            })
-                            .unwrap_or_else(|| {
-                                WeaponIdentity::new(local_weapon, &enchants[WEAPON_SLOT])
-                            });
+                        let weapon = shot_gear.map(LoadoutKey::weapon).unwrap_or_else(|| {
+                            WeaponIdentity::new(local_weapon, loadout.weapon().as_slice())
+                        });
                         let e = accum.damage_by_item.entry((weapon, item_id)).or_default();
                         e.0 += dmg as i64;
                         e.1 += 1;
@@ -5138,7 +5227,7 @@ impl CombatTracker {
             // gear snapshot (the gear that fired it); a server-fired shot (an
             // ability proc or volley) has no shot record, so the gear equipped when
             // it lands is the best available.
-            let key = shot_gear.unwrap_or((equipment, enchants));
+            let key = shot_gear.unwrap_or(loadout);
             let bucket = accum.damage_by_equipment.entry(key).or_default();
             bucket.0 += dmg;
             bucket.1 += 1;
@@ -5191,10 +5280,10 @@ impl CombatTracker {
         if self.fights.contains_key(&target_id) {
             return true;
         }
-        let Some(obj) = self.objects.get(&target_id) else {
+        let Some(obj) = self.objects.get_mut(&target_id) else {
             return false;
         };
-        if !obj.is_boss() {
+        if !obj.is_boss_cached() {
             return false;
         }
         let object_type = obj.object_type;
@@ -5969,9 +6058,9 @@ impl CombatTracker {
             let best = accum
                 .damage_by_equipment
                 .iter()
-                .filter(|((gear, _), _)| gear.iter().any(|&s| s != -1))
+                .filter(|(loadout, _)| loadout.has_any_item())
                 .max_by_key(|(_, &(dmg, hits))| (dmg, hits))
-                .map(|(loadout, _)| loadout.clone());
+                .map(|(loadout, _)| loadout.to_gear());
             match best {
                 Some((gear, enchants)) => (gear, enchants),
                 None => (
@@ -6160,17 +6249,18 @@ impl CombatTracker {
             Some(o) => (o.last_x, o.last_y, o.pet_type, o.pet_abilities),
             None => return,
         };
-        // Nearest player object (excluding pets and the pet itself).
+        // Nearest active player object (excluding the pet itself).
+        let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
         let mut best: Option<(i32, f32)> = None;
-        for (&oid, o) in &self.objects {
-            if oid == pet_id || o.is_pet || !class_ids::is_player_class(o.object_type) {
+        for (&oid, &(ox, oy)) in &self.active_player_pos {
+            if oid == pet_id {
                 continue;
             }
-            let dx = o.last_x - px;
-            let dy = o.last_y - py;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= PET_ASSOC_MAX_DIST && best.map_or(true, |(_, bd)| dist < bd) {
-                best = Some((oid, dist));
+            let dx = ox - px;
+            let dy = oy - py;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= max_dist_sq && best.map_or(true, |(_, bd)| dist_sq < bd) {
+                best = Some((oid, dist_sq));
             }
         }
         let track = self.pet_tracks.entry(pet_id).or_default();
@@ -6280,8 +6370,12 @@ impl CombatTracker {
     ) -> Option<i32> {
         let local = self.objects.get(&self.local_object_id)?;
         let (lx, ly) = (local.last_x, local.last_y);
+        let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
         let mut best: Option<(f32, i32)> = None;
-        for (&oid, o) in &self.objects {
+        for &oid in self.pet_tracks.keys() {
+            let Some(o) = self.objects.get(&oid) else {
+                continue;
+            };
             if !o.is_pet || o.pet_type == 0 {
                 continue;
             }
@@ -6293,12 +6387,14 @@ impl CombatTracker {
             }
             let dx = o.last_x - lx;
             let dy = o.last_y - ly;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > PET_ASSOC_MAX_DIST {
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > max_dist_sq {
                 continue;
             }
-            if best.map_or(true, |(bd, bid)| dist < bd || (dist == bd && oid < bid)) {
-                best = Some((dist, oid));
+            if best.map_or(true, |(bd, bid)| {
+                dist_sq < bd || (dist_sq == bd && oid < bid)
+            }) {
+                best = Some((dist_sq, oid));
             }
         }
         best.map(|(_, oid)| oid)
@@ -7165,7 +7261,7 @@ fn effective_weapon_enchants(
 /// The per-pattern buckets are attached as a subset of their weapon's row.
 /// Highest damage first.
 fn aggregate_weapons(
-    buckets: &HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)>,
+    buckets: &HashMap<LoadoutKey, (i64, u64)>,
     pattern_buckets: &HashMap<(WeaponIdentity, i32, Option<u16>), (i64, u64)>,
     ls_buckets: &HashMap<(WeaponIdentity, i32), (i64, u64)>,
     item_buckets: &HashMap<(WeaponIdentity, i32), (i64, u64)>,
@@ -7175,24 +7271,25 @@ fn aggregate_weapons(
     // enchant list. Fold those into the same weapon's enchanted row rather than
     // showing a one-hit ghost line beside it.
     let mut enchants_by_weapon: HashMap<i32, Vec<u16>> = HashMap::new();
-    for ((gear, enchants), _) in buckets {
-        let weapon_id = gear[WEAPON_SLOT];
-        if !enchants[WEAPON_SLOT].is_empty() {
-            enchants_by_weapon.insert(weapon_id, enchants[WEAPON_SLOT].clone());
+    for (loadout, _) in buckets {
+        let w = loadout.weapon();
+        if !w.is_empty() {
+            enchants_by_weapon.insert(w.item_id, w.as_slice().to_vec());
         }
     }
-    for ((gear, enchants), &(damage, hits)) in buckets {
-        let weapon_id = gear[WEAPON_SLOT];
+    for (loadout, &(damage, hits)) in buckets {
+        let w = loadout.weapon();
+        let weapon_id = w.item_id;
         if weapon_id < 0 {
             continue;
         }
-        let weapon_enchants = if enchants[WEAPON_SLOT].is_empty() {
+        let weapon_enchants = if w.is_empty() {
             enchants_by_weapon
                 .get(&weapon_id)
                 .cloned()
                 .unwrap_or_default()
         } else {
-            enchants[WEAPON_SLOT].clone()
+            w.as_slice().to_vec()
         };
         match out
             .iter_mut()
@@ -8433,9 +8530,10 @@ mod tests {
                     damage_taken_hits: 1,
                     ..Default::default()
                 };
-                accum
-                    .damage_by_equipment
-                    .insert(([123, 456, 789, 100], Default::default()), (900, 10));
+                accum.damage_by_equipment.insert(
+                    LoadoutKey::from_gear([123, 456, 789, 100], &Default::default()),
+                    (900, 10),
+                );
                 accum.summons.insert(
                     1,
                     SummonAccum {
@@ -11485,16 +11583,19 @@ mod tests {
     fn weapon_buckets_aggregate_by_weapon_across_loadouts() {
         // The same weapon fired with two different armors must read as one row;
         // the enchant that was on the weapon rides with it.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, 1, 2, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 2, 3], &[vec![7], vec![], vec![], vec![]]),
             (500, 5),
         );
         buckets.insert(
-            ([100, 1, 9, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 9, 3], &[vec![7], vec![], vec![], vec![]]),
             (300, 3),
         );
-        buckets.insert(([200, 1, 2, 3], [vec![], vec![], vec![], vec![]]), (100, 2));
+        buckets.insert(
+            LoadoutKey::from_gear([200, 1, 2, 3], &[vec![], vec![], vec![], vec![]]),
+            (100, 2),
+        );
         let mut ls = HashMap::new();
         ls.insert((WeaponIdentity::new(100, &[7]), 2855), (250i64, 4u64));
         ls.insert((WeaponIdentity::new(100, &[7]), 2600), (90i64, 2u64));
@@ -11534,13 +11635,13 @@ mod tests {
         // Two copies of the same weapon id with different enchants were fired in
         // one fight. Parent rows are distinct; the pattern/LS/proc subsets must
         // attach to their own copy instead of whichever row is visited first.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, -1, -1, -1], [vec![1], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, -1, -1, -1], &[vec![1], vec![], vec![], vec![]]),
             (1_000, 10),
         );
         buckets.insert(
-            ([100, -1, -1, -1], [vec![2], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, -1, -1, -1], &[vec![2], vec![], vec![], vec![]]),
             (1_000, 10),
         );
         let mut patterns = HashMap::new();
@@ -11605,7 +11706,7 @@ mod tests {
             7,
             PendingShot {
                 base_damage: 100,
-                shot_gear: ([3073, -1, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([3073, -1, -1, -1], &Default::default()),
                 enchant_source: Some(0x4008),
                 raw_projectile_id: 1,
                 ..Default::default()
@@ -11641,12 +11742,15 @@ mod tests {
     fn a_weapon_bucket_without_enchants_merges_into_its_enchanted_row() {
         // A hit recorded before the weapon's enchant list arrived must not show as
         // a second, one-hit line for the same weapon.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, 1, 2, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 2, 3], &[vec![7], vec![], vec![], vec![]]),
             (500, 5),
         );
-        buckets.insert(([100, 1, 9, 3], [vec![], vec![], vec![], vec![]]), (50, 1));
+        buckets.insert(
+            LoadoutKey::from_gear([100, 1, 9, 3], &[vec![], vec![], vec![], vec![]]),
+            (50, 1),
+        );
         let weapons =
             aggregate_weapons(&buckets, &HashMap::new(), &HashMap::new(), &HashMap::new());
         assert_eq!(
@@ -11695,7 +11799,7 @@ mod tests {
         t.pending_shots.insert(
             7,
             PendingShot {
-                shot_gear: ([MAIN, -1, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([MAIN, -1, -1, -1], &Default::default()),
                 ..Default::default()
             },
         );
@@ -12187,7 +12291,7 @@ mod tests {
             9,
             PendingShot {
                 base_damage: 1000,
-                shot_gear: ([-1, 0xC07, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([-1, 0xC07, -1, -1], &Default::default()),
                 ability_item: Some(0xC07),
                 ..Default::default()
             },
@@ -12243,7 +12347,7 @@ mod tests {
             9,
             PendingShot {
                 base_damage: 1000,
-                shot_gear: ([-1, 0xC07, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([-1, 0xC07, -1, -1], &Default::default()),
                 ability_item: Some(0xC07),
                 ..Default::default()
             },
@@ -12297,7 +12401,7 @@ mod tests {
             .expect("the ability's shot recorded");
         assert_eq!(shot.ability_item, Some(0xC07));
         assert_eq!(
-            shot.shot_gear.0[WEAPON_SLOT], 3072,
+            shot.shot_gear.0[WEAPON_SLOT].item_id, 3072,
             "the weapon slot keeps the equipped weapon, not the firing ability"
         );
         assert!(
@@ -12348,7 +12452,7 @@ mod tests {
             shot.ability_item, None,
             "an item in the weapon slot is a weapon, whatever else is equipped"
         );
-        assert_eq!(shot.shot_gear.0[WEAPON_SLOT], 0xC07);
+        assert_eq!(shot.shot_gear.0[WEAPON_SLOT].item_id, 0xC07);
     }
 
     #[test]

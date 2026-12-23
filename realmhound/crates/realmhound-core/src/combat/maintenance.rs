@@ -518,7 +518,36 @@ impl CombatDatabase {
         let loot = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // Maintenance yields rather than blocking the packet worker on a lock.
         loot.busy_timeout(std::time::Duration::ZERO)?;
+        loot.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         Ok(loot)
+    }
+
+    fn cached_loot_reader(&mut self, path: &Path) -> SqlResult<&Connection> {
+        let needs_open = match &self.loot_reader {
+            Some((cached_path, _)) => cached_path != path,
+            None => true,
+        };
+        if needs_open {
+            let conn = Self::repair_loot_reader(path)?;
+            self.loot_reader = Some((path.to_path_buf(), conn));
+        }
+        Ok(&self.loot_reader.as_ref().unwrap().1)
+    }
+
+    fn cached_boss_mark_ids_json(&mut self) -> SqlResult<String> {
+        if let Some(json) = &self.boss_mark_ids_json {
+            return Ok(json.clone());
+        }
+        let marks = crate::assets::get_asset_manager().boss_mark_item_ids();
+        let json = serde_json::to_string(&marks)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if crate::assets::get_asset_manager().is_loaded() {
+            self.boss_mark_ids_json = Some(json.clone());
+        }
+        Ok(json)
     }
 
     fn apply_stored_loot_proof(
@@ -558,27 +587,28 @@ impl CombatDatabase {
             )
             .optional()?;
         if let (Some(cursor), Some(path)) = (cursor, path.filter(|p| p.exists())) {
-            let loot = Self::repair_loot_reader(path)?;
-            let marks = crate::assets::get_asset_manager().boss_mark_item_ids();
-            let marks = serde_json::to_string(&marks)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let mut stmt = loot.prepare(
-                "SELECT d.id, d.map_seed, d.mob_type, d.timestamp,
-                        EXISTS(SELECT 1 FROM loot_items i WHERE i.drop_id=d.id
-                               AND i.item_id IN (SELECT value FROM json_each(?2)))
-                 FROM loot_drops d WHERE d.id>?1 ORDER BY d.id LIMIT ?3",
-            )?;
-            let rows = stmt
-                .query_map(params![cursor, marks, BATCH_SIZE], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i32>(1)?,
-                        r.get::<_, i32>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
-                })?
-                .collect::<SqlResult<Vec<_>>>()?;
+            let marks = self.cached_boss_mark_ids_json()?;
+            let rows = {
+                let loot = self.cached_loot_reader(path)?;
+                let mut stmt = loot.prepare(
+                    "SELECT d.id, d.map_seed, d.mob_type, d.timestamp,
+                            EXISTS(SELECT 1 FROM loot_items i WHERE i.drop_id=d.id
+                                   AND i.item_id IN (SELECT value FROM json_each(?2)))
+                     FROM loot_drops d WHERE d.id>?1 ORDER BY d.id LIMIT ?3",
+                )?;
+                let res = stmt
+                    .query_map(params![cursor, marks, BATCH_SIZE], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, bool>(4)?,
+                        ))
+                    })?
+                    .collect::<SqlResult<Vec<_>>>()?;
+                res
+            };
             for &(_, seed, mob, time, mark) in &rows {
                 if seed == 0 || mob <= 0 {
                     continue;
@@ -715,7 +745,10 @@ impl CombatDatabase {
         Ok((next.0, complete, next.1, next.2, changed))
     }
 
-    fn close_call_ledger_totals(&self, chars: &HashSet<i32>) -> SqlResult<HashMap<i32, i64>> {
+    pub(super) fn close_call_ledger_totals(
+        &self,
+        chars: &HashSet<i32>,
+    ) -> SqlResult<HashMap<i32, i64>> {
         let mut totals = HashMap::new();
         for &char_id in chars {
             if char_id != 0 {

@@ -46,7 +46,7 @@ use realmhound_core::account::{AccountId, AccountKey};
 use realmhound_core::watchlist::Watchlist;
 
 /// Player appearance observed from world updates, kept across party refreshes.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PartyAppearance {
     class_id: i32,
     skin_id: i32,
@@ -1331,34 +1331,62 @@ impl PacketProcessor {
             if !class_ids::is_player_class(class_id) {
                 continue;
             }
-            let stat = |kind: StatType| obj.status.stats.iter().find(|s| s.stat_type == kind);
-            let Some(name) = stat(StatType::Name).and_then(|s| s.string_stat_value.clone()) else {
+            let mut name_opt: Option<&str> = None;
+            let mut skin_id = 0i32;
+            let mut tex1 = 0u32;
+            let mut tex2 = 0u32;
+            let mut guild_opt: Option<&str> = None;
+            for s in &obj.status.stats {
+                match s.stat_type {
+                    StatType::Name => name_opt = s.string_stat_value.as_deref(),
+                    StatType::SkinId => skin_id = s.stat_value,
+                    StatType::Texture1 => tex1 = s.stat_value as u32,
+                    StatType::Texture2 => tex2 = s.stat_value as u32,
+                    StatType::GuildName => {
+                        guild_opt = s.string_stat_value.as_deref().filter(|g| !g.is_empty());
+                    }
+                    _ => {}
+                }
+            }
+            let Some(name_str) = name_opt else {
                 continue;
             };
             let appearance = PartyAppearance {
                 class_id,
-                skin_id: stat(StatType::SkinId).map(|s| s.stat_value).unwrap_or(0),
-                tex1: stat(StatType::Texture1)
-                    .map(|s| s.stat_value as u32)
-                    .unwrap_or(0),
-                tex2: stat(StatType::Texture2)
-                    .map(|s| s.stat_value as u32)
-                    .unwrap_or(0),
-                guild: stat(StatType::GuildName)
-                    .and_then(|s| s.string_stat_value.clone())
-                    .filter(|g| !g.is_empty()),
+                skin_id,
+                tex1,
+                tex2,
+                guild: guild_opt.map(str::to_string),
             };
             // Keep sightings even before they join, so a party list refresh can
-            // hydrate them.
-            self.known_appearance
-                .insert(name.clone(), appearance.clone());
-            let Some(member) = self.party.members.iter_mut().find(|m| m.name == name) else {
+            // hydrate them; cap size to prevent unbounded growth in long sessions.
+            const MAX_KNOWN_APPEARANCE: usize = 1024;
+            if self.known_appearance.len() >= MAX_KNOWN_APPEARANCE
+                && !self.known_appearance.contains_key(name_str)
+            {
+                let party_names: std::collections::HashSet<&str> =
+                    self.party.members.iter().map(|m| m.name.as_str()).collect();
+                self.known_appearance
+                    .retain(|k, _| party_names.contains(k.as_str()));
+            }
+            if let Some(existing) = self.known_appearance.get_mut(name_str) {
+                if *existing != appearance {
+                    *existing = appearance.clone();
+                }
+            } else {
+                self.known_appearance
+                    .insert(name_str.to_string(), appearance.clone());
+            }
+            let Some(member) = self.party.members.iter_mut().find(|m| m.name == name_str) else {
                 continue;
             };
-            let mut next = member.clone();
-            appearance.apply(&mut next);
-            if *member != next {
-                *member = next;
+            let member_changed = member.class_id != Some(appearance.class_id)
+                || member.skin_id != appearance.skin_id
+                || member.tex1 != appearance.tex1
+                || member.tex2 != appearance.tex2
+                || member.guild != appearance.guild;
+            if member_changed {
+                appearance.apply(member);
                 changed = true;
             }
         }
@@ -1793,14 +1821,14 @@ impl PacketProcessor {
                 self.combat.set_history_settings(settings);
             }
             ControlMsg::SetCharacterLabel { char_id, label } => {
-                self.account_data.characters.set_label(char_id, label);
+                self.account_data.characters_mut().set_label(char_id, label);
                 // Bump account generation (not just dirty) so the Treasury panel,
                 // which resyncs its character cache on account_generation, refreshes.
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
             }
             ControlMsg::RemoveCharacter(char_id) => {
-                self.account_data.characters.remove_character(char_id);
+                self.account_data.characters_mut().remove_character(char_id);
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
                 self.inventory_gen += 1;
@@ -1811,7 +1839,7 @@ impl PacketProcessor {
                 seasonal,
             } => {
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .move_character(char_id, to_index, seasonal);
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
@@ -1831,7 +1859,7 @@ impl PacketProcessor {
                 // account-wide stats would be overwritten with the wrong data.
                 if !self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .update_from_api(&data.characters, data.account_id.as_deref())
                 {
                     return;
@@ -1865,13 +1893,13 @@ impl PacketProcessor {
                         let ritual_id = char.blood_ritual_id.as_deref().unwrap_or("");
                         challenge_changed |= self
                             .account_data
-                            .characters
+                            .characters_mut()
                             .set_blood_ritual_for_char(Some(char.char_id), ritual_id);
                     }
                 }
                 // Re-derive the per-character flags from the recorded ids, so the
                 // new season's tiers govern a roster that was already cached.
-                challenge_changed |= self.account_data.characters.sync_blood_ritual_flags();
+                challenge_changed |= self.account_data.characters_mut().sync_blood_ritual_flags();
                 // The character list is how a ritual already running at login becomes
                 // known; push the roster's state once it has been folded in, so a
                 // fight fought under it carries it.
@@ -1879,8 +1907,8 @@ impl PacketProcessor {
                 if challenge_changed {
                     self.account_data.mark_dirty();
                 }
-                self.account_data.characters.exaltation_stats = data.exaltation_stats;
-                self.account_data.characters.account_accelerators = data.accelerators;
+                self.account_data.characters_mut().exaltation_stats = data.exaltation_stats;
+                self.account_data.characters_mut().account_accelerators = data.accelerators;
                 // A refresh can change this character's class, exaltations,
                 // crucible marker or ritual tier; the engine needs the new
                 // multipliers before the next hit.
@@ -1906,11 +1934,11 @@ impl PacketProcessor {
                     ids.extend(self.account_data.owned_wardrobe_ids.iter().copied());
                     ids.sort_unstable();
                     ids.dedup();
-                    self.account_data.owned_wardrobe_ids = ids;
+                    self.account_data.owned_wardrobe_ids = std::sync::Arc::new(ids);
                 }
                 if !data.regular_forge_blueprints.is_empty() {
                     self.account_data.unlocked_blueprints_regular =
-                        data.regular_forge_blueprints.clone();
+                        std::sync::Arc::new(data.regular_forge_blueprints.clone());
                 }
                 self.unlocks_gen += 1;
                 self.inventory_gen += 1;
@@ -1973,6 +2001,23 @@ impl PacketProcessor {
             | ControlMsg::Shutdown
             | ControlMsg::SetLiveDemand(_)
             | ControlMsg::StartHistoricalMaintenance => {}
+        }
+    }
+
+    /// Borrow the bound `AccountDataRepository` (used by the worker's async saver).
+    pub fn account_repository(&self) -> &AccountDataRepository {
+        &self.account_repository
+    }
+
+    /// Monotonic dirty sequence of `account_data` for async persistence tracking.
+    pub fn account_dirty_seq(&self) -> u64 {
+        self.account_data.dirty_seq()
+    }
+
+    /// Clear `account_data`'s dirty flag if no newer mutations occurred since `saved_seq`.
+    pub fn mark_account_saved_if_current(&mut self, saved_seq: u64) {
+        if self.account_data.dirty_seq() == saved_seq {
+            self.account_data.clear_dirty();
         }
     }
 
@@ -2047,7 +2092,7 @@ impl PacketProcessor {
             self.pending_close_calls_by_char.retain(|&char_id, count| {
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .add_close_calls(char_id, *count)
                 {
                     applied = true;
@@ -2073,7 +2118,7 @@ impl PacketProcessor {
             self.pending_close_call_totals.retain(|&char_id, total| {
                 match self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .reconcile_close_calls(char_id, *total)
                 {
                     CloseCallSync::Raised => {
@@ -2100,7 +2145,7 @@ impl PacketProcessor {
                 .retain(|&char_id, (lone, last, most)| {
                     match self
                         .account_data
-                        .characters
+                        .characters_mut()
                         .set_stat_awards(char_id, *lone, *last, *most)
                     {
                         StatAwardSync::Updated => {
@@ -2178,7 +2223,11 @@ impl PacketProcessor {
     fn sync_live_fame(&mut self) {
         if let Some(char_id) = self.live_char_id {
             if let Some(fame) = self.loot_tracker.current_player_fame() {
-                if self.account_data.characters.update_fame(char_id, fame) {
+                if self
+                    .account_data
+                    .characters_mut()
+                    .update_fame(char_id, fame)
+                {
                     self.account_data.mark_dirty();
                     self.char_view_gen += 1;
                 }
@@ -2207,7 +2256,7 @@ impl PacketProcessor {
             }
             if self
                 .account_data
-                .characters
+                .characters_mut()
                 .set_live_blood_ritual(self.live_char_id, id)
             {
                 self.push_local_snapshot();
@@ -2246,7 +2295,7 @@ impl PacketProcessor {
         }
         if self
             .account_data
-            .characters
+            .characters_mut()
             .clear_live_blood_ritual(self.live_char_id)
         {
             self.push_local_snapshot();
@@ -2386,7 +2435,7 @@ impl PacketProcessor {
         };
         if self
             .account_data
-            .characters
+            .characters_mut()
             .update_live_stats(char_id, &stats)
         {
             self.account_data.mark_dirty();
@@ -2478,6 +2527,14 @@ impl PacketProcessor {
         Ok(result)
     }
 
+    pub fn loot_history_rev(&self) -> u64 {
+        self.loot_history_rev
+    }
+
+    pub fn combat_history_rev(&self) -> u64 {
+        self.combat_history_rev
+    }
+
     pub fn publish_repaired_history(&mut self) {
         if std::mem::take(&mut self.repaired_combat_dirty) {
             self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
@@ -2487,9 +2544,26 @@ impl PacketProcessor {
         }
     }
 
+    /// Reset per-map ephemeral state shared by `MapChanged` and
+    /// `handle_main_disconnect`, preventing stale buffers from leaking across
+    /// map transitions or disconnects.
+    fn reset_map_state(&mut self) {
+        self.clear_encounters();
+        self.portal_spawns.clear();
+        self.pet_object_buffer.clear();
+        self.enriched_pet_object_id = None;
+        let party_names: std::collections::HashSet<&str> =
+            self.party.members.iter().map(|m| m.name.as_str()).collect();
+        self.known_appearance
+            .retain(|k, _| party_names.contains(k.as_str()));
+    }
+
     /// Clear live-session state when the main connection closes (FIN/RST) or
     /// is superseded after going silent (e.g. VPN tunnel teardown without FIN/RST).
     fn handle_main_disconnect(&mut self) {
+        self.reset_map_state();
+        self.known_appearance.clear();
+        self.loot_tracker.on_disconnect();
         self.session.on_disconnect();
         self.last_main_incoming_ts = None;
         self.live_char_id = None;
@@ -2941,7 +3015,7 @@ impl PacketProcessor {
         };
         let changed = self
             .account_data
-            .characters
+            .characters_mut()
             .set_active_pet(char_id, instance_id);
         if changed {
             self.account_data.bump_generation();
@@ -2996,21 +3070,25 @@ impl PacketProcessor {
         let mut changed = false;
         // Enrich identity first so the character card can render the newly
         // equipped pet's sprite/name before an API refresh.
-        if self
-            .account_data
-            .characters
-            .apply_pet_identity(pet_instance_id, seasonal, &identity)
-        {
+        if self.account_data.characters_mut().apply_pet_identity(
+            pet_instance_id,
+            seasonal,
+            &identity,
+        ) {
             changed = true;
         }
         for u in &updates {
-            if self.account_data.characters.update_pet_inventory_slot(
-                pet_instance_id,
-                seasonal,
-                u.slot,
-                u.item_id,
-                u.stack_count,
-            ) {
+            if self
+                .account_data
+                .characters_mut()
+                .update_pet_inventory_slot(
+                    pet_instance_id,
+                    seasonal,
+                    u.slot,
+                    u.item_id,
+                    u.stack_count,
+                )
+            {
                 changed = true;
             }
         }
@@ -3294,7 +3372,7 @@ impl PacketProcessor {
                 total_fame,
                 gravestone_type,
             } => {
-                self.account_data.characters.mark_dead(
+                self.account_data.characters_mut().mark_dead(
                     char_id,
                     killed_by,
                     total_fame,
@@ -3325,7 +3403,7 @@ impl PacketProcessor {
                             );
                             for character in &characters {
                                 self.account_data
-                                    .characters
+                                    .characters_mut()
                                     .update_single_character(character);
                             }
                             self.account_data.mark_dirty();
@@ -3344,7 +3422,7 @@ impl PacketProcessor {
             } => {
                 self.record_feed_event(FeedContextEvent::Seasonal(is_seasonal));
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .update_seasonal_status(char_id, is_seasonal);
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
@@ -3352,7 +3430,7 @@ impl PacketProcessor {
             }
             GameEvent::CrucibleStatusReceived { char_id, is_active } => {
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .update_crucible_status(char_id, is_active);
                 self.push_local_snapshot();
                 self.sync_shot_damage_bonus();
@@ -3363,7 +3441,7 @@ impl PacketProcessor {
                 let now_unix = chrono::Utc::now().timestamp();
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .activate_estimated_accelerator(object_type, now_unix)
                 {
                     self.account_data.mark_dirty();
@@ -3371,7 +3449,11 @@ impl PacketProcessor {
                 }
             }
             GameEvent::CrucibleDefinitionsReceived(ref defs) => {
-                if self.account_data.characters.set_crucible_defs(defs.clone()) {
+                if self
+                    .account_data
+                    .characters_mut()
+                    .set_crucible_defs(defs.clone())
+                {
                     self.sync_shot_damage_bonus();
                     self.account_data.mark_dirty();
                     self.char_view_gen += 1;
@@ -3380,7 +3462,7 @@ impl PacketProcessor {
             GameEvent::BloodRitualDefinitionsReceived(ref defs) => {
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .replace_blood_ritual_defs(defs.clone())
                 {
                     self.sync_shot_damage_bonus();
@@ -3421,7 +3503,7 @@ impl PacketProcessor {
                             }
                         }
                         self.account_data
-                            .characters
+                            .characters_mut()
                             .exaltation_stats
                             .insert(class_type, exaltation.clone());
                         self.sync_shot_damage_bonus();
@@ -3436,11 +3518,7 @@ impl PacketProcessor {
                 ref amounts,
                 is_seasonal,
             } => {
-                self.account_data.update_dust(
-                    amounts.clone(),
-                    is_seasonal,
-                    &self.account_repository,
-                );
+                self.account_data.update_dust(amounts.clone(), is_seasonal);
                 self.record_feed_event(FeedContextEvent::DustUpdated {
                     amounts: amounts.clone(),
                     is_seasonal,
@@ -3560,7 +3638,7 @@ impl PacketProcessor {
                 // nexus is not added to the character pages.
                 if let Some(ref pending) = new_character {
                     if self.session.connection.is_account_verified() {
-                        self.account_data.characters.add_new_character(
+                        self.account_data.characters_mut().add_new_character(
                             char_id,
                             pending.class_id,
                             pending.skin_id as i32,
@@ -3585,14 +3663,14 @@ impl PacketProcessor {
                 // Fresh character: drop any prior character's accumulated stats so
                 // base = stat - boost is derived from this character's snapshot.
                 self.live_stat_raw.clear();
-                self.account_data.characters.mark_live(char_id);
+                self.account_data.characters_mut().mark_live(char_id);
                 self.char_view_gen += 1;
 
                 // Update PCStats
                 if !pc_stats.is_empty() {
                     if self
                         .account_data
-                        .characters
+                        .characters_mut()
                         .apply_pc_stats(char_id, pc_stats)
                     {
                         tracing::debug!(
@@ -3641,19 +3719,16 @@ impl PacketProcessor {
                     grade: dungeon_grade.clone(),
                     origin: origin.clone(),
                 });
-                // The Live Feed clears its own location state; the worker clears
-                // its authoritative encounter set here.
-                self.clear_encounters();
+                // Reset per-map ephemeral state (encounters, portals, pet buffer,
+                // and non-party appearance cache).
+                self.reset_map_state();
                 if !is_dungeon {
                     // Same ordered window as the entry, so a dungeon entered and
                     // left between paints cannot reappear as joinable.
                     self.record_live_event(LiveEventView::DungeonLeft);
                     self.portal_anchor = None;
-                    self.portal_spawns.clear();
                     self.last_learned_fp = None;
                 }
-                // Portal observations belong to the map they were seen on.
-                self.portal_spawns.clear();
                 self.in_dungeon = is_dungeon;
                 if is_dungeon {
                     let key = crate::panels::live_feed::format_dungeon_name(display_name);
@@ -3766,9 +3841,11 @@ impl PacketProcessor {
                 // The list is authoritative for its forge: entering the Nexus
                 // re-sends it, including entries earned since the last one.
                 if seasonal_forge == 0 {
-                    self.account_data.unlocked_blueprints_regular = item_ids.clone();
+                    self.account_data.unlocked_blueprints_regular =
+                        std::sync::Arc::new(item_ids.clone());
                 } else {
-                    self.account_data.unlocked_blueprints_seasonal = item_ids.clone();
+                    self.account_data.unlocked_blueprints_seasonal =
+                        std::sync::Arc::new(item_ids.clone());
                 }
                 self.account_data.bump_generation();
                 self.unlocks_gen += 1;
@@ -3778,7 +3855,7 @@ impl PacketProcessor {
                 // this is what gives pet skins an OWNED tag, since char/list has
                 // no pet-skin list.
                 if unlock_id > 0 && !self.account_data.owned_wardrobe_ids.contains(&unlock_id) {
-                    self.account_data.owned_wardrobe_ids.push(unlock_id);
+                    self.account_data.owned_wardrobe_ids_mut().push(unlock_id);
                     self.account_data.bump_generation();
                     self.unlocks_gen += 1;
                 }
@@ -3790,7 +3867,7 @@ impl PacketProcessor {
                     realmhound_core::assets::get_asset_manager().pet_skin_unlocked_id(item_type);
                 if let Some(skin) = skin.filter(|s| *s > 0) {
                     if !self.account_data.owned_wardrobe_ids.contains(&skin) {
-                        self.account_data.owned_wardrobe_ids.push(skin);
+                        self.account_data.owned_wardrobe_ids_mut().push(skin);
                         self.account_data.bump_generation();
                         self.unlocks_gen += 1;
                     }
@@ -4140,7 +4217,7 @@ impl PacketProcessor {
                             {
                                 let is_seasonal = obj.is_seasonal().unwrap_or(false);
                                 let class_id = obj.object_type;
-                                self.account_data.characters.add_new_character(
+                                self.account_data.characters_mut().add_new_character(
                                     char_id,
                                     class_id,
                                     0, // skin will be updated from NewTick
@@ -4181,7 +4258,7 @@ impl PacketProcessor {
                         if !account_mismatch {
                             if let Some(char_id) = self.session.player.char_id {
                                 let appearance = parse_player_appearance(&obj.status);
-                                if self.account_data.characters.apply_appearance(
+                                if self.account_data.characters_mut().apply_appearance(
                                     char_id,
                                     appearance.skin,
                                     appearance.tex1,
@@ -4302,7 +4379,7 @@ impl PacketProcessor {
                     if let Some(status) = new_tick.find_status(player_id) {
                         if let Some(char_id) = self.session.player.char_id {
                             if let Some(inv) = parse_player_inventory(status) {
-                                if self.account_data.characters.apply_newtick_inventory(
+                                if self.account_data.characters_mut().apply_newtick_inventory(
                                     char_id,
                                     inv.equipment,
                                     inv.inventory,
@@ -4318,7 +4395,7 @@ impl PacketProcessor {
                             // Skin/dyes can arrive without inventory stats, so sync
                             // them independently of the inventory parse.
                             let appearance = parse_player_appearance(status);
-                            if self.account_data.characters.apply_appearance(
+                            if self.account_data.characters_mut().apply_appearance(
                                 char_id,
                                 appearance.skin,
                                 appearance.tex1,
@@ -4540,12 +4617,14 @@ impl PacketProcessor {
                 // Fold deferred combat tallies onto the character cache.
                 self.fold_deferred_combat();
 
-                // Process pending bags and write to database. Feed the loot
-                // tracker the combat tracker's recently killed bosses first so
-                // Unknown bags can fall back to fight-correlation.
-                let (recent_kills, recent_fights) = self.recent_boss_fights_for_loot();
-                self.loot_tracker.set_recent_boss_kills(recent_kills);
-                self.loot_tracker.set_recent_boss_fights(recent_fights);
+                // Process pending bags and write to database. Only collect the
+                // combat tracker's recent boss fights when pending bags exist so
+                // idle 5 Hz ticks don't clone up to 200 fight names.
+                if self.loot_tracker.has_pending_bags_for_tick() {
+                    let (recent_kills, recent_fights) = self.recent_boss_fights_for_loot();
+                    self.loot_tracker.set_recent_boss_kills(recent_kills);
+                    self.loot_tracker.set_recent_boss_fights(recent_fights);
+                }
                 #[cfg(feature = "latency-diagnostics")]
                 let loot_started = std::time::Instant::now();
                 let new_drops = self.loot_tracker.on_tick(time_ms);
@@ -4566,8 +4645,11 @@ impl PacketProcessor {
                 // Finalize any killed / timed-out fights.
                 self.combat.on_tick(time_ms as i64);
 
-                // Push new loot drops to live feed and play sounds
-                let enchant_ctx = self.enchant_sound_context();
+                // Push new loot drops to live feed and play sounds (only build
+                // the enchant sound catalog when drops actually occurred).
+                let enchant_ctx = (!new_drops.is_empty())
+                    .then(|| self.enchant_sound_context())
+                    .flatten();
                 for drop in &new_drops {
                     // A core-boss bag latches its realm-event card to Completed
                     // even when the core (e.g. Towering Perfection) was never seen
@@ -5051,11 +5133,11 @@ mod owned_unlock_tests {
             item_ids: vec![306, 8386],
         });
         assert_eq!(
-            processor.account_data.unlocked_blueprints_regular,
+            *processor.account_data.unlocked_blueprints_regular,
             vec![8386, 4333]
         );
         assert_eq!(
-            processor.account_data.unlocked_blueprints_seasonal,
+            *processor.account_data.unlocked_blueprints_seasonal,
             vec![306, 8386]
         );
 
@@ -5066,11 +5148,11 @@ mod owned_unlock_tests {
             item_ids: vec![8386],
         });
         assert_eq!(
-            processor.account_data.unlocked_blueprints_regular,
+            *processor.account_data.unlocked_blueprints_regular,
             vec![8386]
         );
         assert_eq!(
-            processor.account_data.unlocked_blueprints_seasonal,
+            *processor.account_data.unlocked_blueprints_seasonal,
             vec![306, 8386]
         );
     }
@@ -5139,7 +5221,7 @@ mod owned_unlock_tests {
             unlock_type: 1,
             unlock_id: 64979,
         });
-        assert_eq!(processor.account_data.owned_wardrobe_ids, vec![64979, 606]);
+        assert_eq!(*processor.account_data.owned_wardrobe_ids, vec![64979, 606]);
 
         // A nonsense id is ignored.
         processor.dispatch_event(GameEvent::ObjectUnlocked {
@@ -5163,8 +5245,8 @@ mod vault_persistence_tests {
     fn incremental_vault_move_survives_save_reload() {
         // Seed a regular vault page (8 slots): item 1000 in slot 0, slot 1 empty.
         let mut account_data = AccountData::new();
-        account_data.regular_vault.vault_items = vec![LiveVaultItem::default(); 8];
-        account_data.regular_vault.vault_items[0] = LiveVaultItem::new(1000);
+        account_data.regular_vault_mut().vault_items = vec![LiveVaultItem::default(); 8];
+        account_data.regular_vault_mut().vault_items[0] = LiveVaultItem::new(1000);
 
         let mut processor = PacketProcessor::new_for_test(account_data);
 
@@ -5230,7 +5312,7 @@ mod vault_persistence_tests {
 
             processor
                 .account_data
-                .characters
+                .characters_mut()
                 .characters
                 .push(CachedCharacter {
                     char_id: 77,
@@ -5290,7 +5372,9 @@ mod live_pet_tests {
     #[test]
     fn active_pet_after_spawn_backfills_buffered_inventory() {
         let mut account_data = AccountData::new();
-        account_data.characters.add_new_character(1232, 0, 0, false);
+        account_data
+            .characters_mut()
+            .add_new_character(1232, 0, 0, false);
 
         let mut processor = PacketProcessor::new_for_test(account_data);
 
@@ -7419,8 +7503,8 @@ mod isolation_gate_tests {
         p.set_selected_scope(key, id.clone());
         // Learned live before the API refresh: a pet skin unlock and the
         // seasonal forge list.
-        p.account_data.owned_wardrobe_ids = vec![606];
-        p.account_data.unlocked_blueprints_seasonal = vec![8386];
+        p.account_data.owned_wardrobe_ids = std::sync::Arc::new(vec![606]);
+        p.account_data.unlocked_blueprints_seasonal = std::sync::Arc::new(vec![8386]);
 
         let data = realmhound_core::api::AccountData {
             account_id: Some("MAIN123".into()),
@@ -7433,13 +7517,16 @@ mod isolation_gate_tests {
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
 
         assert_eq!(
-            p.account_data.owned_wardrobe_ids,
+            *p.account_data.owned_wardrobe_ids,
             vec![606, 872, 9012, 24724, 30445, 49678],
             "char/list ids and the pet-skin list merge with the live pet-skin unlock"
         );
-        assert_eq!(p.account_data.unlocked_blueprints_regular, vec![8386, 4333]);
         assert_eq!(
-            p.account_data.unlocked_blueprints_seasonal,
+            *p.account_data.unlocked_blueprints_regular,
+            vec![8386, 4333]
+        );
+        assert_eq!(
+            *p.account_data.unlocked_blueprints_seasonal,
             vec![8386],
             "char/list has no seasonal list, so it must not clear one"
         );
@@ -7462,7 +7549,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -7474,7 +7561,7 @@ mod isolation_gate_tests {
         p.live_char_id = Some(1);
         assert!(p
             .account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_for_char(Some(1), CURRENT));
         assert!(p.account_data.characters.blood_ritual_for_char(1).is_some());
 
@@ -7509,7 +7596,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -7558,7 +7645,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -7570,7 +7657,7 @@ mod isolation_gate_tests {
         p.live_char_id = Some(1);
         assert!(p
             .account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_for_char(Some(1), CURRENT));
 
         let data = realmhound_core::api::AccountData {
@@ -7632,7 +7719,7 @@ mod isolation_gate_tests {
         let id = AccountId::new("MAIN123").unwrap();
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
-        p.account_data.characters.crucible_migrated = true;
+        p.account_data.characters_mut().crucible_migrated = true;
 
         // Both live-detected: one on a regular character, one seasonal.
         for char_id in [1, 2] {
@@ -7641,7 +7728,7 @@ mod isolation_gate_tests {
                 ..Default::default()
             };
             c.crucible_active = true;
-            p.account_data.characters.characters.push(c);
+            p.account_data.characters_mut().characters.push(c);
         }
 
         // The list reports nothing about the crucible for either of them; its own
@@ -7705,7 +7792,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -7714,10 +7801,13 @@ mod isolation_gate_tests {
                 loot_pct: 25.0,
             }]);
         p.live_char_id = Some(2487);
-        p.account_data.characters.characters.push(CachedCharacter {
-            char_id: 2487,
-            ..Default::default()
-        });
+        p.account_data
+            .characters_mut()
+            .characters
+            .push(CachedCharacter {
+                char_id: 2487,
+                ..Default::default()
+            });
 
         // Ritual active, then a zone change: the spawn snapshot is empty, the id
         // follows 80 ms later. The marker must survive both.
@@ -7802,7 +7892,7 @@ mod isolation_gate_tests {
         };
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
 
-        assert_eq!(p.account_data.owned_wardrobe_ids, vec![30445]);
+        assert_eq!(*p.account_data.owned_wardrobe_ids, vec![30445]);
     }
 
     /// A stale API account-data completion (older generation) is rejected.
@@ -8420,7 +8510,7 @@ mod shot_bonus_tests {
             crucible_active: true,
             ..Default::default()
         };
-        let cache = &mut processor.account_data.characters;
+        let cache = processor.account_data.characters_mut();
         cache.characters.push(character);
         cache.exaltation_stats.insert(819, maxed_exalt(819));
         cache.active_crucible = Some(CrucibleDef {
@@ -8442,7 +8532,7 @@ mod shot_bonus_tests {
     fn crucible_and_ritual_compound_and_the_marker_gates_the_crucible() {
         let (_temp, mut processor) = processor();
         processor.live_char_id = Some(7);
-        let cache = &mut processor.account_data.characters;
+        let cache = processor.account_data.characters_mut();
         cache.characters.push(CachedCharacter {
             char_id: 7,
             class_id: 768,
@@ -8460,7 +8550,7 @@ mod shot_bonus_tests {
 
         processor
             .account_data
-            .characters
+            .characters_mut()
             .find_character_mut(7)
             .unwrap()
             .crucible_active = true;

@@ -1789,13 +1789,13 @@ impl RealmHoundApp {
         if epoch != self.owned_account_epoch {
             self.account_data = Arc::clone(&snap.account_data);
             self.owned_account_epoch = epoch;
-            self.vault_panel
-                .sync_pets_from_account_data(&self.account_data.characters);
         }
         let inv_epoch = (snap.view.inventory_gen, snap.view.vault_view_gen);
         if inv_epoch != self.owned_inventory_epoch {
             self.owned_inventory_epoch = inv_epoch;
             self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.vault_panel
+                .sync_pets_from_account_data(&self.account_data.characters);
         }
         if snap.view.combat_history_rev != self.owned_combat_history_rev {
             self.owned_combat_history_rev = snap.view.combat_history_rev;

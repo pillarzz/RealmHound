@@ -331,6 +331,11 @@ impl LootDatabase {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         Ok(Self {
             conn,
             combat_path: None,
@@ -345,6 +350,11 @@ impl LootDatabase {
         // instead of failing with SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         Ok(())
     }
 
@@ -2310,6 +2320,24 @@ impl LootDatabase {
 
         tx.commit()?;
         Ok(drop_id)
+    }
+
+    /// Insert a batch of loot drops and all their items in a single transaction.
+    pub fn insert_loot_drops(&mut self, drops: &[NewLootDrop]) -> SqlResult<Vec<i64>> {
+        if drops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::with_capacity(drops.len());
+        for drop in drops {
+            let drop_id = Self::insert_drop_in_tx(&tx, drop)?;
+            for item in &drop.items {
+                Self::insert_item_in_tx(&tx, drop_id, item)?;
+            }
+            ids.push(drop_id);
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Insert drop record in transaction.

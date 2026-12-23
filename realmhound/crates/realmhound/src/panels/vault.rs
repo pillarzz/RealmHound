@@ -1562,10 +1562,7 @@ mod path_injection_tests {
     use super::*;
 
     fn empty_live_vault() -> LiveVaultData {
-        LiveVaultData {
-            regular: LiveVaultStorage::default(),
-            seasonal: LiveVaultStorage::default(),
-        }
+        LiveVaultData::default()
     }
 
     #[test]

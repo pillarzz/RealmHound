@@ -1,7 +1,6 @@
 //! Entity tracking for loot attribution.
 
-use crate::protocol::data::{ObjectStatusData, StatData, StatType, WorldPosData};
-use std::collections::HashMap;
+use crate::protocol::data::{StatData, StatType, WorldPosData};
 
 /// A tracked entity in the game world (mob, bag, or player).
 #[derive(Debug, Clone)]
@@ -12,14 +11,8 @@ pub struct LootEntity {
     pub object_type: i32,
     /// Current position in the world
     pub pos: WorldPosData,
-    /// Stats indexed by stat type ID
-    pub stats: HashMap<u8, StatData>,
     /// Time this entity was created/spawned (milliseconds since epoch)
     pub creation_time: u64,
-    /// Loot drop timer end time (0 if not active)
-    pub loot_drop_time: u64,
-    /// Loot tier timer end time (0 if not active)
-    pub loot_tier_time: u64,
     /// Override mob ID string for attribution (e.g., "20493HM" for hard mode)
     pub loot_mob_id_override: Option<String>,
     /// True if this is a fabricated entity for attribution (no actual world entity)
@@ -33,10 +26,7 @@ impl LootEntity {
             object_id,
             object_type,
             pos: WorldPosData { x: 0.0, y: 0.0 },
-            stats: HashMap::new(),
             creation_time: time,
-            loot_drop_time: 0,
-            loot_tier_time: 0,
             loot_mob_id_override: None,
             fabricated_attribution: false,
         }
@@ -49,82 +39,11 @@ impl LootEntity {
         entity
     }
 
-    /// Update entity from ObjectStatusData.
-    pub fn update_stats(&mut self, status: &ObjectStatusData, time_ms: u64) {
-        self.pos = status.pos.clone();
-
-        for stat in &status.stats {
-            self.stats.insert(stat.stat_type_id, stat.clone());
-
-            // Update loot timers
-            match stat.stat_type {
-                StatType::LootDropTimer => {
-                    self.loot_drop_time = 0;
-                    if stat.stat_value > 0 {
-                        self.loot_drop_time = stat.stat_value as u64 * 1000 + time_ms;
-                    }
-                }
-                StatType::LootTierTimer => {
-                    self.loot_tier_time = 0;
-                    if stat.stat_value > 0 {
-                        self.loot_tier_time = stat.stat_value as u64 * 1000 + time_ms;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Get a stat value by type.
-    pub fn get_stat(&self, stat_type: StatType) -> Option<&StatData> {
-        self.stats.get(&(stat_type as u8))
-    }
-
-    /// Get inventory item IDs (slots 0-7).
-    /// Returns -1 for empty slots.
-    pub fn get_inventory(&self) -> [i32; 8] {
-        let mut inventory = [-1i32; 8];
-        for i in 0..8 {
-            let stat_id = StatType::Inventory0 as u8 + i as u8;
-            if let Some(stat) = self.stats.get(&stat_id) {
-                inventory[i] = stat.stat_value;
-            }
-        }
-        inventory
-    }
-
-    /// Get the unique data string (enchantment data).
-    pub fn get_unique_data_string(&self) -> Option<&str> {
-        self.stats
-            .get(&(StatType::UniqueDataString as u8))
-            .and_then(|s| s.string_stat_value.as_deref())
-    }
-
     /// Calculate squared distance to a position.
     pub fn dist_sqrd(&self, other_pos: &WorldPosData) -> f32 {
         let dx = self.pos.x - other_pos.x;
         let dy = self.pos.y - other_pos.y;
         dx * dx + dy * dy
-    }
-
-    /// Get remaining loot drop time in milliseconds.
-    /// Returns 0 if timer is not active or has expired.
-    pub fn loot_drop_time_remaining(&self, current_time: u64) -> u64 {
-        if self.loot_drop_time > current_time {
-            self.loot_drop_time - current_time
-        } else {
-            0
-        }
-    }
-
-    /// Get remaining loot tier time in milliseconds.
-    /// Returns 0 if timer is not active or has expired.
-    pub fn loot_tier_time_remaining(&self, current_time: u64) -> u64 {
-        if self.loot_tier_time > current_time {
-            self.loot_tier_time - current_time
-        } else {
-            0
-        }
     }
 }
 

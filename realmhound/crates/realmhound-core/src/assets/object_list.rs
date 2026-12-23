@@ -1435,6 +1435,8 @@ pub struct ObjectList {
     /// have several sources (base + (SB) or shiny variants of one item, or a
     /// handful of items sharing a generic summon), so the value is a list.
     summon_sources: HashMap<i32, Vec<SummonSource>>,
+    /// Precomputed reverse index of `summon_sources`: item_type -> sorted `(creature_type, source)`.
+    summons_by_item: HashMap<i32, Vec<(i32, SummonSource)>>,
     /// Display name per summoned creature, read from the spawning item's effect
     /// text because the creature's own object entry has none (see
     /// [`summon_name_from_text`]).
@@ -1457,6 +1459,7 @@ impl ObjectList {
             on_shoot_proc_items: std::collections::HashSet::new(),
             always_positive_health_types: std::collections::HashSet::new(),
             summon_sources: HashMap::new(),
+            summons_by_item: HashMap::new(),
             summon_names: HashMap::new(),
         }
     }
@@ -1608,6 +1611,7 @@ impl ObjectList {
             on_shoot_proc_items: std::collections::HashSet::new(),
             always_positive_health_types: std::collections::HashSet::new(),
             summon_sources: HashMap::new(),
+            summons_by_item: HashMap::new(),
             summon_names: HashMap::new(),
         })
     }
@@ -3788,6 +3792,21 @@ impl ObjectList {
             }
         }
 
+        if added > 0 {
+            self.summons_by_item.clear();
+            for (&creature, sources) in &self.summon_sources {
+                for source in sources {
+                    self.summons_by_item
+                        .entry(source.item_type)
+                        .or_default()
+                        .push((creature, source.clone()));
+                }
+            }
+            for entries in self.summons_by_item.values_mut() {
+                entries.sort_by_key(|(creature, _)| *creature);
+            }
+        }
+
         Ok(added)
     }
 
@@ -3813,18 +3832,30 @@ impl ObjectList {
     /// item that is missing a shoot packet of its own -- a creature spawned by an
     /// ability activation is named only by the item, never by the creature.
     pub fn summoned_by_item(&self, item_type: i32) -> Vec<(i32, SummonSource)> {
-        let mut out: Vec<(i32, SummonSource)> = self
-            .summon_sources
-            .iter()
-            .flat_map(|(&creature, sources)| {
-                sources
-                    .iter()
-                    .filter(|s| s.item_type == item_type)
-                    .map(move |s| (creature, s.clone()))
-            })
-            .collect();
-        out.sort_by_key(|(creature, _)| *creature);
-        out
+        self.summons_by_item
+            .get(&item_type)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Allocation-free check for boss-damaging dungeon mechanics (barrels,
+    /// cannons, gunpowder) by display/id name.
+    pub fn is_boss_damaging_mechanic(&self, object_type: i32) -> bool {
+        let Some(name) = self.objects.get(&object_type).map(|o| o.name()) else {
+            return false;
+        };
+        let bytes = name.as_bytes();
+        [
+            b"barrel".as_slice(),
+            b"cannon".as_slice(),
+            b"gunpowder".as_slice(),
+        ]
+        .iter()
+        .any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        })
     }
 }
 

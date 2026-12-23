@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Serde module for Option<SystemTime> (serialized as Unix millis).
@@ -66,15 +67,15 @@ pub struct AccountData {
     pub last_api_update: Option<SystemTime>,
 
     /// All character data (includes custom labels, sort order, pets)
-    pub characters: CharacterCache,
+    pub characters: Arc<CharacterCache>,
 
     /// Regular account vault (vault chests, gifts, materials, potions)
     #[serde(default)]
-    pub regular_vault: LiveVaultStorage,
+    pub regular_vault: Arc<LiveVaultStorage>,
 
     /// Seasonal account vault (vault chests, gifts, materials, potions)
     #[serde(default)]
-    pub seasonal_vault: LiveVaultStorage,
+    pub seasonal_vault: Arc<LiveVaultStorage>,
 
     /// Cached dust amounts for regular account.
     #[serde(default)]
@@ -107,22 +108,27 @@ pub struct AccountData {
     /// skins (`account/getOwnedPetSkins`, fetched with the account refresh) and
     /// unlocks observed live (`ReskinUnlock`, a pet wearing a skin).
     #[serde(default)]
-    pub owned_wardrobe_ids: Vec<i32>,
+    pub owned_wardrobe_ids: Arc<Vec<i32>>,
 
     /// Item ids whose forge blueprint is unlocked in the regular forge. Sourced
     /// from char/list (`RegularForgeFireBlueprints`) and packet 120.
     #[serde(default)]
-    pub unlocked_blueprints_regular: Vec<i32>,
+    pub unlocked_blueprints_regular: Arc<Vec<i32>>,
 
     /// Item ids whose forge blueprint is unlocked in the seasonal forge, from
     /// packet 120 (the char/list response has no seasonal counterpart).
     #[serde(default)]
-    pub unlocked_blueprints_seasonal: Vec<i32>,
+    pub unlocked_blueprints_seasonal: Arc<Vec<i32>>,
 
     /// Dirty flag - true if data changed since last save.
     /// Not serialized - always starts false on load.
     #[serde(skip)]
     dirty: bool,
+
+    /// Strictly monotonic counter incremented on every dirty mutation
+    /// (`mark_dirty` or `bump_generation`) for async persistence tracking.
+    #[serde(skip)]
+    dirty_seq: u64,
 }
 
 impl Default for AccountData {
@@ -131,19 +137,20 @@ impl Default for AccountData {
             version: Self::CURRENT_VERSION,
             generation: 0,
             last_api_update: None,
-            characters: CharacterCache::default(),
-            regular_vault: LiveVaultStorage::default(),
-            seasonal_vault: LiveVaultStorage::default(),
+            characters: Arc::new(CharacterCache::default()),
+            regular_vault: Arc::new(LiveVaultStorage::default()),
+            seasonal_vault: Arc::new(LiveVaultStorage::default()),
             regular_dust: None,
             seasonal_dust: None,
             account_stats: crate::account_stats::AccountStats::default(),
             max_num_chars: 0,
             next_char_slot_price: 0,
             owned_skins_count: 0,
-            owned_wardrobe_ids: Vec::new(),
-            unlocked_blueprints_regular: Vec::new(),
-            unlocked_blueprints_seasonal: Vec::new(),
+            owned_wardrobe_ids: Arc::new(Vec::new()),
+            unlocked_blueprints_regular: Arc::new(Vec::new()),
+            unlocked_blueprints_seasonal: Arc::new(Vec::new()),
             dirty: false,
+            dirty_seq: 0,
         }
     }
 }
@@ -185,6 +192,7 @@ impl AccountData {
     /// Mark data as dirty (changed).
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.dirty_seq = self.dirty_seq.wrapping_add(1);
     }
 
     /// Clear the dirty flag without saving.
@@ -192,11 +200,17 @@ impl AccountData {
         self.dirty = false;
     }
 
+    /// Monotonic sequence number of the latest dirty mutation.
+    pub fn dirty_seq(&self) -> u64 {
+        self.dirty_seq
+    }
+
     /// Increment the generation counter and mark dirty.
     /// Call this after any data mutation.
     pub fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.dirty = true;
+        self.dirty_seq = self.dirty_seq.wrapping_add(1);
     }
 
     /// Get the current generation counter.
@@ -204,22 +218,15 @@ impl AccountData {
         self.generation
     }
 
-    /// Update cached dust amounts and save.
-    pub fn update_dust(
-        &mut self,
-        amounts: DustAmounts,
-        is_seasonal: bool,
-        repository: &AccountDataRepository,
-    ) {
+    /// Update cached dust amounts in memory and mark dirty.
+    /// Relies on periodic / exit persistence rather than blocking the packet worker with `fsync`.
+    pub fn update_dust(&mut self, amounts: DustAmounts, is_seasonal: bool) {
         if is_seasonal {
             self.seasonal_dust = Some(amounts);
         } else {
             self.regular_dust = Some(amounts);
         }
         self.bump_generation();
-        if let Err(e) = self.save(repository) {
-            tracing::error!("[ACCOUNT] Failed to save dust update: {}", e);
-        }
     }
 
     /// Merge a live account-stats update. Bumps generation only when a value
@@ -275,6 +282,36 @@ impl AccountData {
     // Data Update Methods (FR-2: Data Sources)
     // =========================================================================
 
+    /// Mutable access to the character cache (copy-on-write via `Arc::make_mut`).
+    pub fn characters_mut(&mut self) -> &mut CharacterCache {
+        Arc::make_mut(&mut self.characters)
+    }
+
+    /// Mutable access to the regular vault (copy-on-write via `Arc::make_mut`).
+    pub fn regular_vault_mut(&mut self) -> &mut LiveVaultStorage {
+        Arc::make_mut(&mut self.regular_vault)
+    }
+
+    /// Mutable access to the seasonal vault (copy-on-write via `Arc::make_mut`).
+    pub fn seasonal_vault_mut(&mut self) -> &mut LiveVaultStorage {
+        Arc::make_mut(&mut self.seasonal_vault)
+    }
+
+    /// Mutable access to owned wardrobe IDs (copy-on-write via `Arc::make_mut`).
+    pub fn owned_wardrobe_ids_mut(&mut self) -> &mut Vec<i32> {
+        Arc::make_mut(&mut self.owned_wardrobe_ids)
+    }
+
+    /// Mutable access to regular unlocked blueprints (copy-on-write via `Arc::make_mut`).
+    pub fn unlocked_blueprints_regular_mut(&mut self) -> &mut Vec<i32> {
+        Arc::make_mut(&mut self.unlocked_blueprints_regular)
+    }
+
+    /// Mutable access to seasonal unlocked blueprints (copy-on-write via `Arc::make_mut`).
+    pub fn unlocked_blueprints_seasonal_mut(&mut self) -> &mut Vec<i32> {
+        Arc::make_mut(&mut self.unlocked_blueprints_seasonal)
+    }
+
     /// Update from API response - both characters and vault data.
     /// This is the primary update method for the Refresh button.
     pub fn update_from_api_response(&mut self, api_data: &ApiAccountData) {
@@ -282,7 +319,7 @@ impl AccountData {
         // belongs to a different account (mule/alt), the update is rejected and we
         // must not overwrite the vault/exaltation data either.
         if !self
-            .characters
+            .characters_mut()
             .update_from_api(&api_data.characters, api_data.account_id.as_deref())
         {
             tracing::warn!(
@@ -309,7 +346,7 @@ impl AccountData {
 
     /// Update from character list only (simpler API parse).
     pub fn update_characters_from_api(&mut self, characters: &[RealmCharacter]) {
-        self.characters.update_from_api(characters, None);
+        self.characters_mut().update_from_api(characters, None);
         self.last_api_update = Some(SystemTime::now());
         self.bump_generation();
     }
@@ -317,7 +354,7 @@ impl AccountData {
     /// Convert API vault/storage data to LiveVaultStorage format.
     fn update_vault_from_api(&mut self, api_data: &ApiAccountData, _seasonal: bool) {
         // For now, API data goes to regular vault (API doesn't distinguish seasonal)
-        let storage = &mut self.regular_vault;
+        let storage = self.regular_vault_mut();
 
         // Convert vault chests to flat item list
         storage.vault_items.clear();
@@ -370,8 +407,8 @@ impl AccountData {
     /// Uses the seasonal flag to determine which vault to update.
     pub fn update_vault_from_packet(&mut self, packet: &VaultContentPacket, vault_type: VaultType) {
         let storage = match vault_type {
-            VaultType::Regular => &mut self.regular_vault,
-            VaultType::Seasonal => &mut self.seasonal_vault,
+            VaultType::Regular => self.regular_vault_mut(),
+            VaultType::Seasonal => self.seasonal_vault_mut(),
         };
 
         // If this is a new vault session (not a continuation), clear existing data
@@ -394,40 +431,42 @@ impl AccountData {
         death_fame: i32,
         gravestone_type: Option<i32>,
     ) {
-        self.characters
+        self.characters_mut()
             .mark_dead(char_id, killed_by, death_fame, gravestone_type);
         self.bump_generation();
     }
 
     /// Add a new character (from Create packet).
     pub fn add_new_character(&mut self, char_id: i32, class_id: u16, skin: i32, seasonal: bool) {
-        self.characters
+        self.characters_mut()
             .add_new_character(char_id, class_id, skin, seasonal);
         self.bump_generation();
     }
 
     /// Update a single character from NewCharacterInfo packet.
     pub fn update_single_character(&mut self, character: &RealmCharacter) {
-        self.characters.update_single_character(character);
+        self.characters_mut().update_single_character(character);
         self.bump_generation();
     }
 
     /// Update character's seasonal status (from Update packet with seasonal stat).
     pub fn update_seasonal_status(&mut self, char_id: i32, is_seasonal: bool) {
-        self.characters.update_seasonal_status(char_id, is_seasonal);
+        self.characters_mut()
+            .update_seasonal_status(char_id, is_seasonal);
         self.bump_generation();
     }
 
     /// Update character's crucible status (from the live player object's
     /// CRUCIBLE stat), correcting the stale char-list `CrucibleActive` flag.
     pub fn update_crucible_status(&mut self, char_id: i32, is_active: bool) {
-        self.characters.update_crucible_status(char_id, is_active);
+        self.characters_mut()
+            .update_crucible_status(char_id, is_active);
         self.bump_generation();
     }
 
     /// Remove a dead character from the list.
     pub fn remove_character(&mut self, char_id: i32) {
-        self.characters.remove_character(char_id);
+        self.characters_mut().remove_character(char_id);
         self.bump_generation();
     }
 
@@ -438,7 +477,7 @@ impl AccountData {
 
     /// Find a character by ID (mutable).
     pub fn find_character_mut(&mut self, char_id: i32) -> Option<&mut super::CachedCharacter> {
-        self.characters.find_character_mut(char_id)
+        self.characters_mut().find_character_mut(char_id)
     }
 
     /// Find a character by ID across the living roster and the graveyard.
@@ -462,8 +501,8 @@ impl AccountData {
     /// Get the appropriate vault storage for a vault type (mutable).
     pub fn get_vault_mut(&mut self, vault_type: VaultType) -> &mut LiveVaultStorage {
         match vault_type {
-            VaultType::Regular => &mut self.regular_vault,
-            VaultType::Seasonal => &mut self.seasonal_vault,
+            VaultType::Regular => self.regular_vault_mut(),
+            VaultType::Seasonal => self.seasonal_vault_mut(),
         }
     }
 }
@@ -543,9 +582,9 @@ impl AccountDataRepository {
     /// deserialization.
     fn finish_load(mut data: AccountData) -> AccountData {
         // Migrate any legacy in-line dead characters into the graveyard list.
-        data.characters.migrate_dead_characters();
+        data.characters_mut().migrate_dead_characters();
         // One-time clear of stale char-list crucible flags.
-        data.characters.migrate_crucible_flags();
+        data.characters_mut().migrate_crucible_flags();
 
         if data.version != AccountData::CURRENT_VERSION {
             tracing::warn!(
@@ -628,9 +667,9 @@ impl AccountDataRepository {
                             "[ACCOUNT] Migrating {} characters from legacy cache",
                             cache.characters.len()
                         );
-                        data.characters = cache;
-                        data.characters.migrate_dead_characters();
-                        data.characters.migrate_crucible_flags();
+                        data.characters = Arc::new(cache);
+                        data.characters_mut().migrate_dead_characters();
+                        data.characters_mut().migrate_crucible_flags();
                         data.last_api_update = data.characters.last_updated;
                         migrated_any = true;
                     }
@@ -654,8 +693,8 @@ impl AccountDataRepository {
                             regular.vault_item_count(),
                             seasonal.vault_item_count()
                         );
-                        data.regular_vault = regular;
-                        data.seasonal_vault = seasonal;
+                        data.regular_vault = Arc::new(regular);
+                        data.seasonal_vault = Arc::new(seasonal);
                         migrated_any = true;
                     }
                     Err(e) => {
@@ -924,5 +963,74 @@ mod tests {
             roaming_cache.exists(),
             "roaming source preserved after conversion"
         );
+    }
+
+    #[test]
+    fn arc_subdomains_json_round_trip_matches_flat_schema() {
+        let flat_json = r#"{
+            "version": 1,
+            "generation": 42,
+            "last_api_update": null,
+            "characters": {
+                "version": 1,
+                "last_updated": null,
+                "characters": [],
+                "dead_characters": [],
+                "custom_labels": {"7": "Main"}
+            },
+            "regular_vault": {
+                "vault_items": [{"item_id": 2594, "enchant_ids": []}],
+                "material_items": [],
+                "gift_items": [],
+                "potion_items": [],
+                "spoils_items": [],
+                "last_updated": null
+            },
+            "seasonal_vault": {
+                "vault_items": [],
+                "material_items": [],
+                "gift_items": [],
+                "potion_items": [],
+                "spoils_items": [],
+                "last_updated": null
+            },
+            "owned_wardrobe_ids": [101, 202],
+            "unlocked_blueprints_regular": [303],
+            "unlocked_blueprints_seasonal": [404]
+        }"#;
+
+        let loaded: AccountData = serde_json::from_str(flat_json).unwrap();
+        assert_eq!(loaded.generation, 42);
+        assert_eq!(
+            loaded.characters.custom_labels.get(&7).map(String::as_str),
+            Some("Main")
+        );
+        assert_eq!(loaded.regular_vault.vault_items.len(), 1);
+        assert_eq!(loaded.regular_vault.vault_items[0].item_id, 2594);
+        assert_eq!(*loaded.owned_wardrobe_ids, vec![101, 202]);
+        assert_eq!(*loaded.unlocked_blueprints_regular, vec![303]);
+        assert_eq!(*loaded.unlocked_blueprints_seasonal, vec![404]);
+
+        // Re-serialize and verify schema is flat (no Arc wrapper keys) and round-trips identically.
+        let value: serde_json::Value = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(value["owned_wardrobe_ids"], serde_json::json!([101, 202]));
+        assert_eq!(
+            value["regular_vault"]["vault_items"][0]["item_id"],
+            serde_json::json!(2594)
+        );
+        let round_tripped: AccountData = serde_json::from_value(value).unwrap();
+        assert_eq!(*round_tripped.owned_wardrobe_ids, vec![101, 202]);
+        assert_eq!(round_tripped.regular_vault.vault_items[0].item_id, 2594);
+
+        // CoW check: cloning AccountData shares sub-domain Arcs until mutated.
+        let mut cloned = loaded.clone();
+        assert!(Arc::ptr_eq(&loaded.regular_vault, &cloned.regular_vault));
+        assert!(Arc::ptr_eq(&loaded.characters, &cloned.characters));
+        cloned
+            .characters_mut()
+            .custom_labels
+            .insert(8, "Alt".into());
+        assert!(!Arc::ptr_eq(&loaded.characters, &cloned.characters));
+        assert!(Arc::ptr_eq(&loaded.regular_vault, &cloned.regular_vault));
     }
 }

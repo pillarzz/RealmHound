@@ -227,53 +227,81 @@ fn issue_146_perf_benchmark() {
     let atlas_ms = t_atlas.elapsed().as_secs_f64() * 1000.0;
     let rss_after_atlas = rss_mib();
 
-    // Draw realistic UI mix: 10 embedded icons, 4 modifier icons, 50 dyed items, 40 players
-    let out2 = ctx.run(base_input(0.1), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut y = 0.0f32;
-            for &icon in EmbeddedIcon::ALL.iter().take(10) {
-                let rect = egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(16.0, 16.0));
-                renderer.draw_embedded_icon(ui, icon, rect);
-                y += 18.0;
-            }
-            for &base in ModIconBase::ALL.iter().take(4) {
-                if let Some(m) = ModTierIcon::new(base, 2) {
-                    let rect =
-                        egui::Rect::from_min_size(egui::pos2(24.0, y), egui::vec2(20.0, 20.0));
-                    renderer.draw_modifier_icon(ui, m, rect);
-                    y += 22.0;
-                }
-            }
-            for (idx, &item_id) in dyed_item_ids.iter().enumerate() {
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(60.0 + (idx % 10) as f32 * 40.0, (idx / 10) as f32 * 40.0),
-                    egui::vec2(36.0, 36.0),
-                );
-                renderer.draw_outlined_sprite_in_rect(ui, item_id, rect);
-            }
-            // Draw 40 distinct dyed players (Wizard class 0x030e = 782)
-            for idx in 0..40u32 {
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(500.0 + (idx % 10) as f32 * 36.0, (idx / 10) as f32 * 36.0),
-                    egui::vec2(32.0, 32.0),
-                );
-                renderer.draw_dyed_outlined_character_sprite(
-                    ui,
-                    782,
-                    rect,
-                    0,
-                    0x0100_0000 | (idx * 0x050307 & 0x00ff_ffff),
-                    0,
-                );
-            }
-        });
-    });
+    // Draw realistic UI mix: 10 embedded icons, 4 modifier icons, 50 dyed items, 40 dyed players.
+    // Because `characters_masks` is lazy-loaded on first dyed-character request,
+    // pump `poll_atlas_loading` and re-draw until all 40 dyed characters actually
+    // render, then count total unique GL textures.
+    let mut time = 0.1;
     let mut session_new_tex = 0usize;
-    for (tid, _) in &out2.textures_delta.set {
-        if seen_textures.insert(*tid) {
-            session_new_tex += 1;
+    let mut drawn_items;
+    let mut drawn_chars;
+    let draw_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        renderer.poll_atlas_loading(&ctx);
+        drawn_items = 0;
+        drawn_chars = 0;
+        let out = ctx.run(base_input(time), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut y = 0.0f32;
+                for &icon in EmbeddedIcon::ALL.iter().take(10) {
+                    let rect =
+                        egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(16.0, 16.0));
+                    renderer.draw_embedded_icon(ui, icon, rect);
+                    y += 18.0;
+                }
+                for &base in ModIconBase::ALL.iter().take(4) {
+                    if let Some(m) = ModTierIcon::new(base, 2) {
+                        let rect =
+                            egui::Rect::from_min_size(egui::pos2(24.0, y), egui::vec2(20.0, 20.0));
+                        renderer.draw_modifier_icon(ui, m, rect);
+                        y += 22.0;
+                    }
+                }
+                for (idx, &item_id) in dyed_item_ids.iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(60.0 + (idx % 10) as f32 * 40.0, (idx / 10) as f32 * 40.0),
+                        egui::vec2(36.0, 36.0),
+                    );
+                    if renderer.draw_outlined_sprite_in_rect(ui, item_id, rect) {
+                        drawn_items += 1;
+                    }
+                }
+                // Draw 40 distinct dyed players (Wizard class 0x030e = 782)
+                for idx in 0..40u32 {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(500.0 + (idx % 10) as f32 * 36.0, (idx / 10) as f32 * 36.0),
+                        egui::vec2(32.0, 32.0),
+                    );
+                    if renderer.draw_dyed_outlined_character_sprite(
+                        ui,
+                        782,
+                        rect,
+                        0,
+                        0x0100_0000 | (idx * 0x050307 & 0x00ff_ffff),
+                        0,
+                    ) {
+                        drawn_chars += 1;
+                    }
+                }
+            });
+        });
+        for (tid, _) in &out.textures_delta.set {
+            if seen_textures.insert(*tid) {
+                session_new_tex += 1;
+            }
         }
+        time += 0.016;
+        if drawn_chars == 40 || Instant::now() >= draw_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        drawn_items,
+        dyed_item_ids.len(),
+        "all dyed items must render"
+    );
+    assert_eq!(drawn_chars, 40, "all 40 dyed characters must render");
 
     renderer.evict_all_cpu_atlases_for_bench();
     let rss_after_evict = rss_mib();

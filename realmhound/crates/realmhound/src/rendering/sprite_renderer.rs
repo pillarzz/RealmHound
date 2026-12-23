@@ -500,9 +500,13 @@ const MASK_IDLE_EVICT: Duration = Duration::from_secs(15);
 /// any newly encountered sprite triggers an async background reload.
 const PRIMARY_ATLAS_IDLE_EVICT: Duration = Duration::from_secs(60);
 
-/// Maximum 512x512 GPU pages per resettable per-player character atlas pool
-/// (2 pages = 2 MiB VRAM cap per pool, cleared at frame boundaries).
+/// Default 512x512 GPU page cap per resettable per-player character atlas pool
+/// (2 pages = 2 MiB VRAM). If a single visible frame requires more pages, the
+/// cap adapts up to [`MAX_CHAR_ATLAS_PAGES_HARD`] so active views never thrash.
 const MAX_CHAR_ATLAS_PAGES: usize = 2;
+
+/// Hard upper bound on adaptive per-player character atlas pages (16 MiB VRAM).
+const MAX_CHAR_ATLAS_PAGES_HARD: usize = 16;
 
 /// Sprite renderer for drawing item sprites in egui.
 pub struct SpriteRenderer {
@@ -546,6 +550,17 @@ pub struct SpriteRenderer {
     outlined_atlas: DynamicAtlas,
     /// Resettable 512x512 NEAREST atlas for per-player directional character sprites.
     char_outlined_atlas: DynamicAtlas,
+    /// Monotonic frame counter bumped in `poll_atlas_loading` to detect
+    /// single-frame working sets that exceed the default character atlas cap.
+    frame_seq: u64,
+    /// Adaptive page cap for `char_outlined_atlas` (starts at `MAX_CHAR_ATLAS_PAGES`).
+    char_outlined_page_cap: usize,
+    /// `frame_seq` of the last `char_outlined_atlas` reset.
+    char_outlined_reset_frame: u64,
+    /// Adaptive page cap for `char_glow_atlas` (starts at `MAX_CHAR_ATLAS_PAGES`).
+    char_glow_page_cap: usize,
+    /// `frame_seq` of the last `char_glow_atlas` reset.
+    char_glow_reset_frame: u64,
     /// Baked outlined direction-aware sprites packed into `char_outlined_atlas`.
     outlined_dir_cache: HashMap<(i32, i32, u32, u32, u32), AtlasSlot>,
     /// Baked colour-outlined direction-aware sprites packed into `char_outlined_atlas`.
@@ -658,6 +673,11 @@ impl SpriteRenderer {
                 TextureOptions::NEAREST,
                 512,
             ),
+            frame_seq: 0,
+            char_outlined_page_cap: MAX_CHAR_ATLAS_PAGES,
+            char_outlined_reset_frame: 0,
+            char_glow_page_cap: MAX_CHAR_ATLAS_PAGES,
+            char_glow_reset_frame: 0,
             outlined_dir_cache: HashMap::new(),
             outlined_dir_glow_cache: HashMap::new(),
             outlined_embedded_cache: HashMap::new(),
@@ -979,17 +999,43 @@ impl SpriteRenderer {
     /// idle CPU-side atlases (`characters_masks` after 15s, primary atlases
     /// after 60s).
     pub fn poll_atlas_loading(&mut self, ctx: &egui::Context) -> bool {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+
         // Enforce frame-boundary VRAM caps on resettable per-player character
-        // atlas pools (clearing before panels render avoids mid-frame
-        // invalidation; visible sprites re-bake transparently on this frame).
-        if self.char_outlined_atlas.page_count() > MAX_CHAR_ATLAS_PAGES {
-            self.char_outlined_atlas.clear();
-            self.outlined_dir_cache.clear();
-            self.outlined_dir_glow_cache.clear();
+        // atlas pools while preserving active visible working sets: if a single
+        // frame right after a reset still exceeds the cap, raise the cap to fit
+        // that working set (up to MAX_CHAR_ATLAS_PAGES_HARD) instead of
+        // thrashing every frame.
+        if self.char_outlined_atlas.page_count() > self.char_outlined_page_cap {
+            if self.char_outlined_reset_frame != 0
+                && self.frame_seq.wrapping_sub(self.char_outlined_reset_frame) <= 1
+            {
+                self.char_outlined_page_cap = self
+                    .char_outlined_atlas
+                    .page_count()
+                    .min(MAX_CHAR_ATLAS_PAGES_HARD);
+            } else {
+                self.char_outlined_atlas.clear();
+                self.outlined_dir_cache.clear();
+                self.outlined_dir_glow_cache.clear();
+                self.char_outlined_reset_frame = self.frame_seq;
+                self.char_outlined_page_cap = MAX_CHAR_ATLAS_PAGES;
+            }
         }
-        if self.char_glow_atlas.page_count() > MAX_CHAR_ATLAS_PAGES {
-            self.char_glow_atlas.clear();
-            self.char_glow_cache.clear();
+        if self.char_glow_atlas.page_count() > self.char_glow_page_cap {
+            if self.char_glow_reset_frame != 0
+                && self.frame_seq.wrapping_sub(self.char_glow_reset_frame) <= 1
+            {
+                self.char_glow_page_cap = self
+                    .char_glow_atlas
+                    .page_count()
+                    .min(MAX_CHAR_ATLAS_PAGES_HARD);
+            } else {
+                self.char_glow_atlas.clear();
+                self.char_glow_cache.clear();
+                self.char_glow_reset_frame = self.frame_seq;
+                self.char_glow_page_cap = MAX_CHAR_ATLAS_PAGES;
+            }
         }
 
         // Poll all in-flight on-demand background reloads (groundTiles,
@@ -1304,6 +1350,18 @@ impl SpriteRenderer {
         Some(rx)
     }
 
+    /// Borrow a resident CPU atlas image and refresh its idle-eviction timer.
+    /// Centralizes all CPU-sheet reads so active baking always updates
+    /// `atlas_last_used` and cannot race with idle eviction.
+    #[inline]
+    fn get_atlas_image(&self, atlas_id: u8) -> Option<&DynamicImage> {
+        let img = self.atlas_images.get(&atlas_id)?;
+        self.atlas_last_used
+            .borrow_mut()
+            .insert(atlas_id, Instant::now());
+        Some(img)
+    }
+
     /// Touch `atlas_id`'s idle timestamp if resident, or trigger a one-shot
     /// background reload if `load_state == Ready` and it was evicted / not yet
     /// lazily loaded. Returns `true` iff `atlas_id` is currently resident.
@@ -1351,7 +1409,7 @@ impl SpriteRenderer {
         if !self.touch_or_request_atlas(ctx, atlas_id) {
             return None;
         }
-        let atlas = self.atlas_images.get(&atlas_id)?;
+        let atlas = self.get_atlas_image(atlas_id)?;
 
         let cropped = Self::crop_atlas_region(atlas_id, atlas, x, y, w, h)?;
         let color_image = ColorImage::from_rgba_unmultiplied(
@@ -2349,7 +2407,7 @@ impl SpriteRenderer {
         if !self.touch_or_request_atlas(ctx, atlas_id) {
             return false;
         }
-        let atlas = match self.atlas_images.get(&atlas_id) {
+        let atlas = match self.get_atlas_image(atlas_id) {
             Some(a) => a,
             None => return false,
         };
@@ -2553,7 +2611,7 @@ impl SpriteRenderer {
             return Some(r);
         }
         let full = (x, y, width, height);
-        let atlas = match self.atlas_images.get(&atlas_id) {
+        let atlas = match self.get_atlas_image(atlas_id) {
             Some(a) => {
                 self.atlas_last_used
                     .borrow_mut()
@@ -2620,7 +2678,7 @@ impl SpriteRenderer {
                 return None;
             }
         }
-        let atlas = self.atlas_images.get(&atlas_id)?;
+        let atlas = self.get_atlas_image(atlas_id)?;
         if Self::checked_region(x, y, width, height, atlas.width(), atlas.height()).is_none() {
             return Some((width, height));
         }
@@ -2733,7 +2791,7 @@ impl SpriteRenderer {
         if w < 4 || h < 4 {
             return None;
         }
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         Self::checked_region(
             sprite_data.x,
             sprite_data.y,
@@ -3126,7 +3184,7 @@ impl SpriteRenderer {
         if !self.touch_or_request_atlas(ctx, sprite_data.atlas_id) {
             return false;
         }
-        let atlas = match self.atlas_images.get(&sprite_data.atlas_id) {
+        let atlas = match self.get_atlas_image(sprite_data.atlas_id) {
             Some(a) => a,
             None => return false,
         };
@@ -3278,7 +3336,7 @@ impl SpriteRenderer {
             return None;
         }
 
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         self.atlas_last_used
             .borrow_mut()
             .insert(sprite_data.atlas_id, Instant::now());
@@ -3388,7 +3446,7 @@ impl SpriteRenderer {
         if sprite_data.width < 4 || sprite_data.height < 4 {
             return None;
         }
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3546,7 +3604,7 @@ impl SpriteRenderer {
 
         // Extract base sprite from atlas
         let sprite_data = mgr.get_object_sprite(item_id)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3557,7 +3615,7 @@ impl SpriteRenderer {
         )?;
 
         // Extract mask sprite from atlas
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3625,7 +3683,7 @@ impl SpriteRenderer {
         };
 
         let sprite_data = mgr.get_object_sprite(item_id)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3635,7 +3693,7 @@ impl SpriteRenderer {
             sprite_data.height,
         )?;
 
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3645,7 +3703,7 @@ impl SpriteRenderer {
             dye_info.mask_sprite.height,
         )?;
 
-        let pat_atlas = self.atlas_images.get(&pat_sprite.atlas_id)?;
+        let pat_atlas = self.get_atlas_image(pat_sprite.atlas_id)?;
         let pattern = Self::crop_atlas_region(
             pat_sprite.atlas_id,
             pat_atlas,
@@ -3763,7 +3821,7 @@ impl SpriteRenderer {
 
         // Get the base character sprite
         let sprite_data = mgr.get_object_sprite_with_direction(sprite_id, direction)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3774,7 +3832,7 @@ impl SpriteRenderer {
         )?;
 
         // Get the mask from characters_masks atlas (atlas 3)
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3809,7 +3867,7 @@ impl SpriteRenderer {
             // Load textile pattern tiles if needed
             let clothing_pattern =
                 if let Some(DyeStyle::TextilePattern(ref pat)) = dye_info.clothing {
-                    let pat_atlas = self.atlas_images.get(&pat.atlas_id)?;
+                    let pat_atlas = self.get_atlas_image(pat.atlas_id)?;
                     Self::crop_atlas_region(
                         pat.atlas_id,
                         pat_atlas,
@@ -3823,7 +3881,7 @@ impl SpriteRenderer {
                 };
             let accessory_pattern =
                 if let Some(DyeStyle::TextilePattern(ref pat)) = dye_info.accessory {
-                    let pat_atlas = self.atlas_images.get(&pat.atlas_id)?;
+                    let pat_atlas = self.get_atlas_image(pat.atlas_id)?;
                     Self::crop_atlas_region(
                         pat.atlas_id,
                         pat_atlas,
@@ -6713,6 +6771,61 @@ mod tests {
         assert!(renderer.poll_atlas_loading(&ctx));
         assert_eq!(renderer.char_outlined_atlas.page_count(), 0);
         assert!(renderer.outlined_dir_cache.is_empty());
+    }
+
+    #[test]
+    fn char_atlas_pool_preserves_oversized_visible_working_set_without_thrashing() {
+        let ctx = egui::Context::default();
+        let mut renderer = SpriteRenderer::new();
+        renderer.load_state = AtlasLoadState::Ready;
+
+        // Frame 1: visible working set needs 5 pages (> default cap of 2).
+        for i in 0..5i32 {
+            let img = ColorImage::new([400, 400], vec![Color32::WHITE; 400 * 400]);
+            let slot = renderer.char_outlined_atlas.insert(&ctx, img);
+            renderer.outlined_dir_cache.insert((i, 0, 1, 0, 0), slot);
+        }
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+
+        // Frame 2 boundary: resets once to test whether the working set fits.
+        assert!(renderer.poll_atlas_loading(&ctx));
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 0);
+
+        // Frame 2 draw: active view rebuilds the 5 pages.
+        for i in 0..5i32 {
+            let img = ColorImage::new([400, 400], vec![Color32::WHITE; 400 * 400]);
+            let slot = renderer.char_outlined_atlas.insert(&ctx, img);
+            renderer.outlined_dir_cache.insert((i, 0, 1, 0, 0), slot);
+        }
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+
+        // Frame 3+ boundaries: adaptive cap expands to 5, so ZERO thrashing!
+        for _ in 0..5 {
+            assert!(renderer.poll_atlas_loading(&ctx));
+            assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+            assert_eq!(renderer.outlined_dir_cache.len(), 5);
+        }
+    }
+
+    #[test]
+    fn get_atlas_image_refreshes_eviction_timer() {
+        let Some(expired) =
+            Instant::now().checked_sub(PRIMARY_ATLAS_IDLE_EVICT + Duration::from_secs(1))
+        else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let mut renderer = SpriteRenderer::new();
+        renderer.load_state = AtlasLoadState::Ready;
+        renderer
+            .atlas_images
+            .insert(2, DynamicImage::new_rgba8(8, 8));
+        renderer.atlas_last_used.borrow_mut().insert(2, expired);
+
+        // Reading through `get_atlas_image` must refresh the timer.
+        assert!(renderer.get_atlas_image(2).is_some());
+        assert!(renderer.poll_atlas_loading(&ctx));
+        assert!(renderer.atlas_images.contains_key(&2));
     }
 
     #[test]

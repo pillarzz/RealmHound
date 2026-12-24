@@ -45,6 +45,7 @@ pub mod item_category;
 mod manager;
 mod object_list;
 pub mod realmeye_drops;
+mod skins;
 mod sprite_atlas;
 mod stat_bonus;
 pub mod unity;
@@ -114,6 +115,7 @@ pub use realmeye_drops::{
     GEM_OF_TENDERNESS_ITEM_ID, KILLER_BEE_QUEEN_OBJECT_ID, MV_FISHING_LOOT_OBJECT_ID,
     PLAGUED_NEST_PORTAL_OBJECT_ID,
 };
+pub use skins::{PetSkin, PlayerSkin, SkinCatalog};
 pub use sprite_atlas::{MaskPosition, SpriteAtlas, SpriteData};
 pub use stat_bonus::{StatBonuses, StatKind};
 pub use unity::{find_resources_assets, generate_asset_lists, ExtractionResult, UnityExtractor};

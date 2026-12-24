@@ -1870,6 +1870,18 @@ impl ObjectList {
         self.id_for_name(target)
     }
 
+    /// Every item a forge Blueprint can unlock, as `(blueprint id, item id)`.
+    /// Combo blueprints name several items, separated by commas.
+    pub fn blueprint_unlocks(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.blueprint_unlock
+            .iter()
+            .flat_map(move |(&blueprint, targets)| {
+                targets
+                    .split(',')
+                    .filter_map(move |name| Some((blueprint, self.id_for_name(name.trim())?)))
+            })
+    }
+
     /// The pet-skin type id a pet stone unlocks, from the authoritative
     /// `<Activate skinType="N">UnlockPetSkin</Activate>` parsed out of `pets.xml`
     /// and `equip.xml`. Returns `None` when `id` is not a pet stone.
@@ -4815,6 +4827,23 @@ mod tests {
         }
 
         println!("\nTotal unique beacon sprites: {}", beacon_entries.len());
+    }
+
+    #[test]
+    fn combo_blueprints_unlock_every_listed_item() {
+        let mut list = ObjectList::new();
+        for (id, name) in [(1, "Snake Eye Ring"), (2, "Snake Skin Shield")] {
+            list.name_to_id.insert(name.to_string(), id);
+        }
+        list.blueprint_unlock.insert(
+            10,
+            "Snake Eye Ring, Snake Skin Shield,Removed Item".to_string(),
+        );
+        list.blueprint_unlock
+            .insert(11, "Snake Eye Ring".to_string());
+        let mut unlocks: Vec<_> = list.blueprint_unlocks().collect();
+        unlocks.sort_unstable();
+        assert_eq!(unlocks, [(10, 1), (10, 2), (11, 1)]);
     }
 
     #[test]

@@ -1,12 +1,13 @@
-//! Trophy Hall "Skins" and "Pet skins" pages. Owned skins are drawn in colour,
-//! missing ones darkened.
+//! Trophy Hall "Skins", "Pet skins" and "Blueprints" pages. Owned entries are
+//! drawn in colour, missing ones darkened.
 //!
 //! Player skins form a matrix with one column per class. Collections come
 //! first, one per row; the remaining skins follow in alphabetical order below
-//! their class. Pet skins are grouped by family.
+//! their class. Pet skins are grouped by family, blueprints by dungeon.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use eframe::egui::{self, Align2, Color32, FontId, RichText, ScrollArea, Sense};
 use realmhound_core::api::CharacterClass;
@@ -15,7 +16,7 @@ use realmhound_core::vault::AccountData;
 
 use crate::panels::PanelContext;
 use crate::rendering::SpriteRenderer;
-use crate::ui_ext::{status_pill, HoverTooltipExt, PILL_GOLD};
+use crate::ui_ext::{status_pill, HoverTooltipExt, PILL_GOLD, PILL_GREEN};
 
 const CLASS_COUNT: usize = 19;
 
@@ -49,15 +50,16 @@ const NAMED_CELL_WIDTH: f32 = 64.0;
 const ROW_HEIGHT: f32 = 42.0;
 const MIN_CELL_WIDTH: f32 = 40.0;
 const MAX_CELL_WIDTH: f32 = 72.0;
-const PET_CELL_WIDTH: f32 = 44.0;
+const GRID_CELL_WIDTH: f32 = 44.0;
 const SPRITE_SIZE: f32 = 34.0;
 /// Dark enough to read as missing, light enough to recognise the skin.
 const MISSING_TINT: Color32 = Color32::from_rgb(65, 65, 65);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SkinKind {
+pub(crate) enum CollectionKind {
     Player,
     Pet,
+    Blueprint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,27 +106,45 @@ struct Matrix {
     class_totals: [(usize, usize); CLASS_COUNT],
 }
 
-/// One line of a pet family's grid.
+/// One entry of a grouped grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PetLine {
-    /// Family name with its (owned, total), on the family's first line only.
+struct GridItem {
+    id: i32,
+    name: String,
+    /// Heading the item is listed under: a pet family or a dungeon.
+    group: String,
+    /// Second tooltip line.
+    details: String,
+}
+
+/// One line of a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridLine {
+    /// Group name with its (owned, total), on the group's first line only.
     heading: Option<(String, usize, usize)>,
-    /// Indices into the catalog's pet skins.
-    pets: Vec<usize>,
+    /// Indices into the grid's items.
+    items: Vec<usize>,
 }
 
 #[derive(Debug, Default)]
-struct PetGrid {
-    lines: Vec<PetLine>,
+struct Grid {
+    items: Vec<GridItem>,
+    lines: Vec<GridLine>,
     owned: HashSet<i32>,
+    /// Blueprints also unlocked in the seasonal forge.
+    seasonal: HashSet<i32>,
     /// (owned, total), ignoring the filters.
     totals: (usize, usize),
 }
 
+/// What a [`Grid`] was built for: kind, account epoch, filters, seasonal only,
+/// and items per line.
+type GridKey = (CollectionKind, u64, Show, String, bool, usize);
+
 enum Catalog {
     NotLoaded,
     Loading(Receiver<Result<SkinCatalog, String>>),
-    Ready(SkinCatalog),
+    Ready(Arc<SkinCatalog>),
     Failed(String),
 }
 
@@ -135,9 +155,10 @@ pub(crate) struct SkinsPage {
     matrix: Matrix,
     /// Account epoch and filters `matrix` was built for.
     matrix_key: Option<(u64, Show, String)>,
-    pets: PetGrid,
-    /// Like `matrix_key`, plus the number of pets per line.
-    pets_key: Option<(u64, Show, String, usize)>,
+    grid: Grid,
+    grid_key: Option<GridKey>,
+    /// Count only the seasonal forge on the Blueprints page.
+    seasonal_only: bool,
 }
 
 impl SkinsPage {
@@ -148,8 +169,9 @@ impl SkinsPage {
             search: String::new(),
             matrix: Matrix::default(),
             matrix_key: None,
-            pets: PetGrid::default(),
-            pets_key: None,
+            grid: Grid::default(),
+            grid_key: None,
+            seasonal_only: false,
         }
     }
 
@@ -158,7 +180,7 @@ impl SkinsPage {
         &mut self,
         ui: &mut egui::Ui,
         shadcn: &crate::shadcn_ui::Shadcn,
-        kind: SkinKind,
+        kind: CollectionKind,
     ) {
         ui.label("Show:");
         for (show, label) in [
@@ -171,46 +193,151 @@ impl SkinsPage {
                 self.show = show;
             }
         }
+        if kind == CollectionKind::Blueprint {
+            shadcn
+                .tgl(ui, &mut self.seasonal_only, "Seasonal forge")
+                .hover_tip("Only count blueprints unlocked in the seasonal forge");
+        }
         shadcn.band_divider(ui);
         ui.label("🔍");
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .desired_width(160.0)
                 .hint_text(match kind {
-                    SkinKind::Player => "Skin, collection or class",
-                    SkinKind::Pet => "Pet skin or family",
+                    CollectionKind::Player => "Skin, collection or class",
+                    CollectionKind::Pet => "Pet skin or family",
+                    CollectionKind::Blueprint => "Item or dungeon",
                 }),
         );
         shadcn.band_divider(ui);
         match kind {
-            SkinKind::Player => {
+            CollectionKind::Player => {
                 let (owned, total) = self
                     .matrix
                     .class_totals
                     .iter()
                     .fold((0, 0), |sum, class| (sum.0 + class.0, sum.1 + class.1));
                 if total > 0 {
-                    ui.label(RichText::new(format!("{owned} of {total} skins")).strong())
-                        .hover_tip(
-                            "ST set skins are not counted: they are worn with their set instead \
+                    counter(ui, format!("{owned} of {total} skins")).hover_tip(
+                        "ST set skins are not counted: they are worn with their set instead \
                              of being unlocked.",
-                        );
+                    );
                 }
             }
-            SkinKind::Pet => {
-                let (owned, total) = self.pets.totals;
-                if total > 0 {
-                    ui.label(RichText::new(format!("{owned} of {total} pet skins")).strong());
+            CollectionKind::Pet | CollectionKind::Blueprint => {
+                // The grid is shared, so it may still hold the other page.
+                let current = self.grid_key.as_ref().is_some_and(|key| key.0 == kind);
+                let (owned, total) = self.grid.totals;
+                let noun = match kind {
+                    CollectionKind::Pet => "pet skins",
+                    _ => "blueprints",
+                };
+                if current && total > 0 {
+                    counter(ui, format!("{owned} of {total} {noun}"));
                 }
             }
         }
     }
 
-    pub(crate) fn render(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, kind: SkinKind) {
+    pub(crate) fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        kind: CollectionKind,
+    ) {
         realmhound_core::prof_function!();
+        let account = ctx.account_data;
+        let loaded = match kind {
+            CollectionKind::Player | CollectionKind::Pet => !account.owned_wardrobe_ids.is_empty(),
+            CollectionKind::Blueprint => !account.unlocked_blueprints_regular.is_empty(),
+        };
+        if !loaded {
+            ui.label(
+                RichText::new("Press Refresh in the top bar to load what you own.")
+                    .color(Color32::from_rgb(230, 180, 80)),
+            );
+        }
+        let empty = match kind {
+            CollectionKind::Player => {
+                let Some(catalog) = self.ready_catalog(ui, ctx.shadcn) else {
+                    return;
+                };
+                let key = (ctx.account_epoch, self.show, self.query());
+                if self.matrix_key.as_ref() != Some(&key) {
+                    let owned = owned_skins(account);
+                    self.matrix = build_matrix(&catalog, owned, self.show, &key.2);
+                    self.matrix_key = Some(key);
+                }
+                if !self.matrix.rows.is_empty() {
+                    render_matrix(ui, ctx.sprite_renderer, catalog.skins(), &self.matrix);
+                }
+                self.matrix.rows.is_empty()
+            }
+            CollectionKind::Pet | CollectionKind::Blueprint => {
+                let catalog = match kind {
+                    CollectionKind::Pet => match self.ready_catalog(ui, ctx.shadcn) {
+                        Some(catalog) => Some(catalog),
+                        None => return,
+                    },
+                    _ => None,
+                };
+                let width =
+                    ui.available_width() - LABEL_WIDTH - ui.spacing().scroll.allocated_width();
+                let per_line = ((width / GRID_CELL_WIDTH) as usize).max(1);
+                let key = (
+                    kind,
+                    ctx.account_epoch,
+                    self.show,
+                    self.query(),
+                    self.seasonal_only,
+                    per_line,
+                );
+                if self.grid_key.as_ref() != Some(&key) {
+                    let (items, owned, seasonal) = match &catalog {
+                        Some(catalog) => (
+                            pet_items(catalog.pet_skins()),
+                            owned_pet_skins(account),
+                            HashSet::new(),
+                        ),
+                        None => {
+                            let (regular, seasonal) = owned_blueprints(account);
+                            let items = blueprint_items(&regular);
+                            let owned = if self.seasonal_only {
+                                seasonal.clone()
+                            } else {
+                                regular
+                            };
+                            (items, owned, seasonal)
+                        }
+                    };
+                    self.grid = build_grid(items, owned, self.show, &key.3, per_line);
+                    self.grid.seasonal = seasonal;
+                    self.grid_key = Some(key);
+                }
+                if !self.grid.lines.is_empty() {
+                    render_grid(ui, ctx.sprite_renderer, &self.grid);
+                }
+                self.grid.lines.is_empty()
+            }
+        };
+        if empty {
+            ui.centered_and_justified(|ui| ui.label("Nothing matches the current filters."));
+        }
+    }
+
+    fn query(&self) -> String {
+        self.search.trim().to_lowercase()
+    }
+
+    /// The skin catalog, or its loading or error state drawn in its place.
+    fn ready_catalog(
+        &mut self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+    ) -> Option<Arc<SkinCatalog>> {
         self.poll_catalog(ui.ctx());
-        let catalog = match &self.catalog {
-            Catalog::Ready(catalog) => catalog,
+        match &self.catalog {
+            Catalog::Ready(catalog) => return Some(catalog.clone()),
             Catalog::Failed(error) => {
                 let message = format!("Skins could not be loaded.\n{error}");
                 let mut retry = false;
@@ -218,62 +345,17 @@ impl SkinsPage {
                     ui.add_space(40.0);
                     ui.label(message);
                     ui.add_space(8.0);
-                    retry = ctx.shadcn.btn(ui, "Retry").clicked();
+                    retry = shadcn.btn(ui, "Retry").clicked();
                 });
                 if retry {
                     self.catalog = Catalog::NotLoaded;
                 }
-                return;
             }
             Catalog::NotLoaded | Catalog::Loading(_) => {
                 ui.centered_and_justified(|ui| ui.spinner());
-                return;
-            }
-        };
-
-        if ctx.account_data.owned_wardrobe_ids.is_empty() {
-            ui.label(
-                RichText::new("Press Refresh in the top bar to load the skins you own.")
-                    .color(Color32::from_rgb(230, 180, 80)),
-            );
-        }
-        let query = self.search.trim().to_lowercase();
-        let empty = match kind {
-            SkinKind::Player => {
-                let key = (ctx.account_epoch, self.show, query);
-                if self.matrix_key.as_ref() != Some(&key) {
-                    let owned = owned_skins(ctx.account_data);
-                    self.matrix = build_matrix(catalog, owned, self.show, &key.2);
-                    self.matrix_key = Some(key);
-                }
-                self.matrix.rows.is_empty()
-            }
-            SkinKind::Pet => {
-                let width =
-                    ui.available_width() - LABEL_WIDTH - ui.spacing().scroll.allocated_width();
-                let per_line = ((width / PET_CELL_WIDTH) as usize).max(1);
-                let key = (ctx.account_epoch, self.show, query, per_line);
-                if self.pets_key.as_ref() != Some(&key) {
-                    let owned = owned_pet_skins(ctx.account_data);
-                    self.pets =
-                        build_pet_grid(catalog.pet_skins(), owned, self.show, &key.2, per_line);
-                    self.pets_key = Some(key);
-                }
-                self.pets.lines.is_empty()
-            }
-        };
-        if empty {
-            ui.centered_and_justified(|ui| ui.label("No skins match the current filters."));
-            return;
-        }
-        match kind {
-            SkinKind::Player => {
-                render_matrix(ui, ctx.sprite_renderer, catalog.skins(), &self.matrix)
-            }
-            SkinKind::Pet => {
-                render_pet_grid(ui, ctx.sprite_renderer, catalog.pet_skins(), &self.pets)
             }
         }
+        None
     }
 
     /// Parse the game files off the UI thread the first time the page opens.
@@ -304,9 +386,9 @@ impl SkinsPage {
                     Err(TryRecvError::Disconnected) => Err("The loader stopped.".to_string()),
                 };
                 self.matrix_key = None;
-                self.pets_key = None;
+                self.grid_key = None;
                 self.catalog = match result {
-                    Ok(catalog) => Catalog::Ready(catalog),
+                    Ok(catalog) => Catalog::Ready(Arc::new(catalog)),
                     Err(error) => {
                         tracing::warn!("[SKINS] {error}");
                         Catalog::Failed(error)
@@ -316,6 +398,11 @@ impl SkinsPage {
             Catalog::Ready(_) | Catalog::Failed(_) => {}
         }
     }
+}
+
+/// Owned/total summary, kept on one line when the header band wraps.
+fn counter(ui: &mut egui::Ui, text: String) -> egui::Response {
+    ui.add(egui::Label::new(RichText::new(text).strong()).extend())
 }
 
 /// Unlocked skins plus any skin a character is wearing.
@@ -338,6 +425,69 @@ fn owned_pet_skins(account: &AccountData) -> HashSet<i32> {
         .chain(characters.regular_pets.values().map(|pet| pet.skin))
         .chain(characters.seasonal_pets.values().map(|pet| pet.skin))
         .collect()
+}
+
+/// Items unlocked in the regular forge and in the seasonal one. A seasonal
+/// unlock always includes the regular forge.
+fn owned_blueprints(account: &AccountData) -> (HashSet<i32>, HashSet<i32>) {
+    let seasonal: HashSet<i32> = account
+        .unlocked_blueprints_seasonal
+        .iter()
+        .copied()
+        .collect();
+    let regular = account.unlocked_blueprints_regular.iter().copied();
+    (regular.chain(seasonal.iter().copied()).collect(), seasonal)
+}
+
+fn pet_items(pets: &[PetSkin]) -> Vec<GridItem> {
+    pets.iter()
+        .map(|pet| GridItem {
+            id: pet.id,
+            name: pet.name.clone(),
+            group: pet.family.clone(),
+            details: [pet.rarity.as_str(), pet.family.as_str()]
+                .join(" ")
+                .trim()
+                .to_string(),
+        })
+        .collect()
+}
+
+/// Every item with a blueprint, plus unlocked ones whose blueprint is gone.
+fn blueprint_items(unlocked: &HashSet<i32>) -> Vec<GridItem> {
+    const OTHER: &str = "Other";
+    let manager = get_asset_manager();
+    let mut dungeons: HashMap<i32, Option<String>> = manager
+        .forge_blueprint_items()
+        .into_iter()
+        .map(|item| (item.id, item.dungeon))
+        .collect();
+    for id in unlocked {
+        dungeons.entry(*id).or_default();
+    }
+    let mut items: Vec<GridItem> = dungeons
+        .into_iter()
+        .map(|(id, dungeon)| {
+            let group = dungeon.unwrap_or_else(|| OTHER.to_string());
+            GridItem {
+                id,
+                name: manager
+                    .object_name(id)
+                    .unwrap_or_else(|| format!("Item 0x{id:04X}")),
+                details: group.clone(),
+                group,
+            }
+        })
+        .collect();
+    items.sort_by_cached_key(|item| {
+        (
+            item.group == OTHER,
+            item.group.clone(),
+            item.name.to_lowercase(),
+            item.id,
+        )
+    });
+    items
 }
 
 fn class_column(class: CharacterClass) -> Option<usize> {
@@ -438,77 +588,77 @@ fn build_matrix(catalog: &SkinCatalog, owned: HashSet<i32>, show: Show, query: &
     }
 }
 
-/// `pets` is sorted by family, so each family is one run.
-fn build_pet_grid(
-    pets: &[PetSkin],
+/// `items` is sorted by group, so each group is one run.
+fn build_grid(
+    items: Vec<GridItem>,
     owned: HashSet<i32>,
     show: Show,
     query: &str,
     per_line: usize,
-) -> PetGrid {
+) -> Grid {
     let mut lines = Vec::new();
     let mut totals = (0, 0);
     let mut start = 0;
-    for family in pets.chunk_by(|a, b| a.family == b.family) {
-        let name = &family[0].family;
-        let family_owned = family.iter().filter(|pet| owned.contains(&pet.id)).count();
-        totals.0 += family_owned;
-        totals.1 += family.len();
-        let family_matches = name.to_lowercase().contains(query);
-        let visible: Vec<usize> = family
+    for group in items.chunk_by(|a, b| a.group == b.group) {
+        let name = &group[0].group;
+        let group_owned = group.iter().filter(|item| owned.contains(&item.id)).count();
+        totals.0 += group_owned;
+        totals.1 += group.len();
+        let group_matches = name.to_lowercase().contains(query);
+        let visible: Vec<usize> = group
             .iter()
             .enumerate()
-            .filter(|(_, pet)| {
-                show.allows(owned.contains(&pet.id))
-                    && (family_matches || pet.name.to_lowercase().contains(query))
+            .filter(|(_, item)| {
+                show.allows(owned.contains(&item.id))
+                    && (group_matches || item.name.to_lowercase().contains(query))
             })
             .map(|(index, _)| start + index)
             .collect();
         for (line, chunk) in visible.chunks(per_line).enumerate() {
-            lines.push(PetLine {
-                heading: (line == 0).then(|| (name.clone(), family_owned, family.len())),
-                pets: chunk.to_vec(),
+            lines.push(GridLine {
+                heading: (line == 0).then(|| (name.clone(), group_owned, group.len())),
+                items: chunk.to_vec(),
             });
         }
-        start += family.len();
+        start += group.len();
     }
-    PetGrid {
+    Grid {
+        items,
         lines,
         owned,
+        seasonal: HashSet::new(),
         totals,
     }
 }
 
-fn render_pet_grid(
-    ui: &mut egui::Ui,
-    sprites: &mut SpriteRenderer,
-    pets: &[PetSkin],
-    grid: &PetGrid,
-) {
+fn render_grid(ui: &mut egui::Ui, sprites: &mut SpriteRenderer, grid: &Grid) {
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
     let width = ui.available_width() - ui.spacing().scroll.allocated_width();
     ScrollArea::vertical()
-        .id_salt("pet_skin_rows")
+        .id_salt("collection_grid")
         .auto_shrink([false, false])
         .show_rows(ui, ROW_HEIGHT, grid.lines.len(), |ui, range| {
             for line in &grid.lines[range] {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::hover());
-                if let Some((family, owned, total)) = &line.heading {
+                if let Some((group, owned, total)) = &line.heading {
                     ui.painter().hline(
                         rect.x_range(),
                         rect.top() + 0.5,
                         ui.visuals().widgets.noninteractive.bg_stroke,
                     );
-                    render_label(ui, rect, family, Some((*owned, *total)));
+                    render_label(ui, rect, group, Some((*owned, *total)));
                 }
-                for (column, pet) in line.pets.iter().map(|index| &pets[*index]).enumerate() {
-                    let owned = grid.owned.contains(&pet.id);
-                    let cell = cell_rect(rect, column, PET_CELL_WIDTH);
-                    render_skin(ui, sprites, cell, pet.id, owned, |ui| {
-                        ui.label(RichText::new(&pet.name).strong());
-                        let details = [pet.rarity.as_str(), pet.family.as_str()].join(" ");
-                        ui.label(RichText::new(details.trim()).weak());
+                for (column, index) in line.items.iter().enumerate() {
+                    let item = &grid.items[*index];
+                    let owned = grid.owned.contains(&item.id);
+                    let cell = cell_rect(rect, column, GRID_CELL_WIDTH);
+                    render_entry(ui, sprites, cell, item.id, owned, |ui| {
+                        ui.label(RichText::new(&item.name).strong());
+                        ui.label(RichText::new(&item.details).weak());
+                        if grid.seasonal.contains(&item.id) {
+                            status_pill(ui, "SEASONAL", PILL_GREEN);
+                        }
                     });
                 }
             }
@@ -634,7 +784,7 @@ fn render_row(
         };
         let owned = matrix.owned.contains(&skin.id);
         let cell = cell_rect(rect, column, cell_width);
-        render_skin(ui, sprites, cell, skin.id, owned, |ui| {
+        render_entry(ui, sprites, cell, skin.id, owned, |ui| {
             ui.label(RichText::new(&skin.name).strong());
             let mut details = skin.class.name().to_string();
             if let Some(tier) = skin.tier {
@@ -678,8 +828,8 @@ fn render_label(ui: &egui::Ui, row: egui::Rect, name: &str, count: Option<(usize
     text(9.0, &format!("{owned}/{total}"), 11.0, color);
 }
 
-/// One skin centred in `cell`, with `details` in its tooltip.
-fn render_skin(
+/// One sprite centred in `cell`, with `details` in its tooltip.
+fn render_entry(
     ui: &mut egui::Ui,
     sprites: &mut SpriteRenderer,
     cell: egui::Rect,
@@ -693,7 +843,7 @@ fn render_skin(
     } else {
         sprites.draw_outlined_sprite_in_rect_tinted(ui, id, rect, MISSING_TINT);
     }
-    let response = ui.interact(rect, ui.id().with(("skin", id)), Sense::hover());
+    let response = ui.interact(rect, ui.id().with(("entry", id)), Sense::hover());
     // egui's own hover tooltips wait until the pointer rests. These follow it, so
     // the grid can be scanned.
     if response.hovered() {
@@ -717,7 +867,6 @@ fn render_skin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// Four "Exalted" skins, one lone Rogue skin, a placeholder nobody can
     /// unlock and a second Exalted Rogue.
@@ -829,28 +978,28 @@ mod tests {
         assert_eq!(owned_skins(&account), HashSet::from([2, 5]));
     }
 
-    fn pets() -> Vec<PetSkin> {
+    fn items() -> Vec<GridItem> {
         [
             (1, "Black Cat", "Feline"),
             (2, "Grey Cat", "Feline"),
             (3, "Tan Cat", "Feline"),
             (4, "Reaper", "Spooky"),
         ]
-        .map(|(id, name, family)| PetSkin {
+        .map(|(id, name, group)| GridItem {
             id,
             name: name.to_string(),
-            family: family.to_string(),
-            rarity: "Common".to_string(),
+            group: group.to_string(),
+            details: String::new(),
         })
         .to_vec()
     }
 
     #[test]
-    fn pet_families_wrap_and_keep_one_heading() {
-        let grid = build_pet_grid(&pets(), HashSet::from([2]), Show::All, "", 2);
-        let line = |heading: Option<(&str, usize, usize)>, pets: &[usize]| PetLine {
+    fn groups_wrap_and_keep_one_heading() {
+        let grid = build_grid(items(), HashSet::from([2]), Show::All, "", 2);
+        let line = |heading: Option<(&str, usize, usize)>, items: &[usize]| GridLine {
             heading: heading.map(|(name, owned, total)| (name.to_string(), owned, total)),
-            pets: pets.to_vec(),
+            items: items.to_vec(),
         };
         assert_eq!(
             grid.lines,
@@ -864,16 +1013,27 @@ mod tests {
     }
 
     #[test]
-    fn pet_filters_match_name_or_family() {
+    fn grid_filters_match_name_or_group() {
         let shown = |show, query: &str| -> Vec<usize> {
-            build_pet_grid(&pets(), HashSet::from([2]), show, query, 10)
+            build_grid(items(), HashSet::from([2]), show, query, 10)
                 .lines
                 .into_iter()
-                .flat_map(|line| line.pets)
+                .flat_map(|line| line.items)
                 .collect()
         };
         assert_eq!(shown(Show::Owned, ""), [1]);
         assert_eq!(shown(Show::Missing, "feline"), [0, 2]);
         assert_eq!(shown(Show::All, "reap"), [3]);
+    }
+
+    #[test]
+    fn a_seasonal_blueprint_also_counts_as_regular() {
+        let mut account = AccountData::default();
+        account.unlocked_blueprints_regular = Arc::new(vec![1, 2]);
+        account.unlocked_blueprints_seasonal = Arc::new(vec![2, 3]);
+        assert_eq!(
+            owned_blueprints(&account),
+            (HashSet::from([1, 2, 3]), HashSet::from([2, 3]))
+        );
     }
 }

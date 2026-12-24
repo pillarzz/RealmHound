@@ -17,6 +17,7 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -74,6 +75,13 @@ pub static ASSET_MANAGER: OnceLock<AssetManager> = OnceLock::new();
 /// Get or initialize the global asset manager.
 pub fn get_asset_manager() -> &'static AssetManager {
     ASSET_MANAGER.get_or_init(AssetManager::new)
+}
+
+/// An item the forge can unlock through a Blueprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlueprintItem {
+    pub id: i32,
+    pub dungeon: Option<String>,
 }
 
 /// Pure predicate behind [`AssetManager::is_boss_like`]: whether an object's
@@ -3236,6 +3244,32 @@ impl AssetManager {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("Item 0x{item_id:04X}"));
         Some((item_id, name))
+    }
+
+    /// Every item that has a forge Blueprint, with the dungeon it belongs to.
+    /// The dungeon comes from the item's own category icon, or from its
+    /// blueprint's when the item has none.
+    pub fn forge_blueprint_items(&self) -> Vec<BlueprintItem> {
+        self.try_load();
+        let mut icons: HashMap<i32, Option<i32>> = HashMap::new();
+        {
+            let guard = self.objects.read().unwrap();
+            let Some(list) = guard.as_ref() else {
+                return Vec::new();
+            };
+            let icon = |id| list.get(id).and_then(|object| object.collection_icon);
+            for (blueprint, item) in list.blueprint_unlocks() {
+                let known = icons.entry(item).or_default();
+                *known = known.or_else(|| icon(item)).or_else(|| icon(blueprint));
+            }
+        }
+        icons
+            .into_iter()
+            .map(|(id, icon)| BlueprintItem {
+                id,
+                dungeon: icon.and_then(|icon| self.dungeon_name_for_collection_icon(icon)),
+            })
+            .collect()
     }
 
     /// The pet-skin type id a pet stone unlocks, from the authoritative

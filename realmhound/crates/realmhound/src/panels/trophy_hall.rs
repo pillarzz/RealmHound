@@ -22,7 +22,7 @@ use realmhound_core::{
 use std::collections::{HashMap, HashSet};
 
 use crate::panels::missions::attach_dungeon_tooltip;
-use crate::panels::skins::{SkinKind, SkinsPage};
+use crate::panels::skins::{CollectionKind, SkinsPage};
 use crate::panels::{AppAction, Panel, PanelContext};
 use crate::rendering::rarity::{has_no_enchant_slots, rarity_name, restricted_rarities};
 use crate::rendering::SpriteRenderer;
@@ -79,7 +79,7 @@ impl DataSource {
 enum Page {
     Index,
     Detail { name: String },
-    Skins(SkinKind),
+    Skins(CollectionKind),
 }
 
 /// A row in the index grid.
@@ -1012,8 +1012,9 @@ impl TrophyHallPanel {
         };
         for (target, label) in [
             (None, "Dungeons"),
-            (Some(SkinKind::Player), "Skins"),
-            (Some(SkinKind::Pet), "Pet skins"),
+            (Some(CollectionKind::Player), "Skins"),
+            (Some(CollectionKind::Pet), "Pet skins"),
+            (Some(CollectionKind::Blueprint), "Blueprints"),
         ] {
             let mut selected = current == target;
             if shadcn.tgl(ui, &mut selected, label).clicked() {
@@ -1023,7 +1024,7 @@ impl TrophyHallPanel {
         shadcn.band_divider(ui);
     }
 
-    fn render_skins(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, kind: SkinKind) {
+    fn render_skins(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, kind: CollectionKind) {
         let shadcn = ctx.shadcn;
         shadcn.header_band(ui, shadcn.secondary_header_fill(), |ui| {
             shadcn.band_row_wrapped(ui, |ui| {

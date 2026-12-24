@@ -13,6 +13,7 @@ use realmhound_core::{
         AccountData, CharacterStats, ClassExaltation, RotmgApiClient,
     },
     assets::get_dungeon_portal_map,
+    loot::{ItemsFoundCounters, LootBagType, LootDatabase},
     stats::{
         biome_first_tier_bonus, biome_kill_bonus, biome_tier_breakdown, collection_bonus,
         dead_fame_total, dungeon_awards_fame, dungeon_completion_bonus, dungeon_first_tier_bonus,
@@ -405,7 +406,8 @@ const STATS_BLOCK_DUNGEONS_0: usize = 3;
 const STATS_BLOCK_DUNGEONS_1: usize = 4;
 const STATS_BLOCK_BIOMES: usize = 5;
 const STATS_BLOCK_STATISTICS: usize = 6;
-const STATS_BLOCK_COUNT: usize = 7;
+const STATS_BLOCK_ITEMS: usize = 7;
+const STATS_BLOCK_COUNT: usize = 8;
 
 /// Stable indices of the Character-Stats categories shown in the "Show
 /// categories" dropdown. DUNGEONS covers both dungeon half-blocks.
@@ -415,7 +417,8 @@ const CAT_COLLECTIONS: usize = 2;
 const CAT_DUNGEONS: usize = 3;
 const CAT_BIOMES: usize = 4;
 const CAT_STATISTICS: usize = 5;
-const CAT_COUNT: usize = 6;
+const CAT_ITEMS: usize = 6;
+const CAT_COUNT: usize = 7;
 
 /// Category label for each visibility toggle, indexed by `CAT_*`.
 const CATEGORY_LABELS: [&str; CAT_COUNT] = [
@@ -425,6 +428,7 @@ const CATEGORY_LABELS: [&str; CAT_COUNT] = [
     "DUNGEONS",
     "BIOME ENEMY KILLS",
     "STATISTICS",
+    "ITEMS FOUND",
 ];
 
 /// Map a stats block (STATS_BLOCK_*) to the category (CAT_*) that controls its
@@ -436,6 +440,7 @@ fn block_category(block: usize) -> usize {
         STATS_BLOCK_COLLECTIONS => CAT_COLLECTIONS,
         STATS_BLOCK_DUNGEONS_0 | STATS_BLOCK_DUNGEONS_1 => CAT_DUNGEONS,
         STATS_BLOCK_BIOMES => CAT_BIOMES,
+        STATS_BLOCK_ITEMS => CAT_ITEMS,
         _ => CAT_STATISTICS,
     }
 }
@@ -555,6 +560,16 @@ pub struct CharactersPanel {
     /// columns ("Show stats breakdown" toggle). Off by default -- only the
     /// bright Total column shows and the card shrinks to that width.
     stats_show_breakdown: bool,
+    /// Cached ITEMS FOUND counters, refreshed when the stats character or the
+    /// loot reader's data version changes.
+    items_found_cache: Option<ItemsFoundCache>,
+}
+
+#[derive(Clone, Copy)]
+struct ItemsFoundCache {
+    char_id: i32,
+    data_version: i64,
+    counters: ItemsFoundCounters,
 }
 
 impl CharactersPanel {
@@ -624,12 +639,14 @@ impl CharactersPanel {
             // content widths are measured.
             stats_block_widths: [280.0; STATS_BLOCK_COUNT],
             // Default column layout: col0 ATTRIBUTES+MISC, col1 COLLECTIONS,
-            // col2/col3 the two DUNGEONS halves, col4 BIOMES+STATISTICS.
-            stats_block_column: [0, 0, 1, 2, 3, 4, 4],
+            // col2/col3 the two DUNGEONS halves, col4 BIOMES+STATISTICS+
+            // ITEMS FOUND.
+            stats_block_column: [0, 0, 1, 2, 3, 4, 4, 4],
             category_visible: [true; CAT_COUNT],
-            stats_block_order: [0, 1, 2, 3, 4, 5, 6],
+            stats_block_order: [0, 1, 2, 3, 4, 5, 6, 7],
             stats_dragging_block: None,
             stats_show_breakdown: false,
+            items_found_cache: None,
         }
     }
 
@@ -647,10 +664,24 @@ impl CharactersPanel {
         self.show_belt = settings.show_belt;
 
         // Stats-page layout: restore only when the persisted vectors match the
-        // current block/category counts (guards against schema drift).
+        // current block/category counts. Older 7-block / 6-category layouts are
+        // upgraded by inserting ITEMS FOUND directly under STATISTICS.
         if let Some(order) = &settings.stats_block_order {
             if order.len() == STATS_BLOCK_COUNT && order.iter().all(|&i| i < STATS_BLOCK_COUNT) {
                 for (dst, &src) in self.stats_block_order.iter_mut().zip(order.iter()) {
+                    *dst = src;
+                }
+            } else if order.len() + 1 == STATS_BLOCK_COUNT
+                && order.iter().all(|&i| i < STATS_BLOCK_COUNT - 1)
+            {
+                let mut upgraded: Vec<usize> = order.clone();
+                let insert_at = upgraded
+                    .iter()
+                    .position(|&b| b == STATS_BLOCK_STATISTICS)
+                    .map(|p| p + 1)
+                    .unwrap_or(upgraded.len());
+                upgraded.insert(insert_at, STATS_BLOCK_ITEMS);
+                for (dst, &src) in self.stats_block_order.iter_mut().zip(upgraded.iter()) {
                     *dst = src;
                 }
             }
@@ -660,6 +691,12 @@ impl CharactersPanel {
                 for (dst, &src) in self.stats_block_column.iter_mut().zip(cols.iter()) {
                     *dst = src;
                 }
+            } else if cols.len() + 1 == STATS_BLOCK_COUNT {
+                let mut upgraded = cols.clone();
+                upgraded.push(cols.get(STATS_BLOCK_STATISTICS).copied().unwrap_or(0));
+                for (dst, &src) in self.stats_block_column.iter_mut().zip(upgraded.iter()) {
+                    *dst = src;
+                }
             }
         }
         if let Some(vis) = &settings.stats_category_visible {
@@ -667,6 +704,11 @@ impl CharactersPanel {
                 for (dst, &src) in self.category_visible.iter_mut().zip(vis.iter()) {
                     *dst = src;
                 }
+            } else if vis.len() + 1 == CAT_COUNT {
+                for (dst, &src) in self.category_visible.iter_mut().zip(vis.iter()) {
+                    *dst = src;
+                }
+                self.category_visible[CAT_ITEMS] = true;
             }
         }
         if let Some(key) = &settings.stats_dungeon_sort {
@@ -1205,13 +1247,14 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
         image_clip: &mut crate::image_clip::ImageClipController,
+        loot_database: Option<&LootDatabase>,
     ) -> Option<CharacterAction> {
         // API results are polled at the App level (forwarded to the processor),
         // so the panel must not consume them here.
 
         // If viewing stats for a character, show full-panel stats view
         if self.viewing_stats_for.is_some() {
-            self.render_stats_view(ui, sprite_renderer, shadcn, image_clip);
+            self.render_stats_view(ui, sprite_renderer, shadcn, image_clip, loot_database);
             return self.pending_action.take();
         }
 
@@ -2375,8 +2418,16 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
         image_clip: &mut crate::image_clip::ImageClipController,
+        loot_database: Option<&LootDatabase>,
     ) {
-        self.render_stats_view_with_clip(ui, sprite_renderer, shadcn, image_clip, None);
+        self.render_stats_view_with_clip(
+            ui,
+            sprite_renderer,
+            shadcn,
+            image_clip,
+            None,
+            loot_database,
+        );
     }
 
     fn render_stats_view_with_clip(
@@ -2386,6 +2437,7 @@ impl CharactersPanel {
         shadcn: &Shadcn,
         image_clip: &mut crate::image_clip::ImageClipController,
         mut clip: Option<&mut crate::image_clip::ClipRenderState>,
+        loot_database: Option<&LootDatabase>,
     ) {
         let clip_mode = clip.is_some();
         let clip_char_id = clip.as_ref().and_then(|clip| match &clip.target {
@@ -2408,6 +2460,9 @@ impl CharactersPanel {
             }
             return;
         };
+
+        let items_found =
+            Self::load_items_found(&mut self.items_found_cache, loot_database, char_id);
 
         // Get custom label
         let custom_label = self
@@ -2778,6 +2833,9 @@ impl CharactersPanel {
                                                 }
                                                 STATS_BLOCK_STATISTICS => {
                                                     self.render_stats_column(ui, stats, sprite_renderer);
+                                                }
+                                                STATS_BLOCK_ITEMS => {
+                                                    Self::render_items_found(ui, sprite_renderer, &items_found);
                                                 }
                                                 _ => {}
                                             }
@@ -3334,6 +3392,148 @@ impl CharactersPanel {
             }
             _ => true,
         }
+    }
+
+    fn load_items_found(
+        cache: &mut Option<ItemsFoundCache>,
+        loot_database: Option<&LootDatabase>,
+        char_id: i32,
+    ) -> ItemsFoundCounters {
+        let Some(db) = loot_database else {
+            *cache = None;
+            return ItemsFoundCounters::default();
+        };
+        let data_version = db.data_version().unwrap_or(-1);
+        if let Some(cached) = *cache {
+            if cached.char_id == char_id && cached.data_version == data_version {
+                return cached.counters;
+            }
+        }
+        let counters = match db.items_found_for_character(char_id) {
+            Ok(counters) => counters,
+            Err(e) => {
+                tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
+                ItemsFoundCounters::default()
+            }
+        };
+        *cache = Some(ItemsFoundCache {
+            char_id,
+            data_version,
+            counters,
+        });
+        counters
+    }
+
+    /// Render the ITEMS FOUND section: lifetime rare item counts from Loot
+    /// History, with Divine/Legendary enchant-rarity breakdowns underneath.
+    fn render_items_found(
+        ui: &mut egui::Ui,
+        sprite_renderer: &mut SpriteRenderer,
+        counters: &ItemsFoundCounters,
+    ) {
+        if !derived_stats::collapsible_header(ui, "items_found", "ITEMS FOUND", 16.0) {
+            return;
+        }
+        ui.add_space(4.0);
+
+        enum Icon {
+            Bag(i32),
+            Shiny,
+        }
+        let rows = [
+            (
+                Icon::Bag(LootBagType::White.id()),
+                "White bag items found",
+                counters.white_bag,
+                "How many white bag UT items your character obtained during its lifetime.",
+            ),
+            (
+                Icon::Shiny,
+                "Shiny items found",
+                counters.shiny,
+                "How many shiny UT items your character got during its lifetime.",
+            ),
+            (
+                Icon::Bag(LootBagType::Orange.id()),
+                "ST items found",
+                counters.st,
+                "How many ST items your character got during its lifetime.",
+            ),
+            (
+                Icon::Bag(LootBagType::Red.id()),
+                "Top tier items found",
+                counters.top_tier,
+                "How many highest tier items your character got during its lifetime \
+                 (Weapons and Armors: T13-T14, Abilities and Rings: T7).",
+            ),
+        ];
+
+        let dim = Color32::from_rgb(80, 80, 80);
+        egui::Grid::new("items_found_grid")
+            .num_columns(3)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (icon, label, group, tooltip) in rows {
+                    let (rect, icon_resp) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    match icon {
+                        Icon::Bag(bag_id) => {
+                            sprite_renderer.draw_sprite_in_rect(ui, bag_id, rect);
+                        }
+                        Icon::Shiny => {
+                            let shiny_rect =
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+                            sprite_renderer.draw_shiny_icon_in_rect(ui, shiny_rect, Color32::WHITE);
+                        }
+                    }
+                    let lbl_resp = ui.label(RichText::new(label).size(14.0).color(Color32::WHITE));
+                    let val_color = if group.total > 0 { Color32::WHITE } else { dim };
+                    let val_resp = ui.label(
+                        RichText::new(Self::format_count(group.total))
+                            .size(14.0)
+                            .color(val_color),
+                    );
+                    ui.end_row();
+                    (icon_resp | lbl_resp | val_resp).hover_tip(tooltip);
+
+                    for (rarity_label, tier_idx, value, hint) in [
+                        ("Divine:", 3, group.divine, "4-enchant (Divine) items."),
+                        (
+                            "Legendary:",
+                            2,
+                            group.legendary,
+                            "3-enchant (Legendary) items.",
+                        ),
+                    ] {
+                        let _ = ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            let (gem_rect, gem_resp) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            sprite_renderer.draw_enchant_tier_in_rect(ui, tier_idx, gem_rect);
+                            gem_resp.hover_tip(hint);
+                        });
+                        let lbl_resp = ui
+                            .horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(rarity_label)
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(200, 200, 200)),
+                                )
+                            })
+                            .inner;
+                        let val_color = if value > 0 { Color32::WHITE } else { dim };
+                        let val_resp = ui.label(
+                            RichText::new(Self::format_count(value))
+                                .size(13.0)
+                                .color(val_color),
+                        );
+                        ui.end_row();
+                        val_resp.hover_tip(hint);
+                        lbl_resp.hover_tip(hint);
+                    }
+                }
+            });
     }
 
     /// Render the MISC STATS section: lifetime "Lone fighter",
@@ -4424,6 +4624,10 @@ impl CharactersPanel {
             .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
     }
 
+    fn format_count(n: i64) -> String {
+        Self::format_number(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    }
+
     /// Format a number with thousand separators.
     fn format_number(n: i32) -> String {
         let s = n.to_string();
@@ -4551,12 +4755,14 @@ impl Panel for CharactersPanel {
                 let sprite_renderer = &mut *ctx.sprite_renderer;
                 let shadcn = &*ctx.shadcn;
                 let image_clip = &mut *ctx.image_clip;
+                let loot_database = ctx.loot_database;
                 self.render_stats_view_with_clip(
                     ui,
                     sprite_renderer,
                     shadcn,
                     image_clip,
                     Some(&mut clip),
+                    loot_database,
                 );
             }
             ctx.clip = Some(clip);
@@ -4569,6 +4775,7 @@ impl Panel for CharactersPanel {
             ctx.sprite_renderer,
             ctx.shadcn,
             ctx.image_clip,
+            ctx.loot_database,
         ) {
             match action {
                 CharacterAction::ViewLoot(char_id, char_name, icon_id) => {
@@ -4861,5 +5068,39 @@ mod tests {
         panel.toggle_character_context_menu_from_button(2, button_pos);
         assert_eq!(panel.context_menu_char_id, None);
         assert_eq!(panel.context_menu_anchor, None);
+    }
+
+    #[test]
+    fn items_found_defaults_directly_below_statistics() {
+        let panel = CharactersPanel::with_cache(CharacterCache::default());
+        assert_eq!(block_category(STATS_BLOCK_ITEMS), CAT_ITEMS);
+        let stats_pos = panel
+            .stats_block_order
+            .iter()
+            .position(|&b| b == STATS_BLOCK_STATISTICS)
+            .unwrap();
+        assert_eq!(panel.stats_block_order[stats_pos + 1], STATS_BLOCK_ITEMS);
+        assert_eq!(
+            panel.stats_block_column[STATS_BLOCK_ITEMS],
+            panel.stats_block_column[STATS_BLOCK_STATISTICS]
+        );
+    }
+
+    #[test]
+    fn legacy_stats_layout_migrates_items_found_below_statistics() {
+        let mut settings = realmhound_core::settings::CharactersSettings::default();
+        settings.stats_block_order = Some(vec![2, 0, 1, 3, 4, 5, 6]);
+        settings.stats_block_column = Some(vec![1, 2, 0, 3, 4, 5, 6]);
+        settings.stats_category_visible = Some(vec![false, true, true, true, true, false]);
+
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+        panel.apply_settings(&settings);
+
+        assert_eq!(panel.stats_block_order, [2, 0, 1, 3, 4, 5, 6, 7]);
+        assert_eq!(panel.stats_block_column, [1, 2, 0, 3, 4, 5, 6, 6]);
+        assert_eq!(
+            panel.category_visible,
+            [false, true, true, true, true, false, true]
+        );
     }
 }

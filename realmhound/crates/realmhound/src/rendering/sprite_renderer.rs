@@ -1868,7 +1868,10 @@ impl SpriteRenderer {
             };
             let scaled_w = (sprite_w * physical_scale) / dpi_scale;
             let scaled_h = (sprite_h * physical_scale) / dpi_scale;
-            let draw_rect = Rect::from_center_size(rect.center(), egui::vec2(scaled_w, scaled_h));
+            let draw_rect = Self::snap_rect_to_physical_pixels(
+                ui,
+                Rect::from_center_size(rect.center(), egui::vec2(scaled_w, scaled_h)),
+            );
             ui.painter().image(tex_id, draw_rect, uv, tint);
             return true;
         }
@@ -1951,9 +1954,13 @@ impl SpriteRenderer {
         let scaled_w = (sprite_w * physical_scale) / dpi_scale;
         let scaled_h = (sprite_h * physical_scale) / dpi_scale;
 
-        // Center the scaled sprite in the rect
+        // Center the scaled sprite in the rect, then snap to the physical pixel
+        // grid so NEAREST sampling never drops/duplicates an edge row.
         let center = rect.center();
-        let draw_rect = Rect::from_center_size(center, egui::vec2(scaled_w, scaled_h));
+        let draw_rect = Self::snap_rect_to_physical_pixels(
+            ui,
+            Rect::from_center_size(center, egui::vec2(scaled_w, scaled_h)),
+        );
 
         ui.painter().image(tex_id, draw_rect, uv, tint);
 
@@ -2078,6 +2085,19 @@ impl SpriteRenderer {
         }
 
         false
+    }
+
+    /// Draw the full shiny sparkle icon scaled to fill `rect`. Used where the
+    /// sparkle is a standalone icon (like the Shiny filter button) rather than
+    /// a corner overlay on an item slot.
+    pub fn draw_shiny_icon_in_rect(&self, ui: &egui::Ui, rect: Rect, tint: Color32) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let Some((tex_id, slot)) = self.ensure_shiny_slot(ui.ctx()) else {
+            return;
+        };
+        ui.painter().image(tex_id, rect, slot.uv, tint);
     }
 
     /// Draws the shiny sparkle overlay in the top-left corner of `rect`,
@@ -2442,11 +2462,16 @@ impl SpriteRenderer {
         // an integer scale (1 texel = 1 physical pixel), so an unaligned origin
         // makes NEAREST sampling drop/duplicate edge rows, producing an uneven
         // outline. Aligning to whole physical pixels keeps the border a crisp 1px.
+        Self::snap_rect_to_physical_pixels(ui, draw)
+    }
+
+    fn snap_rect_to_physical_pixels(ui: &egui::Ui, rect: Rect) -> Rect {
+        let dpi_scale = ui.ctx().pixels_per_point();
         let snapped_min = Pos2::new(
-            (draw.min.x * dpi_scale).round() / dpi_scale,
-            (draw.min.y * dpi_scale).round() / dpi_scale,
+            (rect.min.x * dpi_scale).round() / dpi_scale,
+            (rect.min.y * dpi_scale).round() / dpi_scale,
         );
-        Rect::from_min_size(snapped_min, draw.size())
+        Rect::from_min_size(snapped_min, rect.size())
     }
 
     fn checked_region(

@@ -257,6 +257,15 @@ pub enum GameEvent {
     /// decodes the dungeon/monument name and the popper.
     AreaUnlockBroadcast { message: String },
 
+    /// A player callout/ping notification (Notification effect 10). The message
+    /// carries the callout payload (e.g. a dungeon drop ping); the sender and
+    /// star count identify the pinging player.
+    PlayerCallout {
+        message: String,
+        sender_object_id: i32,
+        number_of_stars: i32,
+    },
+
     /// Another player requested a trade (TradeRequested packet).
     TradeRequested { name: String },
 
@@ -1172,6 +1181,12 @@ impl PacketRouter {
                     RouteResult::Routed(vec![GameEvent::PortalOpened {
                         message: n.message.clone(),
                         picture_type: n.picture_type,
+                    }])
+                } else if n.effect == 10 {
+                    RouteResult::Routed(vec![GameEvent::PlayerCallout {
+                        message: n.message.clone(),
+                        sender_object_id: n.sender_object_id,
+                        number_of_stars: n.number_of_stars,
                     }])
                 } else if n.effect == 1
                     && (n.message.contains("s.dungeon_unlocked_by")
@@ -2284,6 +2299,38 @@ mod tests {
                     assert_eq!(*picture_type, 1837);
                 }
                 other => panic!("Expected PlayerDeathAnnounced, got {:?}", other),
+            },
+            RouteResult::Unmapped => panic!("Expected Routed"),
+        }
+    }
+
+    #[test]
+    fn player_callout_notification_emits_callout() {
+        let mut router = PacketRouter::new();
+        let mut session = make_session();
+
+        let packet = ParsedPacket::Notification(NotificationPacket {
+            effect: 10,
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 1234,
+            number_of_stars: 42,
+            ..Default::default()
+        });
+
+        match router.route(&packet, &mut session) {
+            RouteResult::Routed(events) => match &events[0] {
+                GameEvent::PlayerCallout {
+                    message,
+                    sender_object_id,
+                    number_of_stars,
+                } => {
+                    assert!(message.contains("Woodland Labyrinth"));
+                    assert_eq!(*sender_object_id, 1234);
+                    assert_eq!(*number_of_stars, 42);
+                }
+                other => panic!("Expected PlayerCallout, got {:?}", other),
             },
             RouteResult::Unmapped => panic!("Expected Routed"),
         }

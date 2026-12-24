@@ -51,6 +51,27 @@ const FAME_PLUS_GUTTER: f32 = 11.0;
 /// [`CARD_PADDING`], so the card's height does not change with it.
 const CARD_FRAME_PADDING_X: i8 = (CARD_PADDING as i8) + 4;
 
+/// Top-right `...` menu button geometry on full character cards.
+const CARD_MENU_BUTTON_SIZE: egui::Vec2 = egui::vec2(22.0, 20.0);
+const CARD_MENU_BUTTON_INSET: f32 = 3.0;
+
+/// Fixed width of a character card's context menu.
+const CONTEXT_MENU_WIDTH: f32 = 180.0;
+
+/// How the character card context menu was opened. Both right-click and the
+/// card's `...` button open with the menu's top-left corner at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CharacterContextMenuAnchor {
+    Pointer(egui::Pos2),
+    Button(egui::Pos2),
+}
+
+fn character_context_menu_pos(anchor: CharacterContextMenuAnchor) -> egui::Pos2 {
+    match anchor {
+        CharacterContextMenuAnchor::Pointer(pos) | CharacterContextMenuAnchor::Button(pos) => pos,
+    }
+}
+
 /// Biome display names, in the order shown in the BIOME ENEMY KILLS column.
 /// Used to size the MISC STATS label cell so its value column lines up with
 /// the biome kill counts above it.
@@ -468,8 +489,8 @@ pub struct CharactersPanel {
     dragging_char_id: Option<i32>,
     /// Index where drop would occur (for visual indicator)
     drop_target_index: Option<usize>,
-    /// Position where context menu was opened (for showing at click location)
-    context_menu_pos: Option<egui::Pos2>,
+    /// Where the open context menu is anchored (cursor or `...` button).
+    context_menu_anchor: Option<CharacterContextMenuAnchor>,
     /// Character ID whose context menu is open (None = no menu)
     context_menu_char_id: Option<i32>,
     /// Pending action to return from render
@@ -576,7 +597,7 @@ impl CharactersPanel {
             stats_modal_opened_frame: 0,
             dragging_char_id: None,
             drop_target_index: None,
-            context_menu_pos: None,
+            context_menu_anchor: None,
             context_menu_char_id: None,
             pending_action: None,
             cached_regular_count,
@@ -959,11 +980,38 @@ impl CharactersPanel {
 
     /// Remove a dead character from the cache.
     pub fn remove_character(&mut self, char_id: i32) {
+        if self.context_menu_char_id == Some(char_id) {
+            self.close_character_context_menu();
+        }
         std::sync::Arc::make_mut(&mut self.account_data)
             .characters_mut()
             .remove_character(char_id);
         self.recompute_tab_counts();
         self.pending_edits.push(AppAction::RemoveCharacter(char_id));
+    }
+
+    fn close_character_context_menu(&mut self) {
+        self.context_menu_char_id = None;
+        self.context_menu_anchor = None;
+    }
+
+    fn open_character_context_menu_at_pointer(&mut self, char_id: i32, pos: egui::Pos2) {
+        self.context_menu_char_id = Some(char_id);
+        self.context_menu_anchor = Some(CharacterContextMenuAnchor::Pointer(pos));
+    }
+
+    fn toggle_character_context_menu_from_button(&mut self, char_id: i32, pos: egui::Pos2) {
+        if self.context_menu_char_id == Some(char_id)
+            && matches!(
+                self.context_menu_anchor,
+                Some(CharacterContextMenuAnchor::Button(_))
+            )
+        {
+            self.close_character_context_menu();
+        } else {
+            self.context_menu_char_id = Some(char_id);
+            self.context_menu_anchor = Some(CharacterContextMenuAnchor::Button(pos));
+        }
     }
 
     /// Check for completed API fetch.
@@ -1153,13 +1201,14 @@ impl CharactersPanel {
         access_token: &Option<String>,
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) -> Option<CharacterAction> {
         // API results are polled at the App level (forwarded to the processor),
         // so the panel must not consume them here.
 
         // If viewing stats for a character, show full-panel stats view
         if self.viewing_stats_for.is_some() {
-            self.render_stats_view(ui, sprite_renderer, shadcn);
+            self.render_stats_view(ui, sprite_renderer, shadcn, image_clip);
             return self.pending_action.take();
         }
 
@@ -2085,17 +2134,40 @@ impl CharactersPanel {
 
         let card_rect = frame_response.response.rect;
 
+        // Top-right `...` menu button: fixed relative to the card and painted
+        // above the card content. The header reserves its width in the top row
+        // so it never covers the name or LIVE/DEAD badges.
+        let menu_button_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                card_rect.right() - CARD_MENU_BUTTON_INSET - CARD_MENU_BUTTON_SIZE.x,
+                card_rect.top() + CARD_MENU_BUTTON_INSET,
+            ),
+            CARD_MENU_BUTTON_SIZE,
+        );
+        let mut menu_button_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(menu_button_rect).layout(
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            ));
+        let menu_button_resp = shadcn.btn_small(&mut menu_button_ui, RichText::new("...").small());
+        let menu_button_clicked = menu_button_resp.clicked();
+
         // Handle drag interaction manually (left-click only)
         // Check if primary button is down and we're over this card
         // Don't use ui.interact() as it would block hover events for inner item tooltips
         let pointer_over_card = ui.rect_contains_pointer(card_rect);
+        let pointer_over_menu_button = ui.rect_contains_pointer(menu_button_rect);
         // Dragging only applies in Custom sort mode outside the Graveyard tab.
         let drag_enabled = !is_graveyard && self.sort_mode.allows_drag();
-        // Show a move cursor on hover to signal the card can be dragged.
-        if drag_enabled && pointer_over_card {
+        // Show a move cursor on hover to signal the card can be dragged, except
+        // over the menu button which has its own clickable affordance.
+        if drag_enabled && pointer_over_card && !pointer_over_menu_button {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Move);
         }
-        if drag_enabled && pointer_over_card && ui.input(|i| i.pointer.primary_down()) {
+        if drag_enabled
+            && pointer_over_card
+            && !pointer_over_menu_button
+            && ui.input(|i| i.pointer.primary_down())
+        {
             // Start drag if not already dragging and mouse has moved
             if self.dragging_char_id.is_none() {
                 let drag_delta = ui.input(|i| i.pointer.delta());
@@ -2105,17 +2177,31 @@ impl CharactersPanel {
             }
         }
 
-        // Right-click context menu - show at click position
+        // Right-click context menu - show at click position and override any
+        // button-opened menu. The `...` button opens the same menu at the same
+        // cursor position and toggles closed on a second click.
         let right_clicked = pointer_over_card && ui.input(|i| i.pointer.secondary_clicked());
-
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         if right_clicked {
-            self.context_menu_pos = ui.input(|i| i.pointer.hover_pos());
-            self.context_menu_char_id = Some(char_id);
+            let pos = pointer_pos.unwrap_or(card_rect.center());
+            self.open_character_context_menu_at_pointer(char_id, pos);
+        } else if menu_button_clicked {
+            let pos = pointer_pos.unwrap_or_else(|| menu_button_rect.center());
+            self.toggle_character_context_menu_from_button(char_id, pos);
+        }
+
+        // The menu opens at the cursor on top of the button; suppress the
+        // button's tooltip while its menu is open so the two never overlap.
+        if self.context_menu_char_id != Some(char_id) {
+            menu_button_resp.hover_tip("Character actions");
         }
 
         // Show popup if this card's menu is open
         if self.context_menu_char_id == Some(char_id) {
-            let menu_pos = self.context_menu_pos.unwrap_or(card_rect.center());
+            let menu_pos = self
+                .context_menu_anchor
+                .map(character_context_menu_pos)
+                .unwrap_or_else(|| card_rect.center());
             let popup_id = ui.id().with(("char_context_menu", char_id));
 
             let area_resp = egui::Area::new(popup_id)
@@ -2126,13 +2212,13 @@ impl CharactersPanel {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         // Constrain popup to fixed width to prevent stretching
                         ui.allocate_ui_with_layout(
-                            egui::vec2(180.0, 0.0),
+                            egui::vec2(CONTEXT_MENU_WIDTH, 0.0),
                             egui::Layout::top_down(egui::Align::LEFT),
                             |ui| {
                                 if shadcn.btn(ui, "📊 View Stats").clicked() {
                                     self.viewing_stats_for = Some(char_id);
                                     self.stats_modal_opened_frame = ui.ctx().cumulative_frame_nr();
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "📦 View Loot").clicked() {
                                     let char_name =
@@ -2140,14 +2226,14 @@ impl CharactersPanel {
                                     self.pending_action = Some(CharacterAction::ViewLoot(
                                         char_id, char_name, icon_id,
                                     ));
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "⚔ View boss fights").clicked() {
                                     let char_name =
                                         custom_label.clone().unwrap_or(class_name.clone());
                                     self.pending_action =
                                         Some(CharacterAction::ViewFights(char_id, char_name));
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "✏ Edit Label").clicked() {
                                     self.editing_label = Some(char_id);
@@ -2155,13 +2241,13 @@ impl CharactersPanel {
                                     self.label_dialog_focus = true;
                                     self.label_edit_buffer =
                                         custom_label.clone().unwrap_or(class_name.clone());
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if char.is_dead {
                                     ui.separator();
                                     if shadcn.btn(ui, "💀 Remove Dead Character").clicked() {
                                         self.remove_character(char_id);
-                                        self.context_menu_char_id = None;
+                                        self.close_character_context_menu();
                                     }
                                 }
                             },
@@ -2169,13 +2255,15 @@ impl CharactersPanel {
                     });
                 });
 
-            // Close when clicking outside the popup area
+            // Close when clicking outside the popup area. Do not treat a press
+            // on this card's `...` button as an outside click: its release
+            // toggles the menu closed. A right-click always takes precedence.
             let popup_rect = area_resp.response.rect;
             if ui.input(|i| i.pointer.any_pressed()) && !right_clicked {
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
                 if let Some(pos) = pointer_pos {
-                    if !popup_rect.contains(pos) {
-                        self.context_menu_char_id = None;
+                    if !popup_rect.contains(pos) && !menu_button_rect.contains(pos) {
+                        self.close_character_context_menu();
                     }
                 }
             }
@@ -2190,8 +2278,25 @@ impl CharactersPanel {
         ui: &mut egui::Ui,
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
-        let Some(char_id) = self.viewing_stats_for else {
+        self.render_stats_view_with_clip(ui, sprite_renderer, shadcn, image_clip, None);
+    }
+
+    fn render_stats_view_with_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        sprite_renderer: &mut SpriteRenderer,
+        shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
+        mut clip: Option<&mut crate::image_clip::ClipRenderState>,
+    ) {
+        let clip_mode = clip.is_some();
+        let clip_char_id = clip.as_ref().and_then(|clip| match &clip.target {
+            crate::image_clip::ClipTarget::CharacterStats { char_id } => Some(*char_id),
+            _ => None,
+        });
+        let Some(char_id) = clip_char_id.or(self.viewing_stats_for) else {
             return;
         };
 
@@ -2202,7 +2307,9 @@ impl CharactersPanel {
             .find_any_character(char_id)
             .cloned();
         let Some(char) = char_data else {
-            self.viewing_stats_for = None;
+            if !clip_mode {
+                self.viewing_stats_for = None;
+            }
             return;
         };
 
@@ -2314,6 +2421,17 @@ impl CharactersPanel {
                         "Show the Gear / Exalts / Crucible columns in ATTRIBUTES. \
                          Off shows only the total stat values.",
                     );
+
+                if !clip_mode {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::CharacterStats { char_id },
+                        image_clip,
+                    );
+                }
             });
         });
         if nav_back {
@@ -2448,20 +2566,40 @@ impl CharactersPanel {
             .map(|b| self.stats_block_column[b] + 1)
             .max()
             .unwrap_or(0);
-        let displayed_cols = fit_cols.max(used_cols + 1);
+        let displayed_cols = if clip_mode {
+            used_cols.max(1)
+        } else {
+            fit_cols.max(used_cols + 1)
+        };
         let mut new_widths = self.stats_block_widths;
         // Rendered card rects (block, rect) and per-column rects for drag/drop.
         let mut block_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut col_rects: Vec<egui::Rect> = Vec::new();
 
-        ScrollArea::both()
-            .id_salt(("stats_view_scroll", self.stats_modal_opened_frame))
-            .max_height(available_height)
-            .auto_shrink([false, true])
-            .scroll_source(egui::containers::scroll_area::ScrollSource {
-                drag: false,
-                ..egui::containers::scroll_area::ScrollSource::ALL
-            })
+        let clip_offset = clip
+            .as_ref()
+            .map(|clip| clip.offset)
+            .unwrap_or(egui::Vec2::ZERO);
+        let scroll_area = if clip_mode {
+            ScrollArea::both()
+                .id_salt("image_clip_stats_scroll")
+                .max_height(available_height)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .scroll_offset(clip_offset)
+        } else {
+            ScrollArea::both()
+                .id_salt(("stats_view_scroll", self.stats_modal_opened_frame))
+                .max_height(available_height)
+                .auto_shrink([false, true])
+                .scroll_source(egui::containers::scroll_area::ScrollSource {
+                    drag: false,
+                    ..egui::containers::scroll_area::ScrollSource::ALL
+                })
+        };
+        let scroll_out = scroll_area
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     if let Some(ref stats) = stats {
@@ -2589,7 +2727,9 @@ impl CharactersPanel {
                                     // the edge-drag strips at the corner. Painted
                                     // via interact (not ui.put) so they don't
                                     // allocate layout space and shift later cards.
-                                    Self::render_card_copy_buttons(ui, block, card_rect, Some(stats), &char.pc_stats_raw);
+                                    if !clip_mode {
+                                        Self::render_card_copy_buttons(ui, block, card_rect, Some(stats), &char.pc_stats_raw);
+                                    }
                                     block_rects.push((block, card_rect));
                                 }
                             }).response;
@@ -2672,8 +2812,48 @@ impl CharactersPanel {
                             }
                         });
                     }
+                    if clip_mode {
+                        ui.add_space(
+                            crate::image_clip::TRIM_RIGHT_PAD_PX as f32
+                                / ui.ctx().pixels_per_point(),
+                        );
+                    }
                 });
+                if clip_mode {
+                    ui.add_space(
+                        crate::image_clip::TRIM_RIGHT_PAD_PX as f32
+                            / ui.ctx().pixels_per_point(),
+                    );
+                }
             });
+
+        if let Some(clip) = clip.as_deref_mut() {
+            clip.report.viewport_rect = scroll_out.inner_rect;
+            clip.report.viewport_size = scroll_out.inner_rect.size();
+            clip.report.content_size = scroll_out.content_size;
+            clip.report.applied_offset = scroll_out.state.offset;
+            let offset = scroll_out.state.offset;
+            let measured_right = block_rects
+                .iter()
+                .map(|(_, rect)| rect.right())
+                .fold(0.0_f32, f32::max);
+            clip.report.content_width = Some(if measured_right > 0.0 {
+                (measured_right - scroll_out.inner_rect.left() + offset.x).max(1.0)
+            } else {
+                scroll_out.content_size.x.max(1.0)
+            });
+            let measured_bottom = block_rects
+                .iter()
+                .map(|(_, rect)| rect.bottom())
+                .fold(0.0_f32, f32::max);
+            if measured_bottom > 0.0 {
+                clip.report.content_height =
+                    Some((measured_bottom - scroll_out.inner_rect.top() + offset.y).max(1.0));
+            }
+        }
+        if clip_mode {
+            return;
+        }
 
         // Persist measured widths for next frame's per-column width unifying.
         // Repaint once when they shift materially so columns resize promptly.
@@ -4267,7 +4447,33 @@ impl Panel for CharactersPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
         let mut actions = Vec::new();
 
-        if let Some(action) = self.render(ui, ctx.access_token, ctx.sprite_renderer, ctx.shadcn) {
+        if let Some(mut clip) = ctx.clip.take() {
+            if matches!(
+                clip.target,
+                crate::image_clip::ClipTarget::CharacterStats { .. }
+            ) {
+                let sprite_renderer = &mut *ctx.sprite_renderer;
+                let shadcn = &*ctx.shadcn;
+                let image_clip = &mut *ctx.image_clip;
+                self.render_stats_view_with_clip(
+                    ui,
+                    sprite_renderer,
+                    shadcn,
+                    image_clip,
+                    Some(&mut clip),
+                );
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
+
+        if let Some(action) = self.render(
+            ui,
+            ctx.access_token,
+            ctx.sprite_renderer,
+            ctx.shadcn,
+            ctx.image_clip,
+        ) {
             match action {
                 CharacterAction::ViewLoot(char_id, char_name, icon_id) => {
                     actions.push(AppAction::ViewCharacterLoot {
@@ -4516,5 +4722,48 @@ mod tests {
             lefts.windows(2).all(|w| w[0] < w[1]),
             "cards did not advance along their row: {lefts:?}"
         );
+    }
+
+    #[test]
+    fn context_menu_button_and_right_click_use_identical_cursor_alignment() {
+        let pos = egui::pos2(300.0, 100.0);
+        let pointer_menu = character_context_menu_pos(CharacterContextMenuAnchor::Pointer(pos));
+        let button_menu = character_context_menu_pos(CharacterContextMenuAnchor::Button(pos));
+        assert_eq!(pointer_menu, pos);
+        assert_eq!(button_menu, pointer_menu);
+    }
+
+    #[test]
+    fn context_menu_button_toggles_and_right_click_overrides_it() {
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+
+        let button_pos = egui::pos2(100.0, 50.0);
+        panel.toggle_character_context_menu_from_button(1, button_pos);
+        assert_eq!(panel.context_menu_char_id, Some(1));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Button(button_pos))
+        );
+
+        // A right click on another card replaces the open menu and its anchor.
+        let pointer = egui::pos2(120.0, 80.0);
+        panel.open_character_context_menu_at_pointer(2, pointer);
+        assert_eq!(panel.context_menu_char_id, Some(2));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Pointer(pointer))
+        );
+
+        // Clicking the card's button switches a pointer-opened menu to the
+        // button anchor; clicking it again closes the menu.
+        panel.toggle_character_context_menu_from_button(2, button_pos);
+        assert_eq!(panel.context_menu_char_id, Some(2));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Button(button_pos))
+        );
+        panel.toggle_character_context_menu_from_button(2, button_pos);
+        assert_eq!(panel.context_menu_char_id, None);
+        assert_eq!(panel.context_menu_anchor, None);
     }
 }

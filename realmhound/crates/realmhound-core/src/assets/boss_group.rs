@@ -227,6 +227,18 @@ impl BossGroup {
     }
 }
 
+/// Object type of Jotunn, the winter Runic Tundra event boss.
+pub const JOTUNN_BOSS_ID: i32 = 42371;
+
+/// Object type of Snowy the Frost God, the Oryxmas realm event boss.
+pub const SNOWY_FROST_GOD_BOSS_ID: i32 = 25611;
+
+/// Object type of Jack Frost, the player-summoned Oryxmas realm event boss.
+pub const JACK_FROST_BOSS_ID: i32 = 46045;
+
+/// Object type of Permafrost Lord, the Oryxmas realm event boss.
+pub const PERMAFROST_LORD_BOSS_ID: i32 = 3871;
+
 /// In-game object type of the Kogbold Expedition Engine locomotive (`0x3987`,
 /// id_name "Train Encounter"). The realm train is spawned, tracked and labeled
 /// under several segment object types whose sprites are mid-train cars, so
@@ -1172,13 +1184,14 @@ pub const SEASONAL_NOTIFY_EXCLUDED_IDS: &[i32] = &[
 /// duplicates.
 const SPECIAL_BOSS_CATALOG: &[(i32, &str)] = &[
     (44020, "The Glitch"),
-    (42371, "Jotunn"),
+    (JOTUNN_BOSS_ID, "Jotunn"),
     (42255, "The Hemomancer"),
     (38282, "Pitchfork Pete"),
     (38283, "Sticky Fudgefoot"),
     (38284, "Crackjaw Gregg"),
     (39828, "Ice Sculpture"),
     (19247, "Prismimic"),
+    (19246, "The Keyper"),
     (19233, "Keyper Towers"),
     (8813, "Dimitus"),
     (49755, "The Wanderer"),

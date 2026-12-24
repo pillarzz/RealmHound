@@ -74,6 +74,7 @@ fn run_frame(
 
     let full_output = ctx.run(raw_input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
+            let mut image_clip = crate::image_clip::ImageClipController::default();
             let mut panel_ctx = PanelContext {
                 sprite_renderer,
                 access_token: &None,
@@ -89,6 +90,8 @@ fn run_frame(
                 mission_view,
                 live_char_id: None,
                 api_refresh_allowed: false,
+                image_clip: &mut image_clip,
+                clip: None,
             };
             let s0 = Instant::now();
             let _ = panel.show(ui, &mut panel_ctx);

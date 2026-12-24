@@ -181,6 +181,30 @@ pub fn set_text(text: &str) -> bool {
     }
 }
 
+/// Put an opaque RGBA image on the clipboard. Returns whether the write succeeded.
+///
+/// Called from a background thread by the image-clip controller so the UI does
+/// not block while another process holds the clipboard.
+pub fn set_image(width: usize, height: usize, rgba: Vec<u8>) -> bool {
+    if width == 0 || height == 0 || rgba.len() != width.saturating_mul(height).saturating_mul(4) {
+        tracing::warn!("[CLIPBOARD] Image copy failed: invalid image dimensions");
+        return false;
+    }
+    match arboard::Clipboard::new().and_then(|mut clipboard| {
+        clipboard.set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: rgba.into(),
+        })
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("[CLIPBOARD] Image copy failed: {error}");
+            false
+        }
+    }
+}
+
 /// Empty the clipboard, but only while it still holds exactly `copied`.
 /// Returns whether it was cleared.
 #[cfg(not(windows))]

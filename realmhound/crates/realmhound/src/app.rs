@@ -12,6 +12,9 @@ const THIRD_PARTY_LICENSES: &str = include_str!("../../../../THIRD-PARTY-LICENSE
 /// it exists (Windows only), so these two are all every platform is guaranteed:
 /// a glyph outside them renders as a tofu box on macOS and Linux.
 pub(crate) const NOTO_SANS: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+/// Room for a few emote codes, which can take over 20 characters each.
+const CUSTOM_NAME_MAX_CHARS: usize = 50;
+
 pub(crate) const NOTO_EMOJI: &[u8] = include_bytes!("../assets/NotoEmoji-Regular.ttf");
 
 use crate::audio::{AudioHandle, AudioSender};
@@ -20,6 +23,7 @@ use crate::modals::{ModalState, SettingsCategory};
 use crate::panels::characters::CharactersPanel;
 use crate::panels::chat::ChatPanel;
 use crate::panels::combat_history::CombatHistoryPanel;
+use crate::panels::emote_picker;
 use crate::panels::exaltations::ExaltationsPanel;
 use crate::panels::live_feed::LiveFeedPanel;
 use crate::panels::loot::LootPanel;
@@ -797,6 +801,8 @@ pub struct RealmHoundApp {
     missions_panel: crate::panels::missions::MissionsPanel,
     /// Captured access token from HELLO packet (for API calls)
     captured_access_token: Option<String>,
+    /// Emote codes for the callout name editors. Empty until first used.
+    emote_catalog: Arc<emote_picker::EmoteCatalog>,
     /// Time the current access token was captured (if known), from the worker's
     /// snapshot so a stalled UI cannot renew it.
     token_captured_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1364,6 +1370,7 @@ impl RealmHoundApp {
             pet_yard_panel: PetYardPanel::new(),
             missions_panel,
             captured_access_token,
+            emote_catalog: Arc::default(),
             token_captured_at,
             owned_token_gen: 0,
             owned_party_rev: 0,
@@ -3536,6 +3543,14 @@ impl RealmHoundApp {
         out
     }
 
+    /// Emote codes from the game assets, read once they are available.
+    fn emote_catalog(&mut self) -> Arc<emote_picker::EmoteCatalog> {
+        if self.emote_catalog.is_empty() {
+            self.emote_catalog = Arc::new(emote_picker::EmoteCatalog::load(get_asset_manager()));
+        }
+        Arc::clone(&self.emote_catalog)
+    }
+
     /// Render the searchable slang-name override editor used by both the Dungeon
     /// and Event callout cards. Presents a search box over all `entries`
     /// (display name, default short) A-Z; picking one reveals a single editable
@@ -3553,6 +3568,13 @@ impl RealmHoundApp {
         search_hint: &str,
     ) -> bool {
         let mut changed = false;
+        let emotes = self.emote_catalog();
+        let owned_emotes: std::collections::HashSet<i32> = self
+            .account_data
+            .owned_wardrobe_ids
+            .iter()
+            .copied()
+            .collect();
         let sel_id = egui::Id::new((id_prefix, "slang_selected"));
         let mut selected: String = ui.data_mut(|d| d.get_temp(sel_id).unwrap_or_default());
 
@@ -3593,6 +3615,9 @@ impl RealmHoundApp {
                 } else {
                     overrides.get(disp).cloned().unwrap_or_default()
                 };
+                let open_id = egui::Id::new((id_prefix, "emote_picker_open"));
+                let mut picker_open: bool = ui.data_mut(|d| d.get_temp(open_id).unwrap_or(false));
+                let mut edited = false;
                 ui.add_space(4.0);
                 shadcn.field_row(ui, |ui| {
                     self.render_picker_icon(ui, icon, disp, 22.0);
@@ -3602,23 +3627,54 @@ impl RealmHoundApp {
                     } else {
                         default_short
                     };
-                    if shadcn
-                        .text_edit_counted(ui, &mut text, 24, 120.0, Some(hint))
-                        .changed()
+                    edited = shadcn
+                        .text_edit_counted(ui, &mut text, CUSTOM_NAME_MAX_CHARS, 330.0, Some(hint))
+                        .changed();
+                    if emote_picker::render_button(
+                        ui,
+                        &mut self.sprite_renderer,
+                        &emotes,
+                        picker_open,
+                    )
+                    .clicked()
                     {
-                        let t = text.trim();
-                        if t.is_empty() {
-                            overrides.remove(disp);
-                        } else {
-                            overrides.insert(disp.to_string(), t.to_string());
-                        }
-                        changed = true;
+                        picker_open = !picker_open;
                     }
                     if shadcn.btn_small(ui, "Done").clicked() || shadcn.btn_x(ui).clicked() {
                         selected.clear();
+                        picker_open = false;
                     }
                 });
+                if picker_open {
+                    let search_id = egui::Id::new((id_prefix, "emote_picker_search"));
+                    let mut search: String =
+                        ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
+                    let picked = emote_picker::render_picker(
+                        ui,
+                        &mut self.sprite_renderer,
+                        &emotes,
+                        &owned_emotes,
+                        &mut search,
+                    );
+                    if let Some(longer) = picked.and_then(|code| {
+                        emote_picker::append_code(&text, &code, CUSTOM_NAME_MAX_CHARS)
+                    }) {
+                        text = longer;
+                        edited = true;
+                    }
+                    ui.data_mut(|d| d.insert_temp(search_id, search));
+                }
+                if edited {
+                    let t = text.trim();
+                    if t.is_empty() {
+                        overrides.remove(disp);
+                    } else {
+                        overrides.insert(disp.to_string(), t.to_string());
+                    }
+                    changed = true;
+                }
                 ui.data_mut(|d| {
+                    d.insert_temp(open_id, picker_open);
                     d.insert_temp(buf_id, text);
                     d.insert_temp(buf_for_id, selected.clone());
                 });
@@ -3638,7 +3694,17 @@ impl RealmHoundApp {
             for (disp, val) in items {
                 ui.horizontal(|ui| {
                     self.render_picker_icon(ui, icon, &disp, 18.0);
-                    ui.label(RichText::new(format!("{disp}  ->  {val}")).small());
+                    ui.label(RichText::new(format!("{disp}  ->")).small());
+                    emote_picker::render_text(
+                        ui,
+                        &mut self.sprite_renderer,
+                        &emotes,
+                        &owned_emotes,
+                        &val,
+                    );
+                    if shadcn.btn_small(ui, "Edit").clicked() {
+                        selected = disp.clone();
+                    }
                     if shadcn.btn_x(ui).clicked() {
                         to_remove = Some(disp.clone());
                     }

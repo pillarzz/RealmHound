@@ -9,6 +9,7 @@ pub mod chat;
 pub mod combat_history;
 pub mod derived_stats;
 pub mod dungeon_callout;
+pub(crate) mod emote_picker;
 pub mod event_call;
 pub mod exalt_view;
 pub mod exaltations;

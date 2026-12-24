@@ -941,8 +941,13 @@ impl Shadcn {
         desired_width: f32,
         hint: Option<&str>,
     ) -> Response {
+        // The right margin keeps long text clear of the counter.
         let mut edit = egui::TextEdit::singleline(text)
             .char_limit(char_limit)
+            .margin(egui::Margin {
+                right: 26,
+                ..egui::Margin::symmetric(4, 2)
+            })
             .desired_width(desired_width);
         if let Some(h) = hint {
             edit = edit.hint_text(h);

@@ -4265,6 +4265,17 @@ impl AssetManager {
             .and_then(|list| list.id_for_name(id_name))
     }
 
+    /// `(id, internal name)` of every object in an object class, e.g. "Emote".
+    pub fn objects_of_class(&self, class: &str) -> Vec<(i32, String)> {
+        self.try_load();
+        let guard = self.objects.read().unwrap();
+        let objects = guard.iter().flat_map(|list| list.iter());
+        objects
+            .filter(|object| object.class == class)
+            .map(|object| (object.id, object.id_name.clone()))
+            .collect()
+    }
+
     /// Get object ID by display name (the in-game item name, e.g. "Crown").
     pub fn object_id_for_display_name(&self, display_name: &str) -> Option<i32> {
         self.try_load();

@@ -693,8 +693,11 @@ fn render_skin(
     } else {
         sprites.draw_outlined_sprite_in_rect_tinted(ui, id, rect, MISSING_TINT);
     }
-    ui.interact(rect, ui.id().with(("skin", id)), Sense::hover())
-        .hover_tip_ui(|ui| {
+    let response = ui.interact(rect, ui.id().with(("skin", id)), Sense::hover());
+    // egui's own hover tooltips wait until the pointer rests. These follow it, so
+    // the grid can be scanned.
+    if response.hovered() {
+        egui::Tooltip::for_widget(&response).show(|ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
                 sprites.draw_outlined_sprite_in_rect(ui, id, rect);
@@ -708,6 +711,7 @@ fn render_skin(
                 });
             });
         });
+    }
 }
 
 #[cfg(test)]

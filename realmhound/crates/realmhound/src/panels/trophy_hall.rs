@@ -301,6 +301,7 @@ impl TrophyHallPanel {
         &mut self,
         loot_db: Option<&LootDatabase>,
         account_data: &AccountData,
+        account_epoch: u64,
         combat_db: Option<&realmhound_core::combat::CombatDatabase>,
     ) {
         // Auto-load RealmShark data from the selected account's import path.
@@ -314,11 +315,10 @@ impl TrophyHallPanel {
         }
 
         let current_drop_id = loot_db.and_then(|db| db.last_drop_id().ok().flatten());
-        let account_gen = account_data.generation;
         let dungeon_time_sig = combat_db.and_then(|db| db.dungeon_time_signature().ok());
 
         let stale = self.cached_drop_id != current_drop_id
-            || self.cached_account_gen != account_gen
+            || self.cached_account_gen != account_epoch
             || self.cached_data_source != Some(self.data_source)
             || self.cached_dungeon_time_sig != dungeon_time_sig
             || self.force_rebuild;
@@ -332,7 +332,7 @@ impl TrophyHallPanel {
         self.rebuild_index(loot_db, account_data, combat_db);
 
         self.cached_drop_id = current_drop_id;
-        self.cached_account_gen = account_gen;
+        self.cached_account_gen = account_epoch;
         self.cached_data_source = Some(self.data_source);
         self.cached_dungeon_time_sig = dungeon_time_sig;
         self.force_rebuild = false;
@@ -2660,7 +2660,12 @@ impl TrophyHallPanel {
 
 impl Panel for TrophyHallPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
-        self.refresh_if_stale(ctx.loot_database, ctx.account_data, ctx.combat_database);
+        self.refresh_if_stale(
+            ctx.loot_database,
+            ctx.account_data,
+            ctx.account_epoch,
+            ctx.combat_database,
+        );
 
         if let Some(mut clip) = ctx.clip.take() {
             match clip.target.clone() {
@@ -3050,7 +3055,7 @@ mod gating_tests {
         let mut panel = TrophyHallPanel::new();
         panel.set_realmshark_import_path(Some(import_path));
 
-        panel.refresh_if_stale(None, &AccountData::new(), None);
+        panel.refresh_if_stale(None, &AccountData::new(), 0, None);
 
         assert!(panel.realmshark_loaded());
     }

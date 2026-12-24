@@ -1317,15 +1317,15 @@ impl FlatLayoutMigration {
             let text = String::from_utf8_lossy(&bytes);
             let cache = parse_legacy_character_cache(&text)
                 .map_err(|source| MigrationError::JsonInvalid { source })?;
-            data.characters = cache;
+            data.characters = std::sync::Arc::new(cache);
             data.last_api_update = data.characters.last_updated;
         }
         if let Some(bytes) = self.read_optional("live_vault.json")? {
             let text = String::from_utf8_lossy(&bytes);
             let (regular, seasonal) = parse_legacy_vault(&text)
                 .map_err(|source| MigrationError::JsonInvalid { source })?;
-            data.regular_vault = regular;
-            data.seasonal_vault = seasonal;
+            data.regular_vault = std::sync::Arc::new(regular);
+            data.seasonal_vault = std::sync::Arc::new(seasonal);
         }
         write_json_atomic_at(&destination, &data, BackupPolicy::Single)?;
         Ok(())

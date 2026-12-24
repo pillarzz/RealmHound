@@ -56,6 +56,12 @@ pub struct CombatManager {
     loot_path: Option<std::path::PathBuf>,
     totals_sync_cursor: Option<i32>,
     maintenance_log: crate::maintenance::MaintenanceLog,
+    /// True when unprocessed death broadcasts may exist (startup catch-up or new arrival).
+    has_unprocessed_death_broadcasts: bool,
+    /// Earliest timestamp (ms) to run the next remote-death repair pass (throttled to 1 s).
+    next_death_repair_at: i64,
+    /// Earliest timestamp (ms) for coarse hourly DB housekeeping (retention pruning).
+    next_housekeeping_at: i64,
 }
 
 /// Tracks the current dungeon run so its elapsed time can be accumulated into
@@ -95,6 +101,9 @@ impl CombatManager {
             loot_path: None,
             totals_sync_cursor: Some(i32::MIN),
             maintenance_log: crate::maintenance::MaintenanceLog::default(),
+            has_unprocessed_death_broadcasts: false,
+            next_death_repair_at: 0,
+            next_housekeeping_at: 0,
         }
     }
 
@@ -108,6 +117,9 @@ impl CombatManager {
                 self.maintenance_log = crate::maintenance::MaintenanceLog::default();
                 self.database = Some(db);
                 self.loot_path = loot_path.map(std::path::Path::to_path_buf);
+                self.has_unprocessed_death_broadcasts = true;
+                self.next_death_repair_at = 0;
+                self.next_housekeeping_at = 0;
                 tracing::debug!("[COMBAT] Combat history database opened");
             }
             Err(e) => {
@@ -130,6 +142,9 @@ impl CombatManager {
         self.maintenance_log = crate::maintenance::MaintenanceLog::default();
         self.database = Some(db);
         self.loot_path = loot_path.map(std::path::Path::to_path_buf);
+        self.has_unprocessed_death_broadcasts = true;
+        self.next_death_repair_at = 0;
+        self.next_housekeeping_at = 0;
         tracing::debug!("[COMBAT] Combat history database opened (strict)");
         Ok(())
     }
@@ -218,13 +233,16 @@ impl CombatManager {
         }
     }
 
-    /// Reconcile the per-character lifetime close-call totals from the persisted
-    /// fight cards and stage them for the processor to backfill onto the
-    /// character cache (monotonic: raises a tally, never lowers it).
-    fn reconcile_close_calls(&mut self) {
+    /// Reconcile the per-character lifetime close-call totals for the affected
+    /// characters from the indexed `fight_close_calls` ledger and stage them
+    /// for the processor to backfill onto the character cache.
+    fn reconcile_close_calls_for_chars(&mut self, char_ids: &std::collections::HashSet<i32>) {
+        if char_ids.is_empty() {
+            return;
+        }
         if let Some(db) = self.database.as_ref() {
-            match db.reconcile_close_calls() {
-                Ok(totals) => self.pending_close_call_totals = totals,
+            match db.reconcile_close_calls_for_chars(char_ids) {
+                Ok(totals) => self.pending_close_call_totals.extend(totals),
                 Err(e) => tracing::error!("[COMBAT] Failed to reconcile close calls: {}", e),
             }
         }
@@ -663,7 +681,7 @@ impl CombatManager {
     pub fn on_tick(&mut self, time_ms: i64) {
         #[cfg(feature = "latency-diagnostics")]
         let started = std::time::Instant::now();
-        self.persist_death_broadcasts();
+        self.persist_death_broadcasts(time_ms);
         let finished = self.tracker.on_tick(time_ms);
         #[cfg(feature = "latency-diagnostics")]
         let fight_count = finished.len();
@@ -696,39 +714,59 @@ impl CombatManager {
     /// deaths at the end of a clear can be announced in that gap. The repair pass
     /// corrects those rows, and running it per drain also keeps the live session
     /// consistent without waiting for a restart.
-    fn persist_death_broadcasts(&mut self) {
+    fn persist_death_broadcasts(&mut self, now_ms: i64) {
+        const DEATH_REPAIR_RETRY_MS: i64 = 1_000;
+        const HOUSEKEEPING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+
         // Broadcasts stay queued while no database is open so nothing is lost
         // before the account's history is available.
         let Some(db) = self.database.as_mut() else {
             return;
         };
         let pending = self.tracker.take_pending_death_broadcasts();
-        for broadcast in &pending {
-            if let Err(e) = db.insert_death_broadcast(
-                &broadcast.player,
-                &broadcast.killer,
-                broadcast.grave_type,
-                broadcast.time,
-            ) {
-                tracing::error!("[COMBAT] Failed to persist death broadcast: {}", e);
+        if !pending.is_empty() {
+            let batch: Vec<(&str, &str, i32, i64)> = pending
+                .iter()
+                .map(|b| (b.player.as_str(), b.killer.as_str(), b.grave_type, b.time))
+                .collect();
+            if let Err(e) = db.insert_death_broadcasts(&batch) {
+                tracing::error!("[COMBAT] Failed to persist death broadcasts: {}", e);
                 return;
             }
+            self.has_unprocessed_death_broadcasts = true;
+            self.next_death_repair_at = 0;
         }
-        // Run even when this tick had no new broadcast: a previous session may
-        // have left unprocessed rows, and that is the bounded startup catch-up.
-        match db.repair_remote_deaths() {
-            Ok(0) => {}
-            Ok(repaired) => tracing::debug!(
-                "[COMBAT] Applied {} stored death broadcast(s), repaired {} participant(s)",
-                pending.len(),
-                repaired
-            ),
-            Err(e) => tracing::error!("[COMBAT] Failed to repair remote deaths: {}", e),
+        if self.has_unprocessed_death_broadcasts && now_ms >= self.next_death_repair_at {
+            match db.repair_remote_deaths() {
+                Ok(repaired) => {
+                    if repaired > 0 {
+                        tracing::debug!(
+                            "[COMBAT] Applied {} stored death broadcast(s), repaired {} participant(s)",
+                            pending.len(),
+                            repaired
+                        );
+                    }
+                    self.has_unprocessed_death_broadcasts =
+                        db.has_unprocessed_death_broadcasts().unwrap_or(true);
+                    self.next_death_repair_at = now_ms.saturating_add(DEATH_REPAIR_RETRY_MS);
+                }
+                Err(e) => {
+                    tracing::error!("[COMBAT] Failed to repair remote deaths: {}", e);
+                    self.next_death_repair_at = now_ms.saturating_add(DEATH_REPAIR_RETRY_MS);
+                }
+            }
+        }
+        if now_ms >= self.next_housekeeping_at {
+            if let Err(e) = db.prune_old_death_broadcasts() {
+                tracing::error!("[COMBAT] Failed to prune old death broadcasts: {}", e);
+            }
+            self.next_housekeeping_at = now_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
         }
     }
 
     fn persist(&mut self, fights: Vec<CompletedFight>) {
         let mut changed_cards = std::collections::HashSet::new();
+        let mut close_call_chars = std::collections::HashSet::new();
         for fight in fights {
             // Advance the current dungeon run's upper bound as real bosses die,
             // independent of whether the fight is tracked in Combat History.
@@ -760,6 +798,9 @@ impl CombatManager {
             if let Some(db) = self.database.as_mut() {
                 match db.insert_fight(&fight) {
                     Ok(fight_id) => {
+                        if fight.local_close_calls > 0 && fight.local_char_id != 0 {
+                            close_call_chars.insert(fight.local_char_id);
+                        }
                         let selection = fight
                             .encounter_run_id
                             .as_ref()
@@ -784,7 +825,7 @@ impl CombatManager {
             self.apply_pending_kill_proofs();
             let changed_cards: Vec<FightSelection> = changed_cards.into_iter().collect();
             self.reconcile_awards_for_selections(&changed_cards);
-            self.reconcile_close_calls();
+            self.reconcile_close_calls_for_chars(&close_call_chars);
         }
     }
 

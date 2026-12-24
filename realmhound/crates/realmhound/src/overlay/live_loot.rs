@@ -11,11 +11,14 @@
 use std::collections::{HashMap, VecDeque};
 
 use eframe::egui::{self, Color32, RichText};
-use realmhound_core::loot::{LootBagType, LootDropRecord, ProcessedLootDrop};
+#[cfg(test)]
+use realmhound_core::loot::ProcessedLootDrop;
+use realmhound_core::loot::{LootBagType, LootDropRecord};
 
 use crate::panels::live_feed::LootEntry;
 use crate::panels::loot::LootPanel;
 use crate::panels::loot_filters::{LootFilters, PropertyFilters};
+use crate::processing::contract::LiveLootSnapshot;
 use crate::rendering::SpriteRenderer;
 
 use super::{
@@ -31,6 +34,7 @@ const ROW_ICON: f32 = 26.0;
 const SOURCE_ICON: f32 = 20.0;
 /// Hard cap on retained drops. All of them are listed; the scroll area is what
 /// bounds how many are on screen at once.
+#[cfg(test)]
 const MAX_RECENT: usize = 100;
 
 /// Display order, each entry pairing a base bag with its boosted variant. Best
@@ -62,6 +66,9 @@ pub(super) struct LiveLootOverlay {
     recent: VecDeque<RecentDrop>,
     /// Set by the title-bar reset button and consumed on the next render.
     reset_requested: bool,
+    /// Set when a reset happened locally so the caller can forward
+    /// `ControlMsg::ResetLiveLoot` to the worker-owned snapshot.
+    worker_reset_pending: bool,
     /// Bumped whenever `recent` changes, so the cache below can tell it is stale
     /// without comparing the drops themselves.
     revision: u64,
@@ -79,6 +86,11 @@ struct RowCache {
     revision: u64,
     /// Indices into `recent` of the drops the Live Feed would show.
     rows: Vec<usize>,
+    /// Measured height of each row in `rows` (seeded to `ROW_ICON`, updated
+    /// when a wrapped row renders taller). Reset when width or rows change.
+    row_heights: Vec<f32>,
+    /// Last `available_width` (rounded to whole px) used to measure heights.
+    measured_width_px: i32,
 }
 
 /// Borrows everything one frame of the Live Loot overlay needs.
@@ -104,13 +116,32 @@ impl OverlayContent for LiveLootContent<'_> {
 }
 
 impl LiveLootOverlay {
+    /// Replace counts and recent drops from the worker's lossless snapshot.
+    pub(super) fn sync_from_snapshot(&mut self, snap: &LiveLootSnapshot) {
+        self.counts = snap.counts.clone();
+        self.recent = snap
+            .recent
+            .iter()
+            .map(|drop| RecentDrop {
+                bag_type: drop.bag_type,
+                record: LootEntry::from_drop(drop).record,
+            })
+            .collect();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn take_worker_reset(&mut self) -> bool {
+        std::mem::take(&mut self.worker_reset_pending)
+    }
+
+    #[cfg(test)]
     pub(super) fn push(&mut self, drop: &ProcessedLootDrop) {
         let base = base_bag(drop.bag_type);
         *self.counts.entry(base.id()).or_insert(0) += 1;
 
         self.recent.push_front(RecentDrop {
             bag_type: drop.bag_type,
-            record: LootEntry::from_drop(drop).to_drop_record(),
+            record: LootEntry::from_drop(drop).record,
         });
         self.recent.truncate(MAX_RECENT);
         self.revision = self.revision.wrapping_add(1);
@@ -119,6 +150,7 @@ impl LiveLootOverlay {
     pub(super) fn reset(&mut self) {
         self.counts.clear();
         self.recent.clear();
+        self.worker_reset_pending = true;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -167,8 +199,9 @@ impl LiveLootOverlay {
         // only adds to its counter, exactly as in the Live Feed.
         // Every retained drop is offered, not a fixed handful -- the scroll area
         // is what bounds the list, so a taller window simply shows more.
-        self.refresh_rows(filters, properties);
-        let Some(cache) = self.cache.as_ref() else {
+        let avail_w_px = ui.available_width().round() as i32;
+        self.refresh_rows(filters, properties, avail_w_px);
+        let Some(cache) = self.cache.as_mut() else {
             return;
         };
 
@@ -185,7 +218,8 @@ impl LiveLootOverlay {
             super::divider(ui);
         }
 
-        let output = super::scroll_rows(ui, "loot_history", |ui| {
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let output = super::scroll_viewport(ui, "loot_history", |ui, viewport| {
             if cache.rows.is_empty() {
                 // Nothing counted at all reads as "nothing has dropped";
                 // bags counted but no rows means the filters hid them.
@@ -197,8 +231,33 @@ impl LiveLootOverlay {
                 ui.label(row_text(message, Color32::from_gray(120)));
                 return;
             }
-            for index in &cache.rows {
-                if let Some(drop) = self.recent.get(*index) {
+            let n = cache.rows.len();
+            let mut y = 0.0_f32;
+            let mut first = n;
+            let mut top_spacer = 0.0_f32;
+            for i in 0..n {
+                let h = cache.row_heights[i];
+                let step = h + if i + 1 < n { item_spacing_y } else { 0.0 };
+                if y + h >= viewport.min.y - ROW_ICON {
+                    first = i;
+                    top_spacer = y;
+                    break;
+                }
+                y += step;
+            }
+            if top_spacer > 0.0 {
+                ui.add_space(top_spacer);
+            }
+            let mut cur_y = top_spacer;
+            let mut last_rendered = first;
+            for i in first..n {
+                let h = cache.row_heights[i];
+                if cur_y > viewport.max.y + ROW_ICON {
+                    break;
+                }
+                let index = cache.rows[i];
+                let actual_h = if let Some(drop) = self.recent.get(index) {
+                    let start_y = ui.cursor().top();
                     LootPanel::render_compact_drop_row(
                         ui,
                         &drop.record,
@@ -220,6 +279,24 @@ impl LiveLootOverlay {
                             }
                         },
                     );
+                    (ui.cursor().top() - start_y - item_spacing_y).max(ROW_ICON)
+                } else {
+                    h
+                };
+                if (actual_h - cache.row_heights[i]).abs() > 0.5 {
+                    cache.row_heights[i] = actual_h;
+                }
+                cur_y += actual_h + if i + 1 < n { item_spacing_y } else { 0.0 };
+                last_rendered = i + 1;
+            }
+            if last_rendered < n {
+                let mut bottom_spacer = 0.0_f32;
+                for i in last_rendered..n {
+                    bottom_spacer +=
+                        cache.row_heights[i] + if i + 1 < n { item_spacing_y } else { 0.0 };
+                }
+                if bottom_spacer > 0.0 {
+                    ui.add_space(bottom_spacer);
                 }
             }
         });
@@ -229,16 +306,25 @@ impl LiveLootOverlay {
     }
 
     /// Rebuild [`RowCache`] when the retained drops or either filter set moved.
-    fn refresh_rows(&mut self, filters: &LootFilters, properties: &PropertyFilters) {
-        let fresh = self.cache.as_ref().is_some_and(|cache| {
-            cache.revision == self.revision
+    fn refresh_rows(
+        &mut self,
+        filters: &LootFilters,
+        properties: &PropertyFilters,
+        avail_w_px: i32,
+    ) {
+        if let Some(cache) = self.cache.as_mut() {
+            if cache.revision == self.revision
                 && cache.properties == *properties
                 && cache.bags == *filters
-        });
-        if fresh {
-            return;
+            {
+                if cache.measured_width_px != avail_w_px {
+                    cache.measured_width_px = avail_w_px;
+                    cache.row_heights.fill(ROW_ICON);
+                }
+                return;
+            }
         }
-        let rows = self
+        let rows: Vec<usize> = self
             .recent
             .iter()
             .enumerate()
@@ -247,11 +333,14 @@ impl LiveLootOverlay {
             })
             .map(|(index, _)| index)
             .collect();
+        let row_heights = vec![ROW_ICON; rows.len()];
         self.cache = Some(RowCache {
             bags: filters.clone(),
             properties: *properties,
             revision: self.revision,
             rows,
+            row_heights,
+            measured_width_px: avail_w_px,
         });
     }
 }
@@ -448,7 +537,7 @@ mod tests {
             r_divine: false,
             ..PropertyFilters::default()
         };
-        overlay.refresh_rows(&LootFilters::default(), &properties);
+        overlay.refresh_rows(&LootFilters::default(), &properties, 260);
         let rows = &overlay.cache.as_ref().expect("a cache").rows;
         assert_eq!(rows, &vec![1], "only the bag holding the enchanted item");
     }
@@ -468,7 +557,7 @@ mod tests {
         overlay.push(&first);
         overlay.push(&overflow);
 
-        overlay.refresh_rows(&LootFilters::default(), &PropertyFilters::default());
+        overlay.refresh_rows(&LootFilters::default(), &PropertyFilters::default(), 260);
         let rows = &overlay.cache.as_ref().expect("a cache").rows;
         assert_eq!(rows, &vec![0, 1]);
         assert_eq!(overlay.counts.get(&LootBagType::White.id()), Some(&2));
@@ -535,6 +624,8 @@ mod tests {
         overlay.reset();
         assert!(overlay.counts.is_empty());
         assert!(overlay.recent.is_empty());
+        assert!(overlay.take_worker_reset());
+        assert!(!overlay.take_worker_reset());
     }
 
     #[test]
@@ -543,17 +634,17 @@ mod tests {
         let mut properties = PropertyFilters::default();
         let mut overlay = LiveLootOverlay::default();
         overlay.push(&drop_of(LootBagType::Red, "Ring"));
-        overlay.refresh_rows(&bags, &properties);
+        overlay.refresh_rows(&bags, &properties, 260);
         assert_eq!(overlay.cache.as_ref().map(|c| c.rows.len()), Some(1));
 
         // A new drop invalidates the cache.
         overlay.push(&drop_of(LootBagType::Red, "Wand"));
-        overlay.refresh_rows(&bags, &properties);
+        overlay.refresh_rows(&bags, &properties, 260);
         assert_eq!(overlay.cache.as_ref().map(|c| c.rows.len()), Some(2));
 
         // So does narrowing the rarity filter past what the drops carry.
         properties.r_none = false;
-        overlay.refresh_rows(&bags, &properties);
+        overlay.refresh_rows(&bags, &properties, 260);
         assert_eq!(overlay.cache.as_ref().map(|c| c.rows.len()), Some(0));
     }
 }

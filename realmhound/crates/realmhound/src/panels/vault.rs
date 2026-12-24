@@ -161,7 +161,7 @@ pub struct VaultPanel {
     /// Receiver for API results (AccountData, optional XML for caching)
     api_result_rx: Option<mpsc::Receiver<Result<(AccountData, Option<String>), String>>>,
     /// Live vault data from packet capture
-    live_vault_data: Option<LiveVaultData>,
+    live_vault_data: Option<std::sync::Arc<LiveVaultData>>,
     /// Whether live vault data was loaded from cache (vs captured live)
     live_vault_from_cache: bool,
     /// Capture time of the current token (if known), refreshed each frame from
@@ -201,7 +201,7 @@ impl VaultPanel {
             regular_sub_tab: VaultSubTab::Vault,
             seasonal_sub_tab: VaultSubTab::Vault,
             api_result_rx: None,
-            live_vault_data: Some(live_vault_data),
+            live_vault_data: Some(std::sync::Arc::new(live_vault_data)),
             live_vault_from_cache: has_data, // Mark as cached if we have data
             token_captured_at: None,
             char_list_cache_path,
@@ -209,79 +209,65 @@ impl VaultPanel {
         }
     }
 
-    /// Set live vault data captured from packets.
+    /// Set live vault data captured from packets (zero-copy `Arc`).
     ///
     /// The canonical `AccountData` (single source of truth) persists the vault;
     /// there is no separate runtime `live_vault.json` writer.
-    pub fn set_live_vault_data(&mut self, data: LiveVaultData) {
+    pub fn set_live_vault_data(&mut self, data: std::sync::Arc<LiveVaultData>) {
         self.live_vault_data = Some(data);
         self.live_vault_from_cache = false; // This is fresh live data
     }
 
-    /// Update a pet's inventory slot for real-time updates.
-    /// Returns true if the update was successful.
-    pub fn update_pet_inventory_slot(
-        &mut self,
-        pet_instance_id: i32,
-        seasonal: bool,
-        slot: usize,
-        item_id: i32,
-        stack_count: u8,
-    ) -> bool {
-        if let VaultFetchState::Loaded { data, .. } = &mut self.fetch_state {
-            // Find the character with this pet
-            for character in data.characters.iter_mut() {
-                if character.seasonal == seasonal {
-                    if let Some(ref mut pet) = character.pet {
-                        if pet.instance_id == pet_instance_id {
-                            // Ensure inventory is large enough
-                            while pet.inventory.len() <= slot {
-                                pet.inventory.push(PetInventoryItem::empty());
-                            }
-                            // Update the slot
-                            pet.inventory[slot] = PetInventoryItem {
-                                item_id,
-                                unique_id: None,
-                                stack_count,
-                            };
-                            // Keep a live-created placeholder pet visible (widgets
-                            // hide pets with inventory_slots == 0); only grow for a
-                            // real item so an empty update can't over-expand.
-                            if item_id != -1 && pet.inventory_slots < (slot as i32 + 1) {
-                                pet.inventory_slots = slot as i32 + 1;
-                            }
-                            return true;
-                        }
+    /// Sync pet instance IDs and inventories from the canonical `CharacterCache`
+    /// into the vault panel's loaded API copy (if any), keeping live pet updates
+    /// reflected without a separate `UiUpdate` channel.
+    pub fn sync_pets_from_account_data(&mut self, cache: &realmhound_core::vault::CharacterCache) {
+        let VaultFetchState::Loaded { data, .. } = &mut self.fetch_state else {
+            return;
+        };
+        for api_char in data.characters.iter_mut() {
+            let Some(cached) = cache
+                .characters
+                .iter()
+                .find(|c| c.char_id == api_char.char_id)
+            else {
+                continue;
+            };
+            let Some(pet_instance_id) = cached.pet_instance_id else {
+                api_char.pet = None;
+                continue;
+            };
+            let same_instance =
+                matches!(api_char.pet, Some(ref p) if p.instance_id == pet_instance_id);
+            let cached_pet = cache.get_pet(pet_instance_id, cached.seasonal);
+            let pet = if same_instance {
+                api_char.pet.as_mut().unwrap()
+            } else {
+                api_char.pet = Some(Pet {
+                    instance_id: pet_instance_id,
+                    name: cached_pet.map(|p| p.name.clone()).unwrap_or_default(),
+                    skin: cached_pet.map(|p| p.skin).unwrap_or(0),
+                    ..Default::default()
+                });
+                api_char.pet.as_mut().unwrap()
+            };
+            if let Some(cached_pet) = cached_pet {
+                if cached_pet.inventory.len() > pet.inventory.len() {
+                    pet.inventory
+                        .resize(cached_pet.inventory.len(), PetInventoryItem::empty());
+                }
+                for (slot, item) in cached_pet.inventory.iter().enumerate() {
+                    pet.inventory[slot] = PetInventoryItem {
+                        item_id: item.item_id,
+                        unique_id: None,
+                        stack_count: item.stack_count,
+                    };
+                    if item.item_id != -1 && pet.inventory_slots < (slot as i32 + 1) {
+                        pet.inventory_slots = slot as i32 + 1;
                     }
                 }
             }
         }
-        false
-    }
-
-    /// Set the active pet for a character (real-time, from ActivePetUpdate).
-    /// Updates the matching character's pet instance id so subsequent live
-    /// inventory updates land on the correct pet. Creates a minimal pet if the
-    /// character has none. Returns true if a matching character was found.
-    pub fn set_active_pet(&mut self, char_id: i32, instance_id: i32) -> bool {
-        if let VaultFetchState::Loaded { data, .. } = &mut self.fetch_state {
-            for character in data.characters.iter_mut() {
-                if character.char_id == char_id {
-                    // Replace the pet outright when the instance changes so the
-                    // previous pet's name/skin/inventory don't linger under the
-                    // newly equipped pet. Keep it when the id is unchanged.
-                    let same = matches!(character.pet, Some(ref p) if p.instance_id == instance_id);
-                    if !same {
-                        character.pet = Some(Pet {
-                            instance_id,
-                            ..Default::default()
-                        });
-                    }
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Load cached account data from disk at the injected functional cache path.
@@ -314,8 +300,8 @@ impl VaultPanel {
         }
     }
 
-    /// Check for completed API fetch.
-    pub fn check_api_result(&mut self) {
+    /// Check for completed API fetch. Returns `true` when transitioning to `Loaded`.
+    pub fn check_api_result(&mut self) -> bool {
         if let Some(rx) = &self.api_result_rx {
             match rx.try_recv() {
                 Ok(Ok((account_data, xml))) => {
@@ -328,6 +314,7 @@ impl VaultPanel {
                         cached_at: Some(SystemTime::now()),
                     };
                     self.api_result_rx = None;
+                    return true;
                 }
                 Ok(Err(e)) => {
                     tracing::error!("[VAULT] API error: {}", e);
@@ -344,6 +331,7 @@ impl VaultPanel {
                 }
             }
         }
+        false
     }
 
     /// Start fetching account data from the API.
@@ -425,7 +413,11 @@ impl VaultPanel {
         image_clip: &mut crate::image_clip::ImageClipController,
     ) {
         self.token_captured_at = token_captured_at;
-        self.check_api_result();
+        if self.check_api_result() {
+            if let Some(cache) = character_cache {
+                self.sync_pets_from_account_data(cache);
+            }
+        }
 
         // Update state if token became available and we have no data
         if access_token.is_some() && matches!(self.fetch_state, VaultFetchState::NoToken) {
@@ -1801,7 +1793,7 @@ impl VaultPanel {
             prelude: None,
         };
         let sprite_renderer = &mut *ctx.sprite_renderer;
-        let character_cache = Some(&ctx.account_data.characters);
+        let character_cache = Some(ctx.account_data.characters.as_ref());
         let child_rect =
             ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
                 match sub {
@@ -1858,10 +1850,7 @@ mod path_injection_tests {
     use super::*;
 
     fn empty_live_vault() -> LiveVaultData {
-        LiveVaultData {
-            regular: LiveVaultStorage::default(),
-            seasonal: LiveVaultStorage::default(),
-        }
+        LiveVaultData::default()
     }
 
     #[test]

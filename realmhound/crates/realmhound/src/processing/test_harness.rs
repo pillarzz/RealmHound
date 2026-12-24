@@ -108,9 +108,7 @@ impl NoUiWorker {
 
     /// Current always-on health, read without draining the UI queue.
     pub(crate) fn health(&self) -> HealthSnapshot {
-        self.handle
-            .health
-            .snapshot(self.handle.ui_rx.len(), self.handle.ui_rx.dropped())
+        self.handle.health.snapshot(0, 0)
     }
 
     /// Wait for the worker to publish the expected capture state.

@@ -577,15 +577,24 @@ impl QuestPanel {
 
     /// Build the Live Feed Taskbar tasks for the tracked Daily Quest Chests.
     /// Returns an empty list when the Taskbar is disabled. Mark progress follows
-    /// the "Prioritize seasonal mark progress" setting.
+    /// the "Prioritize seasonal mark progress" setting. Reuses `item_counts_memo`
+    /// keyed by `(inventory_epoch, quests_revision)` so the taskbar does not
+    /// perform a second full-inventory scan.
     pub fn taskbar_quest_tasks(
-        &self,
+        &mut self,
         account_data: &AccountData,
+        inventory_epoch: u64,
     ) -> Vec<crate::panels::taskbar::QuestTask> {
         if !self.taskbar.enabled {
             return Vec::new();
         }
-        let counts = Self::build_item_counts_cache(&self.quests, account_data);
+        let key = (inventory_epoch, self.quests_revision);
+        self.item_counts_memo.update(key, || {
+            Self::build_item_counts_cache(&self.quests, account_data)
+        });
+        let Some(counts) = self.item_counts_memo.get() else {
+            return Vec::new();
+        };
         self.quests
             .iter()
             .filter(|q| q.should_display())

@@ -7,37 +7,30 @@
 //!
 //! Communication:
 //! - capture -> worker: a [`PacketReceiver`] handed in via [`ControlMsg::StartCapture`].
-//! - worker -> UI: an ordered [`UiUpdate`] channel + a shared latest-value
-//!   [`ModelSnapshot`].
+//! - worker -> UI: a shared latest-value [`ModelSnapshot`] (pointer swap).
 //! - UI -> worker: a [`ControlMsg`] channel (edits, lifecycle, shutdown).
 //! - worker -> audio: an [`AudioSender`] (audio commands are routed here, never
 //!   forwarded to the UI).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use realmhound_core::account::AccountContext;
 use realmhound_core::capture::PacketReceiver;
-use realmhound_core::settings::{BanlistWarningMode, PartySettings, WatchlistWarningMode};
-use realmhound_core::watchlist::{PlayerStatus, Watchlist};
-use realmhound_core::{GameEvent, Settings};
+use realmhound_core::vault::{AccountData, AccountDataRepository};
+use realmhound_core::watchlist::Watchlist;
+use realmhound_core::Settings;
 
 use crate::audio::AudioSender;
-use crate::sound::SoundType;
 
 use super::chat_log::ChatLogWriter;
-use super::contract::{
-    AudioCommand, ControlMsg, LiveEventView, ModelSnapshot, PartyView, SelectedIdentity,
-    ShutdownReport, UiPayload, UiUpdate,
-};
+use super::contract::{ControlMsg, ModelSnapshot, SelectedIdentity, ShutdownReport, WorkerAction};
 use super::health::{CaptureState, HealthCounters};
 use super::processor::PacketProcessor;
-use super::ui_channel::{self, UiReceiver, UiSender};
 
 /// How long the worker blocks waiting for packets before looping to service
 /// control messages and periodic tasks.
@@ -63,6 +56,139 @@ const PIPELINE_EXTREME_WORK: Duration = Duration::from_secs(1);
 const PIPELINE_WARN_THROTTLE: Duration = Duration::from_secs(2);
 #[cfg(feature = "latency-diagnostics")]
 const HEALTH_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Single-slot coalescing background persistence thread for `AccountData`.
+///
+/// Keeps JSON serialization and `sync_all()` (`fsync`) off the packet worker
+/// thread. Multiple pending saves coalesce to the latest `Arc<AccountData>`.
+/// On shutdown, `shutdown_and_join` discards any unstarted queued periodic save
+/// and joins the thread before the worker runs an authoritative exit save (only
+/// if `dirty_seq != last_saved_seq`), preserving profile-lock safety.
+struct AccountDataSaver {
+    state: Arc<(Mutex<(Option<(u64, Arc<AccountData>)>, bool)>, Condvar)>,
+    results_rx: Receiver<Result<u64, String>>,
+    handle: Option<JoinHandle<()>>,
+    last_saved_seq: Option<u64>,
+}
+
+impl AccountDataSaver {
+    fn spawn(repository: AccountDataRepository) -> Self {
+        let state: Arc<(Mutex<(Option<(u64, Arc<AccountData>)>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((None, false)), Condvar::new()));
+        let (results_tx, results_rx) = channel::<Result<u64, String>>();
+        let thread_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("realmhound-account-saver".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                loop {
+                    let next = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.0.is_none() && !guard.1 {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.1 {
+                            break;
+                        }
+                        guard.0.take()
+                    };
+                    if let Some((seq, data)) = next {
+                        let outcome = match repository.save(&data) {
+                            Ok(()) => Ok(seq),
+                            Err(e) => {
+                                tracing::warn!("[ACCOUNT] Periodic background save failed: {}", e);
+                                Err(e.to_string())
+                            }
+                        };
+                        let _ = results_tx.send(outcome);
+                    }
+                }
+            })
+            .ok();
+        Self {
+            state,
+            results_rx,
+            handle,
+            last_saved_seq: None,
+        }
+    }
+
+    fn enqueue(&self, seq: u64, data: Arc<AccountData>) -> bool {
+        if self.handle.is_none() {
+            return false;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.1 {
+            return false;
+        }
+        guard.0 = Some((seq, data));
+        cvar.notify_one();
+        true
+    }
+
+    fn poll_results(&mut self, health: &HealthCounters) -> Option<u64> {
+        let mut newest_saved = None;
+        while let Ok(res) = self.results_rx.try_recv() {
+            match res {
+                Ok(seq) => {
+                    let updated = self.last_saved_seq.map_or(seq, |prev| prev.max(seq));
+                    self.last_saved_seq = Some(updated);
+                    newest_saved = Some(updated);
+                }
+                Err(error) => {
+                    health.record_persistence_failure(format!("periodic account save: {error}"));
+                }
+            }
+        }
+        newest_saved
+    }
+
+    fn shutdown_and_join(&mut self, health: &HealthCounters) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Drop any unstarted periodic save; worker will flush latest state once if needed.
+            guard.0 = None;
+            guard.1 = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = self.poll_results(health);
+    }
+
+    fn last_saved_seq(&self) -> Option<u64> {
+        self.last_saved_seq
+    }
+}
+
+impl Drop for AccountDataSaver {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = None;
+            guard.1 = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Automatic dungeon callout currently on the clipboard.
 struct AutoCallout {
@@ -165,8 +291,6 @@ pub struct WorkerHandle {
     control_tx: Sender<ControlMsg>,
     /// One-shot activation/cancel signal for the staged worker.
     start_tx: Sender<StartSignal>,
-    /// Worker -> UI ordered update stream (bounded, drop-oldest on overflow).
-    pub ui_rx: UiReceiver,
     /// Shared latest-value model snapshot (pointer swap, immutable).
     pub snapshot: Arc<Mutex<Arc<ModelSnapshot>>>,
     /// Always-on health counters shared with the UI.
@@ -253,7 +377,6 @@ pub fn spawn(
 
     let (control_tx, control_rx) = channel::<ControlMsg>();
     let (start_tx, start_rx) = channel::<StartSignal>();
-    let (ui_tx, ui_rx) = ui_channel::channel(ui_channel::DEFAULT_BOUND);
     let (done_tx, done_rx) = channel::<ShutdownReport>();
     let health = Arc::new(HealthCounters::new());
     let settings = processor.settings_handle();
@@ -261,6 +384,7 @@ pub fn spawn(
         account.storage_root().path().join("watchlist.txt"),
         Some(account.persistence().watchlist_detections().to_path_buf()),
     );
+    processor.set_watchlist(watchlist);
     let chat_log = ChatLogWriter::new(account.persistence().chat_logs().to_path_buf());
 
     let selected_identity =
@@ -273,16 +397,15 @@ pub fn spawn(
         processor.live_char_id(),
     ))));
 
+    let account_saver = AccountDataSaver::spawn(processor.account_repository().clone());
     let worker = Worker {
         processor,
-        ui_tx,
+        account_saver,
         audio_tx,
         snapshot: snapshot.clone(),
         health: health.clone(),
         chat_log,
         settings,
-        watchlist,
-        party_alert_tracker: PartyAlertTracker::default(),
         auto_callout: None,
         exalts_fetched: false,
         wake: WakeThrottle::default(),
@@ -297,6 +420,8 @@ pub fn spawn(
         next_maintenance: None,
         maintenance_history_dirty: false,
         next_maintenance_refresh: Instant::now(),
+        last_maintenance_loot_rev: 0,
+        last_maintenance_combat_rev: 0,
         pub_char_gen: u64::MAX,
         pub_account_gen: u64::MAX,
         pub_vault_gen: u64::MAX,
@@ -309,6 +434,7 @@ pub fn spawn(
         pub_quest_rev: u64::MAX,
         pub_live_event_rev: u64::MAX,
         pub_feed_rev: u64::MAX,
+        pub_live_loot_rev: u64::MAX,
         #[cfg(feature = "latency-diagnostics")]
         latency: LatencyDiagnostics::default(),
     };
@@ -320,7 +446,6 @@ pub fn spawn(
     Ok(WorkerHandle {
         control_tx,
         start_tx,
-        ui_rx,
         snapshot,
         health,
         shutdown_done: done_rx,
@@ -330,7 +455,7 @@ pub fn spawn(
 
 struct Worker {
     processor: PacketProcessor,
-    ui_tx: UiSender,
+    account_saver: AccountDataSaver,
     audio_tx: AudioSender,
     snapshot: Arc<Mutex<Arc<ModelSnapshot>>>,
     /// Always-on health counters shared with the UI.
@@ -339,10 +464,6 @@ struct Worker {
     chat_log: ChatLogWriter,
     /// Shared settings for worker-side side effects.
     settings: Arc<RwLock<Settings>>,
-    /// Watchlist snapshot for worker-side kick/join alerts.
-    watchlist: Watchlist,
-    /// Per-party-stay dedup state for banlist/watchlist Live Feed alerts.
-    party_alert_tracker: PartyAlertTracker,
     /// Automatic dungeon callout currently on the clipboard.
     auto_callout: Option<AutoCallout>,
     /// One-shot exalt stats fetch, triggered by the first released token.
@@ -364,6 +485,8 @@ struct Worker {
     next_maintenance: Option<Instant>,
     maintenance_history_dirty: bool,
     next_maintenance_refresh: Instant,
+    last_maintenance_loot_rev: u64,
+    last_maintenance_combat_rev: u64,
     pub_char_gen: u64,
     pub_account_gen: u64,
     pub_vault_gen: u64,
@@ -376,6 +499,7 @@ struct Worker {
     pub_quest_rev: u64,
     pub_live_event_rev: u64,
     pub_feed_rev: u64,
+    pub_live_loot_rev: u64,
     #[cfg(feature = "latency-diagnostics")]
     latency: LatencyDiagnostics,
 }
@@ -615,10 +739,10 @@ impl Worker {
             #[cfg(feature = "latency-diagnostics")]
             let packet_count = packets.len();
 
-            // 3. Run the pipeline and dispatch the resulting updates.
+            // 3. Run the pipeline and execute worker-local side effects.
             let missions_changed = self.processor.expire_mission_cooldowns();
             let identity_changed = self.processor.tick_identity();
-            if !packets.is_empty() || capture_closed || self.processor.has_pending_updates() {
+            if !packets.is_empty() || capture_closed || self.processor.has_pending_actions() {
                 self.live_combat.pending = true;
                 // Inject queue-drop count into capture metrics.
                 if let Some(rx) = &self.receiver {
@@ -627,24 +751,21 @@ impl Worker {
 
                 #[cfg(feature = "latency-diagnostics")]
                 let process_started = Instant::now();
-                let mut updates = self.processor.process_available(packets);
+                let mut actions = self.processor.process_available(packets);
                 if capture_closed {
                     self.processor.on_capture_stop();
-                    updates.extend(self.processor.process_available(Vec::new()));
+                    actions.extend(self.processor.process_available(Vec::new()));
                 }
                 #[cfg(feature = "latency-diagnostics")]
                 {
                     segments.process = process_started.elapsed();
                 }
-                // Wake hints are paint-only: every UI update wakes the throttled
-                // UI, regardless of the active tab.
-                let mut had_ui_updates = false;
                 #[cfg(feature = "latency-diagnostics")]
                 let dispatch_started = Instant::now();
-                for update in updates {
-                    match update.payload {
-                        UiPayload::Audio(cmd) => self.audio_tx.send(cmd),
-                        UiPayload::DungeonCallout {
+                for action in actions {
+                    match action {
+                        WorkerAction::Audio(cmd) => self.audio_tx.send(cmd),
+                        WorkerAction::DungeonCallout {
                             display_name,
                             modifiers,
                             grade,
@@ -657,7 +778,7 @@ impl Worker {
                                 origin.as_ref(),
                             );
                         }
-                        UiPayload::AreaUnlock {
+                        WorkerAction::AreaUnlock {
                             title,
                             kind,
                             contributions,
@@ -680,82 +801,15 @@ impl Worker {
                                 }
                             }
                         }
-                        payload => {
-                            if let UiPayload::Chat(message) = &payload {
-                                if let Err(error) = self.chat_log.append(message) {
-                                    tracing::warn!("[CHAT] failed to write log: {error}");
-                                    self.health
-                                        .record_persistence_failure(format!("chat log: {error}"));
-                                }
+                        WorkerAction::ChatLog(message) => {
+                            if let Err(error) = self.chat_log.append(&message) {
+                                tracing::warn!("[CHAT] failed to write log: {error}");
+                                self.health
+                                    .record_persistence_failure(format!("chat log: {error}"));
                             }
-                            if let UiPayload::AccessTokenCaptured(token) = &payload {
-                                self.fetch_exalts_once(token);
-                            }
-                            if let UiPayload::Broadcast(event) = &payload {
-                                if let GameEvent::PartyActionReceived {
-                                    player_id,
-                                    action_id: 2 | 6,
-                                } = event
-                                {
-                                    self.party_alert_tracker.on_member_left_by_id(*player_id);
-                                }
-                                let party_rev = self.processor.party_rev();
-                                if party_rev != self.party_alert_tracker.last_party_rev {
-                                    let party_view = self.processor.party_view();
-                                    self.party_alert_tracker.sync_party(&party_view);
-                                }
-                                if matches!(
-                                    event,
-                                    GameEvent::PartyListReceived(_)
-                                        | GameEvent::PartyMemberJoined(_)
-                                        | GameEvent::PartyJoinRequestResponse(_)
-                                ) {
-                                    let local_leader = self.processor.party_view().is_local_leader;
-                                    let (party_settings, banlist_sound, watchlist_sound) = self
-                                        .settings
-                                        .read()
-                                        .map(|s| {
-                                            (
-                                                s.party.clone(),
-                                                s.sound.banlist_check,
-                                                s.sound.watchlist_check,
-                                            )
-                                        })
-                                        .unwrap_or_default();
-                                    let outcome = party_alerts(
-                                        &self.watchlist,
-                                        &party_settings,
-                                        &mut self.party_alert_tracker,
-                                        event,
-                                        local_leader,
-                                    );
-                                    for alert in outcome.alerts {
-                                        self.processor.record_live_event(alert);
-                                    }
-                                    if outcome.banlist_alerted && banlist_sound {
-                                        self.audio_tx
-                                            .send(AudioCommand::Play(SoundType::BanlistCheck));
-                                    }
-                                    if outcome.watchlist_alerted && watchlist_sound {
-                                        self.audio_tx
-                                            .send(AudioCommand::Play(SoundType::WatchlistCheck));
-                                    }
-                                }
-                            }
-                            had_ui_updates = true;
-                            if self
-                                .ui_tx
-                                .send(UiUpdate {
-                                    seq: update.seq,
-                                    #[cfg(feature = "latency-diagnostics")]
-                                    enqueued_at: None,
-                                    payload,
-                                })
-                                .is_err()
-                            {
-                                // UI gone; nothing more to do.
-                                return;
-                            }
+                        }
+                        WorkerAction::AccessTokenCaptured(token) => {
+                            self.fetch_exalts_once(&token);
                         }
                     }
                 }
@@ -763,8 +817,7 @@ impl Worker {
                 {
                     segments.dispatch = dispatch_started.elapsed();
                 }
-                // Scalar view state (header/status bar + generation-driven tab
-                // resyncs) is always global, so any change always wakes the UI.
+                // Only wake the UI when visible snapshot state actually changed.
                 #[cfg(feature = "latency-diagnostics")]
                 let snapshot_started = Instant::now();
                 let view_changed = self.publish_snapshot();
@@ -772,7 +825,7 @@ impl Worker {
                 {
                     segments.snapshot = snapshot_started.elapsed();
                 }
-                if had_ui_updates || view_changed {
+                if view_changed {
                     self.wake.request(&self.ctx);
                 }
             } else if missions_changed || identity_changed {
@@ -804,13 +857,26 @@ impl Worker {
                 }
             }
 
+            // Re-arm maintenance when new loot or combat history arrives so
+            // live-loot-proofs recovery runs event-driven without 1 Hz polling.
+            let cur_loot_rev = self.processor.loot_history_rev();
+            let cur_combat_rev = self.processor.combat_history_rev();
+            if cur_loot_rev != self.last_maintenance_loot_rev
+                || cur_combat_rev != self.last_maintenance_combat_rev
+            {
+                self.last_maintenance_loot_rev = cur_loot_rev;
+                self.last_maintenance_combat_rev = cur_combat_rev;
+                self.next_maintenance
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            }
+
             if queue_remaining == 0
                 && self
                     .next_maintenance
                     .is_some_and(|due| Instant::now() >= due)
             {
                 maintenance_log.begin_batch("history-maintenance");
-                let delay = match self.processor.historical_maintenance_batch() {
+                let next_due = match self.processor.historical_maintenance_batch() {
                     Ok((changed, pending)) => {
                         maintenance_log.finish(&Ok(()));
                         self.maintenance_history_dirty |= changed;
@@ -820,19 +886,22 @@ impl Worker {
                             self.processor.publish_repaired_history();
                             self.maintenance_history_dirty = false;
                             self.next_maintenance_refresh = Instant::now() + Duration::from_secs(5);
+                            // Sync revisions so our own repair publish doesn't re-arm idle polling.
+                            self.last_maintenance_loot_rev = self.processor.loot_history_rev();
+                            self.last_maintenance_combat_rev = self.processor.combat_history_rev();
                         }
                         if pending {
-                            Duration::from_millis(50)
+                            Some(Instant::now() + Duration::from_millis(50))
                         } else {
-                            Duration::from_secs(1)
+                            None
                         }
                     }
                     Err(error) => {
                         maintenance_log.failed(&error);
-                        Duration::from_secs(5)
+                        Some(Instant::now() + Duration::from_secs(5))
                     }
                 };
-                self.next_maintenance = Some(Instant::now() + delay);
+                self.next_maintenance = next_due;
                 if self.publish_snapshot() {
                     self.wake.request(&self.ctx);
                 }
@@ -885,7 +954,14 @@ impl Worker {
             self.health
                 .record_persistence_failure(format!("loot insert: {error}"));
         }
-        let persistence = self.processor.save_account_on_exit();
+        self.account_saver.shutdown_and_join(&self.health);
+        let current_seq = self.processor.account_dirty_seq();
+        let persistence = if self.account_saver.last_saved_seq() == Some(current_seq) {
+            self.processor.mark_account_saved_if_current(current_seq);
+            Ok(())
+        } else {
+            self.processor.save_account_on_exit()
+        };
         let db_close = self.processor.close_databases();
         let report = ShutdownReport::from_results(persistence, db_close);
         match &report {
@@ -1196,7 +1272,7 @@ impl Worker {
                 self.next_maintenance.get_or_insert_with(Instant::now);
             }
             ControlMsg::SetWatchlist(watchlist) => {
-                self.watchlist = watchlist;
+                self.processor.set_watchlist(watchlist);
             }
             ControlMsg::SetLiveDemand(demand) => {
                 self.wake.set_demand(demand);
@@ -1309,9 +1385,33 @@ impl Worker {
         });
     }
 
-    /// Periodic account save, mirroring the App's prior 60s/dirty policy.
+    /// Periodic account save offloaded to `AccountDataSaver` (60s/dirty policy).
     fn maybe_periodic_save(&mut self) {
-        if self.last_save.elapsed() >= SAVE_INTERVAL {
+        if let Some(saved_seq) = self.account_saver.poll_results(&self.health) {
+            self.processor.mark_account_saved_if_current(saved_seq);
+        }
+        if self.last_save.elapsed() < SAVE_INTERVAL {
+            return;
+        }
+        let seq = self.processor.account_dirty_seq();
+        if !self.processor.account_data().is_dirty()
+            || self.account_saver.last_saved_seq() == Some(seq)
+        {
+            return;
+        }
+        // Reuse the latest published Arc<AccountData> when its dirty_seq matches;
+        // otherwise clone (O(1) Arc refcount bumps for untouched sub-domains).
+        let arc_data = self
+            .snapshot
+            .lock()
+            .ok()
+            .filter(|snap| snap.account_data.dirty_seq() == seq)
+            .map(|snap| Arc::clone(&snap.account_data))
+            .unwrap_or_else(|| Arc::new(self.processor.account_data().clone()));
+        if self.account_saver.enqueue(seq, arc_data) {
+            self.last_save = Instant::now();
+        } else {
+            // Fallback if saver thread failed to spawn.
             match self.processor.save_account_if_dirty() {
                 Ok(true) => self.last_save = Instant::now(),
                 Ok(false) => {}
@@ -1337,11 +1437,9 @@ impl Worker {
         self.last_health_log = Instant::now();
         let counters = self.health.snapshot(0, 0);
         tracing::info!(
-            "[HEALTH][WORKER] ui_backlog={} ui_drops={} capture={} persistence_failures={} \
+            "[HEALTH][WORKER] capture={} persistence_failures={} \
              live_window_events={} live_window_evictions={} audio_stale_drops={} \
              audio_full_drops={}",
-            self.ui_tx.len(),
-            self.ui_tx.dropped(),
             counters.capture.label(),
             counters.persistence_failures,
             self.processor.live_event_window().events.len(),
@@ -1379,6 +1477,8 @@ impl Worker {
         let live_events_changed = live_event_rev != self.pub_live_event_rev;
         let feed_rev = view.feed_rev;
         let feed_changed = feed_rev != self.pub_feed_rev;
+        let live_loot_rev = view.live_loot_rev;
+        let live_loot_changed = live_loot_rev != self.pub_live_loot_rev;
         let view_changed = self.pub_view.as_ref() != Some(&view);
 
         let lock_started = Instant::now();
@@ -1423,6 +1523,7 @@ impl Worker {
             .flatten();
         let live_events = live_events_changed.then(|| Arc::new(self.processor.live_event_window()));
         let feed = feed_changed.then(|| Arc::new(self.processor.feed_context()));
+        let live_loot = live_loot_changed.then(|| Arc::new(self.processor.live_loot_snapshot()));
         let next = previous
             .next(
                 view.clone(),
@@ -1437,6 +1538,7 @@ impl Worker {
                 quests,
                 live_events,
                 feed,
+                live_loot,
             )
             .with_live_fights(live_fights);
         let lock_started = Instant::now();
@@ -1459,165 +1561,10 @@ impl Worker {
         self.pub_quest_rev = quest_rev;
         self.pub_live_event_rev = live_event_rev;
         self.pub_feed_rev = feed_rev;
+        self.pub_live_loot_rev = live_loot_rev;
         self.pub_view = Some(view);
         view_changed || live_combat_changed
     }
-}
-
-/// Tracks players already warned in the current party stay for "Only once" mode.
-#[derive(Default)]
-struct PartyAlertTracker {
-    last_party_rev: u64,
-    party_id: Option<i32>,
-    member_names: HashMap<i16, String>,
-    alerted_banned: HashSet<String>,
-    alerted_watched: HashSet<String>,
-}
-
-impl PartyAlertTracker {
-    fn clear(&mut self) {
-        self.party_id = None;
-        self.member_names.clear();
-        self.alerted_banned.clear();
-        self.alerted_watched.clear();
-    }
-
-    fn on_member_left_by_id(&mut self, player_id: i16) {
-        if let Some(name) = self.member_names.remove(&player_id) {
-            self.alerted_banned.remove(&name);
-            self.alerted_watched.remove(&name);
-        }
-    }
-
-    fn sync_party(&mut self, party: &PartyView) {
-        self.last_party_rev = party.rev;
-        if party.members.is_empty() && party.party_id == 0 {
-            self.clear();
-            return;
-        }
-        if party.party_id != 0 && self.party_id != Some(party.party_id) {
-            self.party_id = Some(party.party_id);
-            self.member_names.clear();
-            self.alerted_banned.clear();
-            self.alerted_watched.clear();
-        }
-        self.member_names.clear();
-        for m in &party.members {
-            self.member_names.insert(m.player_id, m.name.clone());
-        }
-        let current: HashSet<&str> = party.members.iter().map(|m| m.name.as_str()).collect();
-        self.alerted_banned.retain(|n| current.contains(n.as_str()));
-        self.alerted_watched
-            .retain(|n| current.contains(n.as_str()));
-    }
-}
-
-#[derive(Default)]
-struct PartyAlertOutcome {
-    alerts: Vec<LiveEventView>,
-    banlist_alerted: bool,
-    watchlist_alerted: bool,
-}
-
-/// Banlist and watchlist alerts carried by a party event.
-fn party_alerts(
-    watchlist: &Watchlist,
-    party_settings: &PartySettings,
-    tracker: &mut PartyAlertTracker,
-    event: &GameEvent,
-    local_leader: bool,
-) -> PartyAlertOutcome {
-    let mut outcome = PartyAlertOutcome::default();
-    if !party_settings.mod_tools {
-        return outcome;
-    }
-
-    let check_member =
-        |name: &str, tracker: &mut PartyAlertTracker, out: &mut PartyAlertOutcome| match watchlist
-            .check_player(name)
-        {
-            PlayerStatus::Banned => match party_settings.banlist_warning {
-                BanlistWarningMode::Off => {}
-                BanlistWarningMode::OnEveryPortalChange => {
-                    tracker.alerted_banned.insert(name.to_string());
-                    out.alerts.push(LiveEventView::KickAlert {
-                        name: name.to_string(),
-                    });
-                    out.banlist_alerted = true;
-                }
-                BanlistWarningMode::OnlyOnce => {
-                    if tracker.alerted_banned.insert(name.to_string()) {
-                        out.alerts.push(LiveEventView::KickAlert {
-                            name: name.to_string(),
-                        });
-                        out.banlist_alerted = true;
-                    }
-                }
-            },
-            PlayerStatus::Watched => match party_settings.watchlist_warning {
-                WatchlistWarningMode::Off => {}
-                WatchlistWarningMode::OnlyOnce => {
-                    if tracker.alerted_watched.insert(name.to_string()) {
-                        out.alerts.push(LiveEventView::WatchAlert {
-                            name: name.to_string(),
-                        });
-                        out.watchlist_alerted = true;
-                    }
-                }
-            },
-            PlayerStatus::Normal => {}
-        };
-
-    match event {
-        GameEvent::PartyListReceived(info) => {
-            if info.party_id != 0 && tracker.party_id != Some(info.party_id) {
-                tracker.party_id = Some(info.party_id);
-                tracker.member_names.clear();
-                tracker.alerted_banned.clear();
-                tracker.alerted_watched.clear();
-            }
-            tracker.member_names.clear();
-            for p in &info.party_players {
-                tracker.member_names.insert(p.id, p.name.clone());
-            }
-            let current: HashSet<&str> =
-                info.party_players.iter().map(|p| p.name.as_str()).collect();
-            tracker
-                .alerted_banned
-                .retain(|n| current.contains(n.as_str()));
-            tracker
-                .alerted_watched
-                .retain(|n| current.contains(n.as_str()));
-            for player in &info.party_players {
-                check_member(&player.name, tracker, &mut outcome);
-            }
-        }
-        GameEvent::PartyMemberJoined(member) => {
-            tracker
-                .member_names
-                .insert(member.player_id, member.name.clone());
-            check_member(&member.name, tracker, &mut outcome);
-        }
-        GameEvent::PartyJoinRequestResponse(response) if local_leader && response.state == 1 => {
-            match watchlist.check_player(&response.player_name) {
-                PlayerStatus::Banned if party_settings.banlist_warning.is_enabled() => {
-                    outcome.alerts.push(LiveEventView::JoinRequestAlert {
-                        name: response.player_name.clone(),
-                    });
-                    outcome.banlist_alerted = true;
-                }
-                PlayerStatus::Watched if party_settings.watchlist_warning.is_enabled() => {
-                    outcome.alerts.push(LiveEventView::WatchJoinRequestAlert {
-                        name: response.player_name.clone(),
-                    });
-                    outcome.watchlist_alerted = true;
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-    outcome
 }
 
 /// Build the automatic dungeon callout, if one should be copied.
@@ -1700,7 +1647,12 @@ fn build_auto_callout(
 
 #[cfg(test)]
 mod tests {
+    use super::super::contract::LiveEventView;
+    use super::super::party_alerts::{party_alerts, PartyAlertTracker};
     use super::*;
+    use realmhound_core::settings::{BanlistWarningMode, PartySettings, WatchlistWarningMode};
+    use realmhound_core::watchlist::PlayerStatus;
+    use realmhound_core::GameEvent;
 
     #[test]
     fn party_alerts_follow_the_worker_watchlist() {
@@ -2344,18 +2296,16 @@ mod staging_tests {
             None,
         )
         .with_live_fights(vec![held.clone()]);
-        let (ui_tx, _ui_rx) = ui_channel::channel(ui_channel::DEFAULT_BOUND);
+        let account_saver = AccountDataSaver::spawn(processor.account_repository().clone());
         let mut worker = Worker {
             settings: processor.settings_handle(),
             pub_view: Some(processor.view_state()),
             processor,
-            ui_tx,
+            account_saver,
             audio_tx: AudioSender::disconnected(),
             snapshot: Arc::new(Mutex::new(Arc::new(snapshot))),
             health: Arc::new(HealthCounters::new()),
             chat_log: ChatLogWriter::new(account.persistence().chat_logs().to_path_buf()),
-            watchlist: Watchlist::new(),
-            party_alert_tracker: PartyAlertTracker::default(),
             auto_callout: None,
             exalts_fetched: false,
             wake: WakeThrottle::default(),
@@ -2376,6 +2326,8 @@ mod staging_tests {
             next_maintenance: None,
             maintenance_history_dirty: false,
             next_maintenance_refresh: Instant::now(),
+            last_maintenance_loot_rev: 0,
+            last_maintenance_combat_rev: 0,
             pub_char_gen: u64::MAX,
             pub_account_gen: u64::MAX,
             pub_vault_gen: u64::MAX,
@@ -2386,6 +2338,7 @@ mod staging_tests {
             pub_quest_rev: u64::MAX,
             pub_live_event_rev: u64::MAX,
             pub_feed_rev: u64::MAX,
+            pub_live_loot_rev: u64::MAX,
             #[cfg(feature = "latency-diagnostics")]
             latency: LatencyDiagnostics::default(),
         };
@@ -2534,5 +2487,37 @@ mod staging_tests {
             changed,
             "the UI-ready signal automatically starts repairs without capture"
         );
+    }
+
+    #[test]
+    fn account_data_saver_coalesces_and_flushes_latest_on_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("account_data.json");
+        let repo = AccountDataRepository::for_profile(path.clone());
+        let health = HealthCounters::new();
+
+        let mut saver = AccountDataSaver::spawn(repo.clone());
+        for gen in 1..=5u64 {
+            let mut data = AccountData::new();
+            data.generation = gen;
+            data.max_num_chars = gen as i32;
+            assert!(saver.enqueue(gen, Arc::new(data)));
+        }
+
+        // Wait until the latest enqueued generation (5) is durably persisted.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while saver.last_saved_seq() != Some(5) && Instant::now() < deadline {
+            saver.poll_results(&health);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saver.last_saved_seq(), Some(5));
+
+        saver.shutdown_and_join(&health);
+        // After shutdown, new enqueues are rejected cleanly.
+        assert!(!saver.enqueue(6, Arc::new(AccountData::new())));
+
+        let reloaded = repo.load_strict().unwrap();
+        assert_eq!(reloaded.generation, 5);
+        assert_eq!(reloaded.max_num_chars, 5);
     }
 }

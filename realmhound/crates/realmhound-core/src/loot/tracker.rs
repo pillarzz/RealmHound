@@ -547,6 +547,11 @@ impl LootTracker {
         }
     }
 
+    /// Whether any pending loot bags are queued to be processed on the next tick.
+    pub fn has_pending_bags_for_tick(&self) -> bool {
+        self.detector.has_pending_bags_for_tick()
+    }
+
     pub fn on_tick(&mut self, time_ms: u64) -> Vec<ProcessedLootDrop> {
         self.tick_counter += 1;
         let map_seed = self.detector.map_seed();
@@ -602,11 +607,13 @@ impl LootTracker {
         self.attribution.end_loot_tick();
         self.detector.end_tick();
 
-        // Store and notify
-        for drop in &new_drops {
-            self.store_drop(drop);
+        // Store in one batched transaction and notify callbacks.
+        if !new_drops.is_empty() {
+            self.store_drops(&new_drops);
             if let Some(callback) = &self.on_drop_callback {
-                callback(drop);
+                for drop in &new_drops {
+                    callback(drop);
+                }
             }
         }
 
@@ -1630,36 +1637,44 @@ impl LootTracker {
         std::mem::take(&mut self.persistence_errors)
     }
 
-    /// Store a drop to recent list and database.
+    #[cfg(test)]
     fn store_drop(&mut self, drop: &ProcessedLootDrop) {
-        // Add to recent drops
-        self.recent_drops.insert(0, drop.clone());
-        if self.recent_drops.len() > self.max_recent {
-            self.recent_drops.pop();
+        self.store_drops(std::slice::from_ref(drop));
+    }
+
+    /// Store a batch of drops to the recent list and database in one transaction.
+    fn store_drops(&mut self, drops: &[ProcessedLootDrop]) {
+        for drop in drops {
+            self.recent_drops.insert(0, drop.clone());
+            if self.recent_drops.len() > self.max_recent {
+                self.recent_drops.pop();
+            }
         }
 
-        // Write to database
         if let Some(db) = &mut self.database {
-            let new_drop = NewLootDrop {
-                timestamp: drop.timestamp,
-                player: drop.player.clone(),
-                bag_type: drop.bag_type,
-                mob_type: drop.mob_type,
-                mob_name: drop.mob_name.clone(),
-                items: drop
-                    .items
-                    .iter()
-                    .map(|i| NewLootItem {
-                        slot: i.slot,
-                        item_id: i.item_id,
-                        item_name: i.item_name.clone(),
-                        enchant_ids: i.enchant_ids.clone(),
-                    })
-                    .collect(),
-            };
+            let batch: Vec<NewLootDrop> = drops
+                .iter()
+                .map(|drop| NewLootDrop {
+                    timestamp: drop.timestamp,
+                    player: drop.player.clone(),
+                    bag_type: drop.bag_type,
+                    mob_type: drop.mob_type,
+                    mob_name: drop.mob_name.clone(),
+                    items: drop
+                        .items
+                        .iter()
+                        .map(|i| NewLootItem {
+                            slot: i.slot,
+                            item_id: i.item_id,
+                            item_name: i.item_name.clone(),
+                            enchant_ids: i.enchant_ids.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
 
-            if let Err(e) = db.insert_loot_drop(&new_drop) {
-                tracing::error!("[LOOT] Failed to write loot drop to database: {}", e);
+            if let Err(e) = db.insert_loot_drops(&batch) {
+                tracing::error!("[LOOT] Failed to write loot drop batch to database: {}", e);
                 self.persistence_errors.push(e.to_string());
             }
         }

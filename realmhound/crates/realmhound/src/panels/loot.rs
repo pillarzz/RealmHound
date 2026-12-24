@@ -1576,6 +1576,9 @@ impl LootPanel {
         // extend left so its border aligns with outlined sibling rows.
         let card_rect =
             egui::Rect::from_min_max(alloc_rect.min - egui::vec2(left_bleed, 0.0), alloc_rect.max);
+        if !ui.is_rect_visible(card_rect) {
+            return None;
+        }
         let hovered = ui.rect_contains_pointer(card_rect);
         ui.painter()
             .rect_filled(card_rect, 6.0, shadcn.secondary_header_fill());

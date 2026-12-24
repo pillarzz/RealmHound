@@ -97,7 +97,10 @@ impl FeedEntry {
     /// Replace the row's display time (recovered rows keep the worker's time).
     fn set_timestamp(&mut self, timestamp: DateTime<Local>) {
         match self {
-            FeedEntry::Loot(entry) => entry.timestamp = timestamp,
+            FeedEntry::Loot(entry) => {
+                entry.timestamp = timestamp;
+                entry.record.timestamp = timestamp.timestamp_millis();
+            }
             FeedEntry::BossCall(entry) => entry.timestamp = timestamp,
             FeedEntry::KickAlert(entry) => entry.timestamp = timestamp,
             FeedEntry::WatchAlert(entry) => entry.timestamp = timestamp,
@@ -127,85 +130,39 @@ pub struct LootEntry {
     pub timestamp: DateTime<Local>,
     /// Bag type
     pub bag_type: LootBagType,
-    /// Character ID
-    pub char_id: i32,
-    /// Character name at drop time
-    pub char_name: String,
-    /// Character class ID
-    pub class_id: i32,
-    /// Character skin ID (0 = default)
-    pub skin_id: i32,
-    /// Clothing dye/cloth texture
-    pub player_tex1: u32,
-    /// Accessory dye/cloth texture
-    pub player_tex2: u32,
-    /// Player's exalt bonus
-    pub player_exalt_bonus: i32,
-    /// Whether player is seasonal
-    pub player_is_seasonal: bool,
-    /// Player's fame at drop time
-    pub player_fame: i32,
-    /// Dungeon where the drop occurred
-    pub dungeon: String,
-    /// Mob type ID that dropped the bag
-    pub mob_type: i32,
-    /// Mob name
-    pub mob_name: String,
-    /// Items in the bag
+    /// Items in the bag (for `PropertyFilters::matches_items`)
     pub items: Vec<ProcessedLootItem>,
+    /// Precomputed `LootDropRecord` for the shared card renderer (zero per-frame cloning).
+    pub record: LootDropRecord,
 }
 
 impl LootEntry {
     /// Create a LootEntry from a ProcessedLootDrop.
     pub fn from_drop(drop: &ProcessedLootDrop) -> Self {
-        Self {
-            timestamp: chrono::DateTime::from_timestamp_millis(drop.timestamp)
-                .map(|utc| utc.with_timezone(&chrono::Local))
-                .unwrap_or_else(chrono::Local::now),
-            bag_type: drop.bag_type,
+        let timestamp = chrono::DateTime::from_timestamp_millis(drop.timestamp)
+            .map(|utc| utc.with_timezone(&chrono::Local))
+            .unwrap_or_else(chrono::Local::now);
+        let record = LootDropRecord {
+            id: 0,
+            timestamp: timestamp.timestamp_millis(),
+            dungeon: drop.player.dungeon.clone(),
+            map_seed: 0,
             char_id: drop.player.char_id,
             char_name: drop.player.name.clone(),
             class_id: drop.player.class_id,
             skin_id: drop.player.skin_id,
-            player_tex1: drop.player.tex1,
-            player_tex2: drop.player.tex2,
-            player_exalt_bonus: drop.player.exalt_bonus as i32,
-            player_is_seasonal: drop.player.is_seasonal,
-            player_fame: drop.player.fame,
-            dungeon: drop.player.dungeon.clone(),
-            mob_type: drop.mob_type,
-            mob_name: drop.mob_name.clone(),
-            items: drop.items.clone(),
-        }
-    }
-
-    /// Build a `LootDropRecord` view for the shared loot-card renderer. The DB
-    /// row ids are synthetic (0) because Live Feed entries are not persisted;
-    /// they are unused by the read-only renderer.
-    pub fn to_drop_record(&self) -> LootDropRecord {
-        LootDropRecord {
-            id: 0,
-            timestamp: self.timestamp.timestamp_millis(),
-            dungeon: self.dungeon.clone(),
-            map_seed: 0,
-            char_id: self.char_id,
-            char_name: self.char_name.clone(),
-            class_id: self.class_id,
-            skin_id: self.skin_id,
-            tex1: self.player_tex1,
-            tex2: self.player_tex2,
-            fame: self.player_fame,
-            is_seasonal: self.player_is_seasonal,
-            exalt_bonus: self.player_exalt_bonus,
+            tex1: drop.player.tex1,
+            tex2: drop.player.tex2,
+            fame: drop.player.fame,
+            is_seasonal: drop.player.is_seasonal,
+            exalt_bonus: drop.player.exalt_bonus as i32,
             loot_drop_active: false,
             loot_tier_active: false,
-            bag_type: self.bag_type.id(),
-            mob_type: self.mob_type,
-            // A live entry is the encounter's most recent observation by
-            // definition, so it is its own display variant.
-            display_object_type: self.mob_type,
-            mob_name: self.mob_name.clone(),
-            items: self
+            bag_type: drop.bag_type.id(),
+            mob_type: drop.mob_type,
+            display_object_type: drop.mob_type,
+            mob_name: drop.mob_name.clone(),
+            items: drop
                 .items
                 .iter()
                 .map(|it| LootItemRecord {
@@ -219,6 +176,12 @@ impl LootEntry {
                     parsed_enchant_ids: it.enchant_ids.clone(),
                 })
                 .collect(),
+        };
+        Self {
+            timestamp,
+            bag_type: drop.bag_type,
+            items: drop.items.clone(),
+            record,
         }
     }
 }
@@ -1253,6 +1216,32 @@ pub struct ActiveEncounter {
 }
 
 /// Live feed panel state and UI.
+/// Filter signature for [`FeedLayoutCache`]. Any change invalidates the
+/// cached visible-entry list.
+#[derive(PartialEq)]
+struct FeedFilterKey {
+    entries_rev: u64,
+    loot_filters: LootFilters,
+    prop_filters: PropertyFilters,
+    show_loot_drops: bool,
+    show_dms: bool,
+    show_dms_filter: bool,
+    show_who_roster: bool,
+    show_dungeon_entries: bool,
+    show_boss_calls: bool,
+    show_realm_warnings: bool,
+    show_dust_full: bool,
+    show_exaltations: bool,
+}
+
+/// Cached filtered indices + per-row heights for `ScrollArea::show_viewport`
+/// virtualization in `LiveFeedPanel`.
+struct FeedLayoutCache {
+    key: FeedFilterKey,
+    visible_indices: Vec<usize>,
+    row_heights: Vec<f32>,
+}
+
 pub struct LiveFeedPanel {
     /// Feed entries (newest at front)
     entries: VecDeque<FeedEntry>,
@@ -1274,6 +1263,19 @@ pub struct LiveFeedPanel {
     active_encounters: HashMap<i32, ActiveEncounter>,
     /// Highest recovered Live Feed event id from the worker window.
     recovered_event_seq: u64,
+    /// Bumps whenever `entries` changes structurally (push/clear/dismiss/mod update).
+    entries_rev: u64,
+    /// Monotonic entry ids parallel to `entries`, used to preserve measured row
+    /// heights across `push_entry` / eviction without scroll jitter.
+    entry_ids: VecDeque<u64>,
+    next_entry_id: u64,
+    measured_heights: HashMap<u64, f32>,
+    /// Last `available_width` (rounded to whole px) used to measure row heights.
+    measured_width_px: i32,
+    /// Cached filtered indices & measured row heights so `entry_passes_filter`
+    /// (which locks `AssetManager`) is not re-evaluated 2-3x per frame and
+    /// off-screen feed cards are skipped via `ScrollArea::show_viewport`.
+    layout_cache: Option<FeedLayoutCache>,
     /// Whether older entries were trimmed from the displayed window.
     trimmed_history: bool,
     /// Original time of the event currently being recovered.
@@ -1546,6 +1548,12 @@ impl LiveFeedPanel {
             has_captured_connection: false,
             active_encounters: HashMap::new(),
             recovered_event_seq: 0,
+            entries_rev: 0,
+            entry_ids: VecDeque::with_capacity(MAX_FEED_ENTRIES),
+            next_entry_id: 1,
+            measured_heights: HashMap::new(),
+            measured_width_px: 0,
+            layout_cache: None,
             // Realm status bar state
             server_name: None,
             realm_name: None,
@@ -2681,6 +2689,9 @@ impl LiveFeedPanel {
                             && (object_type == CRYSTAL_TYPE || d.object_id == object_id)))
         });
         let mut boss = if let Some(index) = existing {
+            if let Some(id) = self.entry_ids.remove(index) {
+                self.measured_heights.remove(&id);
+            }
             let Some(FeedEntry::BossCall(boss)) = self.entries.remove(index) else {
                 return false;
             };
@@ -2731,12 +2742,19 @@ impl LiveFeedPanel {
         self.stamp_pending_event(&mut entry);
         // Add to front (newest first)
         self.entries.push_front(entry);
+        let id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1);
+        self.entry_ids.push_front(id);
 
         // Evict oldest if over capacity; the worker still keeps the full session.
         while self.entries.len() > MAX_FEED_ENTRIES {
             self.entries.pop_back();
+            if let Some(evicted_id) = self.entry_ids.pop_back() {
+                self.measured_heights.remove(&evicted_id);
+            }
             self.trimmed_history = true;
         }
+        self.entries_rev = self.entries_rev.wrapping_add(1);
 
         // Trigger scroll to top if auto-scroll is enabled
         if self.auto_scroll {
@@ -2757,6 +2775,77 @@ impl LiveFeedPanel {
     /// Push a loot drop entry.
     pub fn push_loot(&mut self, drop: &ProcessedLootDrop) {
         self.push_entry(FeedEntry::Loot(LootEntry::from_drop(drop)));
+    }
+
+    fn current_filter_key(&self) -> FeedFilterKey {
+        FeedFilterKey {
+            entries_rev: self.entries_rev,
+            loot_filters: self.loot_filters.clone(),
+            prop_filters: self.prop_filters,
+            show_loot_drops: self.show_loot_drops,
+            show_dms: self.show_dms,
+            show_dms_filter: self.show_dms_filter,
+            show_who_roster: self.show_who_roster,
+            show_dungeon_entries: self.show_dungeon_entries,
+            show_boss_calls: self.show_boss_calls,
+            show_realm_warnings: self.show_realm_warnings,
+            show_dust_full: self.show_dust_full,
+            show_exaltations: self.show_exaltations,
+        }
+    }
+
+    fn estimated_entry_height(entry: &FeedEntry) -> f32 {
+        match entry {
+            FeedEntry::Loot(_) => 45.0,
+            FeedEntry::BossCall(_) => 52.0,
+            FeedEntry::Dungeon(d) => {
+                if d.mods.is_empty() {
+                    40.0
+                } else {
+                    54.0
+                }
+            }
+            _ => 40.0,
+        }
+    }
+
+    fn refresh_layout_cache(&mut self, avail_w_px: i32) {
+        let width_changed = avail_w_px != self.measured_width_px;
+        if width_changed {
+            self.measured_width_px = avail_w_px;
+            self.measured_heights.clear();
+        }
+        let key = self.current_filter_key();
+        if let Some(cache) = self.layout_cache.as_mut() {
+            if cache.key == key {
+                if width_changed {
+                    for (slot, &idx) in cache.row_heights.iter_mut().zip(&cache.visible_indices) {
+                        if let Some(entry) = self.entries.get(idx) {
+                            *slot = Self::estimated_entry_height(entry);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let mut visible_indices = Vec::with_capacity(self.entries.len());
+        let mut row_heights = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if self.entry_passes_filter(entry) {
+                visible_indices.push(idx);
+                let h = self
+                    .entry_ids
+                    .get(idx)
+                    .and_then(|id| self.measured_heights.get(id).copied())
+                    .unwrap_or_else(|| Self::estimated_entry_height(entry));
+                row_heights.push(h);
+            }
+        }
+        self.layout_cache = Some(FeedLayoutCache {
+            key,
+            visible_indices,
+            row_heights,
+        });
     }
 
     /// Whether an entry is shown under the active feed filters. Loot entries are
@@ -3309,6 +3398,9 @@ impl LiveFeedPanel {
     /// Clear all entries from the feed.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entry_ids.clear();
+        self.measured_heights.clear();
+        self.entries_rev = self.entries_rev.wrapping_add(1);
     }
 
     /// Recover Live Feed events the UI missed while it was not painting. The
@@ -3681,13 +3773,13 @@ impl LiveFeedPanel {
         F: Fn(i32) -> Option<String>,
         G: Fn(i32) -> Option<(i32, u32, u32)>,
     {
-        // Entry visibility under the current loot filters (loot bags can be
-        // hidden; tracking is unaffected).
+        // Entry visibility under the current filters, cached across frames.
+        let avail_w_px = ui.available_width().round() as i32;
+        self.refresh_layout_cache(avail_w_px);
         let mut visible_count = self
-            .entries
-            .iter()
-            .filter(|e| self.entry_passes_filter(e))
-            .count();
+            .layout_cache
+            .as_ref()
+            .map_or(0, |c| c.visible_indices.len());
         let mut hidden_count = self.entries.len() - visible_count;
 
         // Loot filter bar (line 1): hides matching bags from the feed display
@@ -3866,11 +3958,11 @@ impl LiveFeedPanel {
             || self.show_dms_filter != dm_filter_before
         {
             self.pending_filter_settings_save = true;
+            self.refresh_layout_cache(avail_w_px);
             visible_count = self
-                .entries
-                .iter()
-                .filter(|e| self.entry_passes_filter(e))
-                .count();
+                .layout_cache
+                .as_ref()
+                .map_or(0, |c| c.visible_indices.len());
         }
 
         if status_clicked {
@@ -4008,7 +4100,11 @@ impl LiveFeedPanel {
             self.needs_scroll_to_top = false;
         }
 
-        scroll.show(ui, |ui| {
+        self.refresh_layout_cache(avail_w_px);
+        let mut layout_cache = self.layout_cache.take();
+        let item_spacing_y = ui.spacing().item_spacing.y;
+
+        scroll.show_viewport(ui, |ui, viewport| {
             let now = std::time::Instant::now();
             let mut name_to_copy: Option<String> = None;
             let mut boss_callout_to_copy: Option<String> = None;
@@ -4019,97 +4115,132 @@ impl LiveFeedPanel {
             let mut warning_to_copy: Option<String> = None;
             let mut who_names_to_copy: Option<Vec<String>> = None;
             let mut callout_to_copy: Option<String> = None;
-            for entry in self.entries.iter() {
-                if !self.entry_passes_filter(entry) {
-                    continue;
+
+            if let Some(cache) = layout_cache.as_mut() {
+                let n = cache.visible_indices.len();
+                let mut y = 0.0_f32;
+                let mut first = n;
+                let mut top_spacer = 0.0_f32;
+                for i in 0..n {
+                    let h = cache.row_heights[i];
+                    if y + h >= viewport.min.y - 60.0 {
+                        first = i;
+                        top_spacer = y;
+                        break;
+                    }
+                    y += h;
                 }
-                match entry {
-                    FeedEntry::Loot(loot) => {
-                        // Reuse the Loot History card renderer in read-only mode
-                        // (no select checkbox, sprites non-clickable). The small
-                        // left bleed lines the card border up with the outlined
-                        // dungeon/boss rows above it.
-                        let record = loot.to_drop_record();
-                        crate::panels::loot::LootPanel::render_loot_card(
-                            ui,
-                            &record,
-                            sprite_renderer,
-                            shadcn,
-                            &get_label,
-                            &get_appearance,
-                            None,
-                            false,
-                            false,
-                            2.0,
-                        );
+                if top_spacer > 0.0 {
+                    ui.add_space(top_spacer);
+                }
+                let mut cur_y = top_spacer;
+                let mut last_rendered = first;
+                for i in first..n {
+                    if cur_y > viewport.max.y + 60.0 {
+                        break;
                     }
-                    FeedEntry::BossCall(boss) => {
-                        if self.render_boss_entry(ui, boss, sprite_renderer) {
-                            let body = self.build_event_body(boss);
-                            boss_callout_to_copy = Some(self.assemble_callout(
-                                &body,
-                                boss.server_name.as_deref(),
-                                boss.realm_name.as_deref(),
-                                self.event_join_position,
-                            ));
+                    let entry_idx = cache.visible_indices[i];
+                    let start_y = ui.cursor().top();
+                    if let Some(entry) = self.entries.get(entry_idx) {
+                        match entry {
+                            FeedEntry::Loot(loot) => {
+                                crate::panels::loot::LootPanel::render_loot_card(
+                                    ui,
+                                    &loot.record,
+                                    sprite_renderer,
+                                    shadcn,
+                                    &get_label,
+                                    &get_appearance,
+                                    None,
+                                    false,
+                                    false,
+                                    2.0,
+                                );
+                            }
+                            FeedEntry::BossCall(boss) => {
+                                if self.render_boss_entry(ui, boss, sprite_renderer) {
+                                    let body = self.build_event_body(boss);
+                                    boss_callout_to_copy = Some(self.assemble_callout(
+                                        &body,
+                                        boss.server_name.as_deref(),
+                                        boss.realm_name.as_deref(),
+                                        self.event_join_position,
+                                    ));
+                                }
+                            }
+                            FeedEntry::KickAlert(alert) => {
+                                let (name, dismiss) = self.render_kick_alert(ui, alert, shadcn);
+                                if let Some(n) = name {
+                                    name_to_copy = Some(n);
+                                }
+                                if dismiss {
+                                    alert_to_dismiss =
+                                        Some((alert.timestamp, alert.player_name.clone(), false));
+                                }
+                            }
+                            FeedEntry::WatchAlert(alert) => {
+                                if self.render_watch_alert(ui, alert, shadcn) {
+                                    alert_to_dismiss =
+                                        Some((alert.timestamp, alert.player_name.clone(), true));
+                                }
+                            }
+                            FeedEntry::Dungeon(dungeon) => {
+                                if let Some(callout) =
+                                    self.render_dungeon_entry(ui, dungeon, sprite_renderer, now)
+                                {
+                                    dungeon_callout_to_copy = Some(callout);
+                                }
+                            }
+                            FeedEntry::DustFull(dust) => {
+                                self.render_dust_full_entry(ui, dust, sprite_renderer);
+                            }
+                            FeedEntry::Exaltation(exalt) => {
+                                self.render_exaltation_entry(ui, exalt, sprite_renderer);
+                            }
+                            FeedEntry::DirectMessage(dm) => {
+                                let action = self.render_dm_entry(ui, dm, sprite_renderer);
+                                match action {
+                                    DmAction::CopyReply(name) => dm_reply_to_copy = Some(name),
+                                    DmAction::ViewChat(name) => dm_view_chat = Some(name),
+                                    DmAction::None => {}
+                                }
+                            }
+                            FeedEntry::Warning(warning) => {
+                                if self.render_warning_entry(ui, warning) {
+                                    warning_to_copy = Some(warning.text.clone());
+                                }
+                            }
+                            FeedEntry::WhoRoster(roster) => {
+                                if self.render_who_roster_entry(ui, roster) {
+                                    who_names_to_copy = Some(roster.names.clone());
+                                }
+                            }
+                            FeedEntry::KeyPop(keypop) => {
+                                if self.render_key_pop_entry(ui, keypop, sprite_renderer) {
+                                    callout_to_copy = keypop.callout(&self.key_pop_thanks);
+                                }
+                            }
+                            FeedEntry::AreaUnlock(unlock) => {
+                                if self.render_area_unlock_entry(ui, unlock, sprite_renderer) {
+                                    callout_to_copy = self.area_unlock_callout(unlock);
+                                }
+                            }
                         }
                     }
-                    FeedEntry::KickAlert(alert) => {
-                        let (name, dismiss) = self.render_kick_alert(ui, alert, shadcn);
-                        if let Some(n) = name {
-                            name_to_copy = Some(n);
-                        }
-                        if dismiss {
-                            alert_to_dismiss =
-                                Some((alert.timestamp, alert.player_name.clone(), false));
+                    let actual_step = (ui.cursor().top() - start_y).max(item_spacing_y);
+                    if (actual_step - cache.row_heights[i]).abs() > 0.5 {
+                        cache.row_heights[i] = actual_step;
+                        if let Some(&id) = self.entry_ids.get(entry_idx) {
+                            self.measured_heights.insert(id, actual_step);
                         }
                     }
-                    FeedEntry::WatchAlert(alert) => {
-                        if self.render_watch_alert(ui, alert, shadcn) {
-                            alert_to_dismiss =
-                                Some((alert.timestamp, alert.player_name.clone(), true));
-                        }
-                    }
-                    FeedEntry::Dungeon(dungeon) => {
-                        if let Some(callout) =
-                            self.render_dungeon_entry(ui, dungeon, sprite_renderer, now)
-                        {
-                            dungeon_callout_to_copy = Some(callout);
-                        }
-                    }
-                    FeedEntry::DustFull(dust) => {
-                        self.render_dust_full_entry(ui, dust, sprite_renderer);
-                    }
-                    FeedEntry::Exaltation(exalt) => {
-                        self.render_exaltation_entry(ui, exalt, sprite_renderer);
-                    }
-                    FeedEntry::DirectMessage(dm) => {
-                        let action = self.render_dm_entry(ui, dm, sprite_renderer);
-                        match action {
-                            DmAction::CopyReply(name) => dm_reply_to_copy = Some(name),
-                            DmAction::ViewChat(name) => dm_view_chat = Some(name),
-                            DmAction::None => {}
-                        }
-                    }
-                    FeedEntry::Warning(warning) => {
-                        if self.render_warning_entry(ui, warning) {
-                            warning_to_copy = Some(warning.text.clone());
-                        }
-                    }
-                    FeedEntry::WhoRoster(roster) => {
-                        if self.render_who_roster_entry(ui, roster) {
-                            who_names_to_copy = Some(roster.names.clone());
-                        }
-                    }
-                    FeedEntry::KeyPop(keypop) => {
-                        if self.render_key_pop_entry(ui, keypop, sprite_renderer) {
-                            callout_to_copy = keypop.callout(&self.key_pop_thanks);
-                        }
-                    }
-                    FeedEntry::AreaUnlock(unlock) => {
-                        if self.render_area_unlock_entry(ui, unlock, sprite_renderer) {
-                            callout_to_copy = self.area_unlock_callout(unlock);
-                        }
+                    cur_y += actual_step;
+                    last_rendered = i + 1;
+                }
+                if last_rendered < n {
+                    let bottom_spacer: f32 = cache.row_heights[last_rendered..n].iter().sum();
+                    if bottom_spacer > 0.0 {
+                        ui.add_space(bottom_spacer);
                     }
                 }
             }
@@ -4165,15 +4296,27 @@ impl LiveFeedPanel {
 
             // Handle alert dismiss
             if let Some((ts, name, is_watch)) = alert_to_dismiss {
-                self.entries.retain(|e| match e {
-                    FeedEntry::KickAlert(alert) if !is_watch => {
-                        !(alert.timestamp == ts && alert.player_name == name)
+                let mut i = 0;
+                while i < self.entries.len() {
+                    let remove = match &self.entries[i] {
+                        FeedEntry::KickAlert(alert) if !is_watch => {
+                            alert.timestamp == ts && alert.player_name == name
+                        }
+                        FeedEntry::WatchAlert(alert) if is_watch => {
+                            alert.timestamp == ts && alert.player_name == name
+                        }
+                        _ => false,
+                    };
+                    if remove {
+                        self.entries.remove(i);
+                        if let Some(id) = self.entry_ids.remove(i) {
+                            self.measured_heights.remove(&id);
+                        }
+                    } else {
+                        i += 1;
                     }
-                    FeedEntry::WatchAlert(alert) if is_watch => {
-                        !(alert.timestamp == ts && alert.player_name == name)
-                    }
-                    _ => true,
-                });
+                }
+                self.entries_rev = self.entries_rev.wrapping_add(1);
             }
 
             // Handle DM reply copy (left click)
@@ -4189,6 +4332,7 @@ impl LiveFeedPanel {
                     .push(super::AppAction::ViewChatWith { sender: name });
             }
         });
+        self.layout_cache = layout_cache;
     }
 
     fn callout_row_clicked(ui: &Ui, response: &egui::Response, active: bool) -> bool {
@@ -4359,7 +4503,7 @@ impl LiveFeedPanel {
                 egui::FontId::monospace(12.0),
                 if dimmed { expired_grey } else { Color32::GRAY },
             );
-            if !stopped {
+            if !stopped && ui.is_rect_visible(row_rect) {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -5532,10 +5676,6 @@ impl LiveFeedPanel {
                 );
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if ui.is_rect_visible(rect) {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(200));
-            }
         }
 
         let inert_grey = Color32::from_gray(120);
@@ -5736,12 +5876,22 @@ impl LiveFeedPanel {
 
         // Keep the countdown ticking even when not capturing, but only for rows
         // that are actually on screen so off-screen entries don't force repaints.
-        // Also keep repainting while the run timer is still live, so it ticks up
-        // even after the join window has expired.
+        // During the 30s join countdown pie, keep 100ms for smooth pie updates;
+        // once expired, only the whole-second run timer ticks, so sleep until
+        // the next whole-second boundary (cuts repaints by ~10x during runs).
         let timer_running = dungeon.frozen_elapsed_ms.is_none();
-        if (!expired || timer_running) && ui.is_rect_visible(rect) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
+        if ui.is_rect_visible(rect) {
+            if !expired {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            } else if timer_running {
+                let run_elapsed = dungeon.run_elapsed(now);
+                let rem_ms = 1000u64.saturating_sub(u64::from(run_elapsed.subsec_millis()));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(
+                        rem_ms.clamp(16, 1000),
+                    ));
+            }
         }
 
         let clicked = Self::callout_row_clicked(ui, &response, callout_active);

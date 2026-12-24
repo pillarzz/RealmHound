@@ -5,7 +5,8 @@ use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, TextFormat, Ui};
 use realmhound_core::assets::{
-    get_asset_manager, JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID,
+    get_asset_manager, JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, PERMAFROST_LORD_BOSS_ID,
+    SNOWY_FROST_GOD_BOSS_ID,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -476,6 +477,12 @@ impl ChatMessage {
             && body.contains("neither jolly nor happy")
         {
             return Some((JACK_FROST_BOSS_ID, "Jack Frost"));
+        }
+        if sender.contains("permafrost")
+            && (body.contains("embrace the realm of eternal ice")
+                || body.contains("endless winter will soon be upon us"))
+        {
+            return Some((PERMAFROST_LORD_BOSS_ID, "Permafrost Lord"));
         }
         None
     }
@@ -2454,6 +2461,53 @@ mod tests {
         let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
         assert_eq!(msg.chat_type, ChatType::Normal);
         assert_eq!(msg.boss_id, None);
+    }
+
+    #[test]
+    fn permafrost_lord_activation_announcement_resolves_to_boss_call() {
+        for text in [
+            "No! You too will embrace the realm of eternal ice!",
+            "Futile! The endless winter will soon be upon us all!",
+        ] {
+            for (name, object_id) in [
+                ("#Permafrost Lord", 100),
+                ("Permafrost Lord,a1b2", -1),
+                ("Permafrost Lord", -1),
+            ] {
+                let mut packet = make_packet(name, "", text);
+                packet.object_id = object_id;
+                let msg = ChatMessage::from_text_packet(&packet)
+                    .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+                assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+                assert_eq!(msg.boss_id, Some(PERMAFROST_LORD_BOSS_ID), "{name}");
+                assert_eq!(msg.text, "Permafrost Lord", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn permafrost_lord_activation_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet(
+            "Permafrost Lord",
+            "",
+            "No! You too will embrace the realm of eternal ice!",
+        );
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+    }
+
+    #[test]
+    fn permafrost_lord_combat_taunts_are_not_spawn_calls() {
+        for text in [
+            "Ice, sorrow, darkness!",
+            "The lands will be painted white!",
+            "With the winter's might!",
+            "Enough!",
+        ] {
+            let packet = make_packet("#Permafrost Lord", "", text);
+            assert!(ChatMessage::from_text_packet(&packet).is_none(), "{text}");
+        }
     }
 
     #[test]

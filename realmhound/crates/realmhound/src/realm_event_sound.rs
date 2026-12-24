@@ -301,7 +301,9 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::processing::realm_discovery::TOTALIA_TYPE;
-    use realmhound_core::assets::{JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID};
+    use realmhound_core::assets::{
+        JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, PERMAFROST_LORD_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID,
+    };
     use realmhound_core::settings::{EventMode, EventOverride, EventSection};
 
     use crate::processing::realm_discovery::CRYSTAL_TYPE;
@@ -495,18 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn snowy_and_jack_frost_resolve_in_the_seasonal_section() {
+    fn seasonal_oryxmas_bosses_resolve_in_the_seasonal_section() {
         let mut synthetic = sets();
-        synthetic
-            .seasonal
-            .insert(SNOWY_FROST_GOD_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID);
-        synthetic
-            .seasonal
-            .insert(JACK_FROST_BOSS_ID, JACK_FROST_BOSS_ID);
-        for (boss_id, name) in [
+        let bosses = [
             (SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"),
             (JACK_FROST_BOSS_ID, "Jack Frost"),
-        ] {
+            (PERMAFROST_LORD_BOSS_ID, "Permafrost Lord"),
+        ];
+        for (boss_id, _) in bosses {
+            synthetic.seasonal.insert(boss_id, boss_id);
+        }
+        for (boss_id, name) in bosses {
             let t = resolve(&events(), boss_id, name, &synthetic).unwrap();
             assert_eq!(t.sound, EventSound::Seasonal, "{name}");
             assert_eq!(
@@ -544,10 +545,7 @@ mod tests {
         }
         if mgr.try_load() && mgr.object_labels(SNOWY_FROST_GOD_BOSS_ID).is_some() {
             let assets = EventSets::from_assets();
-            for (boss_id, name) in [
-                (SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"),
-                (JACK_FROST_BOSS_ID, "Jack Frost"),
-            ] {
+            for (boss_id, name) in bosses {
                 assert_eq!(assets.seasonal.get(&boss_id), Some(&boss_id), "{name}");
             }
         }

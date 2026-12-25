@@ -1,8 +1,19 @@
 //! Emote parsing and resolution for inline `<sprite name=X>` tags in chat messages.
 
-use realmhound_core::assets::AssetManager;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use eframe::egui;
+use realmhound_core::assets::{get_asset_manager, AssetManager};
+
+use crate::rendering::SpriteRenderer;
+use crate::ui_ext::HoverTooltipExt;
 
 const SPRITE_TAG_PREFIX: &str = "<sprite name=";
+const WARNING_EMOTE_ID: i32 = 49321;
+
+pub(crate) const UNOWNED_EMOTE_TOOLTIP: &str =
+    "You inserted an emote you don't own on your account. The game will not display this emote in your callout.";
 
 /// Inline sprite size for emotes in chat text.
 pub(crate) const EMOTE_SPRITE_SIZE: f32 = 16.0;
@@ -112,6 +123,440 @@ pub(crate) fn strip_tags(text: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Inline callout emote codes (`:code:`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmoteCatalogEntry {
+    pub id: i32,
+    pub code: String,
+    pub display_name: String,
+}
+
+static CATALOG: OnceLock<Mutex<Option<Arc<Vec<EmoteCatalogEntry>>>>> = OnceLock::new();
+
+/// Convert an emote's internal object name (`"Cheeky Possessed Pumpkin Emote"`)
+/// into its in-game chat code (`"cheeky_possessed_pumpkin"`).
+pub(crate) fn emote_code_from_id_name(id_name: &str) -> Option<String> {
+    let trimmed = id_name.trim();
+    let base = trimmed
+        .strip_suffix(" Emote")
+        .or_else(|| trimmed.strip_suffix(" (emote)"))?;
+    let code = base
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_ascii_lowercase();
+    (!code.is_empty()).then_some(code)
+}
+
+fn clean_display_name(display_name: &str, id_name: &str) -> String {
+    let trimmed = display_name.trim();
+    let clean = trimmed
+        .strip_suffix(" (emote)")
+        .or_else(|| trimmed.strip_suffix(" Emote"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() {
+        id_name
+            .trim()
+            .strip_suffix(" Emote")
+            .unwrap_or(id_name)
+            .to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn build_catalog() -> Vec<EmoteCatalogEntry> {
+    let mut entries: Vec<EmoteCatalogEntry> = get_asset_manager()
+        .emote_objects()
+        .into_iter()
+        .filter_map(|(id, id_name, display_name)| {
+            let code = emote_code_from_id_name(&id_name)?;
+            Some(EmoteCatalogEntry {
+                id,
+                code,
+                display_name: clean_display_name(&display_name, &id_name),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.code.cmp(&b.code).then_with(|| a.id.cmp(&b.id)));
+    entries
+}
+
+/// Cached catalog of all game emotes. Retries while the asset manager has not
+/// finished loading so an early empty result isn't sticky.
+pub(crate) fn emote_catalog() -> Arc<Vec<EmoteCatalogEntry>> {
+    let lock = CATALOG.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    if let Some(catalog) = guard.as_ref() {
+        if !catalog.is_empty() {
+            return Arc::clone(catalog);
+        }
+    }
+    let catalog = Arc::new(build_catalog());
+    *guard = Some(Arc::clone(&catalog));
+    catalog
+}
+
+/// Normalize user-entered emote code text for lookup/search.
+pub(crate) fn normalize_emote_code(input: &str) -> String {
+    input
+        .trim()
+        .trim_matches(':')
+        .trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn catalog_lookup<'a>(
+    catalog: &'a [EmoteCatalogEntry],
+    code: &str,
+) -> Option<&'a EmoteCatalogEntry> {
+    let normalized = normalize_emote_code(code);
+    if normalized.is_empty() {
+        return None;
+    }
+    catalog.iter().find(|entry| entry.code == normalized)
+}
+
+pub(crate) fn goofy_emote_id(catalog: &[EmoteCatalogEntry]) -> i32 {
+    catalog_lookup(catalog, "goofy")
+        .map(|entry| entry.id)
+        .unwrap_or(49681)
+}
+
+pub(crate) fn owned_emote_matches<'a>(
+    catalog: &'a [EmoteCatalogEntry],
+    owned: &HashSet<i32>,
+    query: &str,
+) -> Vec<&'a EmoteCatalogEntry> {
+    let raw_query = query.trim().trim_matches(':').trim().to_ascii_lowercase();
+    let code_query = normalize_emote_code(query);
+    catalog
+        .iter()
+        .filter(|entry| owned.contains(&entry.id))
+        .filter(|entry| {
+            raw_query.is_empty()
+                || entry.code.contains(&code_query)
+                || entry.display_name.to_ascii_lowercase().contains(&raw_query)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalloutSegment<'a> {
+    Text(&'a str),
+    EmoteCode { code: &'a str, raw: &'a str },
+}
+
+fn is_emote_code_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'' | '.')
+}
+
+/// Parse `:code:` emote codes alongside plain text.
+pub(crate) fn parse_emote_codes(text: &str) -> Vec<CalloutSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut text_start = 0;
+    let mut search_from = 0;
+
+    while let Some(open_rel) = text[search_from..].find(':') {
+        let open = search_from + open_rel;
+        let after = open + 1;
+        let Some(close_rel) = text[after..].find(':') else {
+            break;
+        };
+        let close = after + close_rel;
+        let token = &text[after..close];
+        let valid = !token.is_empty()
+            && token.chars().all(is_emote_code_char)
+            && token.chars().any(|c| c.is_ascii_alphabetic());
+        if valid {
+            if open > text_start {
+                segments.push(CalloutSegment::Text(&text[text_start..open]));
+            }
+            segments.push(CalloutSegment::EmoteCode {
+                code: token,
+                raw: &text[open..=close],
+            });
+            text_start = close + 1;
+            search_from = text_start;
+        } else {
+            search_from = after;
+        }
+    }
+
+    if text_start < text.len() {
+        segments.push(CalloutSegment::Text(&text[text_start..]));
+    }
+    segments
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedEmoteSegment<'a> {
+    Text(&'a str),
+    OwnedEmote { code: &'a str, id: i32 },
+    UnownedEmote { raw: &'a str },
+}
+
+pub(crate) fn resolve_callout_segments<'a>(
+    text: &'a str,
+    catalog: &[EmoteCatalogEntry],
+    owned: &HashSet<i32>,
+) -> Vec<ResolvedEmoteSegment<'a>> {
+    parse_emote_codes(text)
+        .into_iter()
+        .map(|segment| match segment {
+            CalloutSegment::Text(text) => ResolvedEmoteSegment::Text(text),
+            CalloutSegment::EmoteCode { code, raw } => match catalog_lookup(catalog, code) {
+                Some(entry) if owned.contains(&entry.id) => {
+                    ResolvedEmoteSegment::OwnedEmote { code, id: entry.id }
+                }
+                _ => ResolvedEmoteSegment::UnownedEmote { raw },
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn has_emote_codes(text: &str) -> bool {
+    parse_emote_codes(text)
+        .iter()
+        .any(|segment| matches!(segment, CalloutSegment::EmoteCode { .. }))
+}
+
+fn draw_emote_or_fallback(
+    ui: &egui::Ui,
+    sprite_renderer: &mut SpriteRenderer,
+    id: i32,
+    rect: egui::Rect,
+    fallback: &str,
+    fallback_size: f32,
+    color: egui::Color32,
+) {
+    if !sprite_renderer.draw_sprite_in_rect(ui, id, rect) {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(fallback_size),
+            color,
+        );
+    }
+}
+
+/// Render text with inline owned-emote sprites and unowned-code warnings in a
+/// wrapping UI row. Used in settings previews and saved custom-name rows.
+pub(crate) fn render_callout_text_ui(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: egui::Color32,
+    font: egui::FontId,
+    catalog: &[EmoteCatalogEntry],
+    owned: &HashSet<i32>,
+    sprite_renderer: &mut SpriteRenderer,
+) {
+    let segments = resolve_callout_segments(text, catalog, owned);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for segment in segments {
+            match segment {
+                ResolvedEmoteSegment::Text(t) if !t.is_empty() => {
+                    ui.label(egui::RichText::new(t).font(font.clone()).color(color));
+                }
+                ResolvedEmoteSegment::OwnedEmote { code, id } => {
+                    ui.add_space(2.0);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(EMOTE_SPRITE_SIZE, EMOTE_SPRITE_SIZE),
+                        egui::Sense::hover(),
+                    );
+                    draw_emote_or_fallback(
+                        ui,
+                        sprite_renderer,
+                        id,
+                        rect,
+                        &format!(":{}:", code),
+                        10.0,
+                        color,
+                    );
+                    resp.hover_tip(format!(":{}:", code));
+                    ui.add_space(2.0);
+                }
+                ResolvedEmoteSegment::UnownedEmote { raw } => {
+                    let text_resp =
+                        ui.label(egui::RichText::new(raw).font(font.clone()).color(color));
+                    let (rect, icon_resp) = ui.allocate_exact_size(
+                        egui::vec2(EMOTE_SPRITE_SIZE, EMOTE_SPRITE_SIZE),
+                        egui::Sense::hover(),
+                    );
+                    draw_emote_or_fallback(
+                        ui,
+                        sprite_renderer,
+                        WARNING_EMOTE_ID,
+                        rect,
+                        "❗",
+                        14.0,
+                        color,
+                    );
+                    (text_resp | icon_resp).hover_tip(UNOWNED_EMOTE_TOOLTIP);
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+struct CalloutDrawItem<'a> {
+    kind: CalloutDrawKind<'a>,
+    width: f32,
+}
+
+enum CalloutDrawKind<'a> {
+    Text(Arc<egui::Galley>),
+    OwnedEmote {
+        code: &'a str,
+        id: i32,
+    },
+    UnownedEmote {
+        galley: Arc<egui::Galley>,
+        raw_width: f32,
+    },
+}
+
+/// Paint emote-aware text right-aligned to `right` (used by the Live Feed
+/// callout preview). Returns the painted bounding rect.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_callout_text_right_aligned(
+    ui: &egui::Ui,
+    sprite_renderer: &mut SpriteRenderer,
+    right: f32,
+    center_y: f32,
+    prefix: &str,
+    text: &str,
+    color: egui::Color32,
+    font: egui::FontId,
+    catalog: &[EmoteCatalogEntry],
+    owned: &HashSet<i32>,
+) -> egui::Rect {
+    let mut items: Vec<CalloutDrawItem<'_>> = Vec::new();
+    let prefix_galley = ui
+        .painter()
+        .layout_no_wrap(prefix.to_string(), font.clone(), color);
+    let prefix_width = prefix_galley.size().x;
+    items.push(CalloutDrawItem {
+        kind: CalloutDrawKind::Text(prefix_galley),
+        width: prefix_width,
+    });
+
+    for segment in resolve_callout_segments(text, catalog, owned) {
+        match segment {
+            ResolvedEmoteSegment::Text(t) if !t.is_empty() => {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(t.to_string(), font.clone(), color);
+                let width = galley.size().x;
+                items.push(CalloutDrawItem {
+                    kind: CalloutDrawKind::Text(galley),
+                    width,
+                });
+            }
+            ResolvedEmoteSegment::OwnedEmote { code, id } => {
+                items.push(CalloutDrawItem {
+                    kind: CalloutDrawKind::OwnedEmote { code, id },
+                    width: EMOTE_SPRITE_SIZE + 4.0,
+                });
+            }
+            ResolvedEmoteSegment::UnownedEmote { raw } => {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(raw.to_string(), font.clone(), color);
+                let raw_width = galley.size().x;
+                items.push(CalloutDrawItem {
+                    kind: CalloutDrawKind::UnownedEmote { galley, raw_width },
+                    width: raw_width + 1.0 + EMOTE_SPRITE_SIZE,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let total_width: f32 = items.iter().map(|item| item.width).sum();
+    let start_x = right - total_width;
+    let mut x = start_x;
+    for (idx, item) in items.into_iter().enumerate() {
+        match item.kind {
+            CalloutDrawKind::Text(galley) => {
+                let h = galley.size().y;
+                ui.painter()
+                    .galley(egui::pos2(x, center_y - h / 2.0), galley, color);
+            }
+            CalloutDrawKind::OwnedEmote { code, id } => {
+                let rect = egui::Rect::from_center_size(
+                    egui::pos2(x + 2.0 + EMOTE_SPRITE_SIZE / 2.0, center_y),
+                    egui::vec2(EMOTE_SPRITE_SIZE, EMOTE_SPRITE_SIZE),
+                );
+                draw_emote_or_fallback(
+                    ui,
+                    sprite_renderer,
+                    id,
+                    rect,
+                    &format!(":{}:", code),
+                    10.0,
+                    color,
+                );
+                let resp = ui.interact(
+                    rect,
+                    egui::Id::new((
+                        "lf_callout_emote",
+                        rect.min.x.to_bits(),
+                        rect.min.y.to_bits(),
+                        idx,
+                    )),
+                    egui::Sense::hover(),
+                );
+                resp.hover_tip(format!(":{}:", code));
+            }
+            CalloutDrawKind::UnownedEmote { galley, raw_width } => {
+                let h = galley.size().y;
+                ui.painter()
+                    .galley(egui::pos2(x, center_y - h / 2.0), galley, color);
+                let rect = egui::Rect::from_center_size(
+                    egui::pos2(x + raw_width + 1.0 + EMOTE_SPRITE_SIZE / 2.0, center_y),
+                    egui::vec2(EMOTE_SPRITE_SIZE, EMOTE_SPRITE_SIZE),
+                );
+                draw_emote_or_fallback(
+                    ui,
+                    sprite_renderer,
+                    WARNING_EMOTE_ID,
+                    rect,
+                    "❗",
+                    14.0,
+                    color,
+                );
+                let resp = ui.interact(
+                    rect,
+                    egui::Id::new((
+                        "lf_callout_emote_warn",
+                        rect.min.x.to_bits(),
+                        rect.min.y.to_bits(),
+                        idx,
+                    )),
+                    egui::Sense::hover(),
+                );
+                resp.hover_tip(UNOWNED_EMOTE_TOOLTIP);
+            }
+        }
+        x += item.width;
+    }
+
+    egui::Rect::from_min_max(
+        egui::pos2(start_x, center_y - EMOTE_SPRITE_SIZE / 2.0),
+        egui::pos2(right, center_y + EMOTE_SPRITE_SIZE / 2.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +621,142 @@ mod tests {
     #[test]
     fn fallback_text_format() {
         assert_eq!(fallback_text("Bunny_Knife"), " [Bunny Knife] ");
+    }
+
+    #[test]
+    fn emote_codes_derive_from_internal_names() {
+        assert_eq!(
+            emote_code_from_id_name("Goofy Emote").as_deref(),
+            Some("goofy")
+        );
+        assert_eq!(
+            emote_code_from_id_name("Cheeky Possessed Pumpkin Emote").as_deref(),
+            Some("cheeky_possessed_pumpkin")
+        );
+        assert_eq!(
+            emote_code_from_id_name("Disturbed Ivory Wyvern Emote").as_deref(),
+            Some("disturbed_ivory_wyvern")
+        );
+        assert_eq!(
+            emote_code_from_id_name("Hero's Bronze Trophy Emote").as_deref(),
+            Some("hero's_bronze_trophy")
+        );
+        assert_eq!(emote_code_from_id_name("Cheeky Possessed Pumpkin"), None);
+    }
+
+    #[test]
+    fn parse_emote_codes_mixes_text_and_codes() {
+        let segments = parse_emote_codes("loot :goofy: :cheeky_possessed_pumpkin: soon");
+        assert_eq!(
+            segments,
+            vec![
+                CalloutSegment::Text("loot "),
+                CalloutSegment::EmoteCode {
+                    code: "goofy",
+                    raw: ":goofy:",
+                },
+                CalloutSegment::Text(" "),
+                CalloutSegment::EmoteCode {
+                    code: "cheeky_possessed_pumpkin",
+                    raw: ":cheeky_possessed_pumpkin:",
+                },
+                CalloutSegment::Text(" soon"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_emote_codes_ignores_non_emote_colons() {
+        assert_eq!(
+            parse_emote_codes("10:30: x :not an emote: :123:"),
+            vec![CalloutSegment::Text("10:30: x :not an emote: :123:")]
+        );
+    }
+
+    #[test]
+    fn resolve_callout_segments_checks_catalog_and_ownership() {
+        let catalog = vec![
+            EmoteCatalogEntry {
+                id: 49681,
+                code: "goofy".to_string(),
+                display_name: "Goofy".to_string(),
+            },
+            EmoteCatalogEntry {
+                id: 64935,
+                code: "confused_white_snake".to_string(),
+                display_name: "Confused White Snake".to_string(),
+            },
+        ];
+        let owned = HashSet::from([49681]);
+        let segments = resolve_callout_segments(
+            "hi :goofy: :confused_white_snake: :unknown_code:",
+            &catalog,
+            &owned,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                ResolvedEmoteSegment::Text("hi "),
+                ResolvedEmoteSegment::OwnedEmote {
+                    code: "goofy",
+                    id: 49681,
+                },
+                ResolvedEmoteSegment::Text(" "),
+                ResolvedEmoteSegment::UnownedEmote {
+                    raw: ":confused_white_snake:",
+                },
+                ResolvedEmoteSegment::Text(" "),
+                ResolvedEmoteSegment::UnownedEmote {
+                    raw: ":unknown_code:",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn owned_emote_search_matches_code_and_display_name() {
+        let catalog = vec![
+            EmoteCatalogEntry {
+                id: 1,
+                code: "goofy".to_string(),
+                display_name: "Goofy".to_string(),
+            },
+            EmoteCatalogEntry {
+                id: 2,
+                code: "cheeky_possessed_pumpkin".to_string(),
+                display_name: "Cheeky Possessed Pumpkin".to_string(),
+            },
+            EmoteCatalogEntry {
+                id: 3,
+                code: "confused_white_snake".to_string(),
+                display_name: "Confused White Snake".to_string(),
+            },
+        ];
+        let owned = HashSet::from([1, 2]);
+        let codes = |query: &str| -> Vec<String> {
+            owned_emote_matches(&catalog, &owned, query)
+                .into_iter()
+                .map(|entry| entry.code.clone())
+                .collect()
+        };
+        assert_eq!(codes(""), vec!["goofy", "cheeky_possessed_pumpkin"]);
+        assert_eq!(codes("pumpkin"), vec!["cheeky_possessed_pumpkin"]);
+        assert_eq!(codes(":goofy:"), vec!["goofy"]);
+        assert!(codes("snake").is_empty());
+    }
+
+    #[test]
+    fn catalog_lookup_resolves_issue_examples_when_assets_are_loaded() {
+        let catalog = emote_catalog();
+        if catalog.is_empty() {
+            return;
+        }
+        assert_eq!(
+            catalog_lookup(&catalog, "goofy").map(|entry| entry.id),
+            Some(49681)
+        );
+        assert!(catalog_lookup(&catalog, "cheeky_possessed_pumpkin").is_some());
+        assert!(catalog_lookup(&catalog, "disturbed_ivory_wyvern").is_some());
+        assert!(catalog_lookup(&catalog, "confused_white_snake").is_some());
     }
 }

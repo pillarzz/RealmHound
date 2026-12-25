@@ -1446,6 +1446,10 @@ pub struct LiveFeedPanel {
     dungeon_name_overrides: std::collections::BTreeMap<String, String>,
     /// Event short-name overrides. Mirrors `Settings.live_feed.event_name_overrides`.
     event_name_overrides: std::collections::BTreeMap<String, String>,
+    /// Emote object ids owned by the account, refreshed from `AccountData` each
+    /// frame. Used to decide whether `:code:` emote tags in callout previews
+    /// render as sprites or raw code with a warning.
+    owned_wardrobe_ids: HashSet<i32>,
     /// Alien Invasion callout prefixes / options. Mirror the matching
     /// `Settings.live_feed.alien_*` fields.
     alien_adept_prefix: String,
@@ -1602,6 +1606,7 @@ impl LiveFeedPanel {
             reward_mods: realmhound_core::settings::default_reward_mods(),
             dungeon_name_overrides: std::collections::BTreeMap::new(),
             event_name_overrides: std::collections::BTreeMap::new(),
+            owned_wardrobe_ids: HashSet::new(),
             alien_adept_prefix: "adept wave".to_string(),
             alien_veteran_prefix: "veteran wave".to_string(),
             alien_wave4_boss: true,
@@ -6060,21 +6065,35 @@ impl LiveFeedPanel {
         let mut timer_right = content_right;
         if callout_active {
             if let Some(body) = &dungeon.callout {
-                let callout_rect = ui.painter().text(
-                    egui::pos2(content_right, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!(
-                        "📋 {}",
-                        self.assemble_callout(
-                            body,
-                            dungeon.server_name.as_deref(),
-                            dungeon.realm_name.as_deref(),
-                            self.dungeon_join_position
-                        )
-                    ),
-                    egui::FontId::monospace(12.0),
-                    callout_color,
+                let callout = self.assemble_callout(
+                    body,
+                    dungeon.server_name.as_deref(),
+                    dungeon.realm_name.as_deref(),
+                    self.dungeon_join_position,
                 );
+                let callout_rect = if emotes::has_emote_codes(&callout) {
+                    let catalog = emotes::emote_catalog();
+                    emotes::draw_callout_text_right_aligned(
+                        ui,
+                        sprite_renderer,
+                        content_right,
+                        rect.center().y,
+                        "📋 ",
+                        &callout,
+                        callout_color,
+                        egui::FontId::monospace(12.0),
+                        &catalog,
+                        &self.owned_wardrobe_ids,
+                    )
+                } else {
+                    ui.painter().text(
+                        egui::pos2(content_right, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("📋 {}", callout),
+                        egui::FontId::monospace(12.0),
+                        callout_color,
+                    )
+                };
                 timer_right = callout_rect.left() - 12.0;
             }
         }
@@ -6413,6 +6432,7 @@ impl Panel for LiveFeedPanel {
         self.awaiting_first_map = !self.has_captured_connection;
         let labels = ctx.labels;
         let account_data = ctx.account_data;
+        self.owned_wardrobe_ids = account_data.owned_wardrobe_ids.iter().copied().collect();
         let get_label = |char_id: i32| -> Option<String> { labels.get(&char_id).cloned() };
         let get_appearance = |char_id: i32| -> Option<(i32, u32, u32)> {
             crate::panels::character_appearance(account_data, char_id)

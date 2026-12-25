@@ -150,10 +150,33 @@ fn confirm_wal_consolidated(source: &Path, spec: &DbSpec) -> Result<(), Migratio
 }
 
 fn run_quick_check(conn: &Connection, spec: &DbSpec) -> Result<(), MigrationError> {
-    let result: String = conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+    run_quick_check_inner(conn, spec, false)
+}
+
+fn run_quick_check_inner(
+    conn: &Connection,
+    spec: &DbSpec,
+    allow_readonly_fts5: bool,
+) -> Result<(), MigrationError> {
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check")
         .map_err(|e| sqlite_error(spec, "quick_check", e))?;
-    if result != "ok" {
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| sqlite_error(spec, "quick_check", e))?;
+    for row in rows {
+        let result = row.map_err(|e| sqlite_error(spec, "quick_check", e))?;
+        if result == "ok" {
+            continue;
+        }
+        // SQLite's FTS5 integrity probe fails on SQLITE_OPEN_READ_ONLY connections
+        // even when the database is healthy; real corruption rows still fail below.
+        if allow_readonly_fts5
+            && result.starts_with("unable to validate the inverted index for FTS5 table ")
+            && result.ends_with("attempt to write a readonly database")
+        {
+            continue;
+        }
         return Err(MigrationError::DatabaseIntegrity {
             label: spec.label,
             detail: result,
@@ -201,7 +224,7 @@ fn validate_backup(temp: &Path, spec: &DbSpec) -> Result<(), MigrationError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| sqlite_error(spec, "open backup read-only", e))?;
-    run_quick_check(&conn, spec)?;
+    run_quick_check_inner(&conn, spec, true)?;
     validate_version(&conn, spec)?;
     validate_required_tables(&conn, spec)?;
     Ok(())

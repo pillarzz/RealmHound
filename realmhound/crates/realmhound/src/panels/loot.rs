@@ -129,6 +129,7 @@ struct PendingFightLinks {
     generation: u64,
     start: usize,
     result: Receiver<FightLinkResult>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -136,7 +137,7 @@ struct FightLinkCache {
     links: HashMap<i64, FightSelection>,
     resolved: usize,
     generation: u64,
-    data_version: Option<i64>,
+    combat_rev: Option<u64>,
     pending: Option<PendingFightLinks>,
     retry_at: Option<Instant>,
 }
@@ -161,7 +162,7 @@ impl FightLinkCache {
     fn refresh(
         &mut self,
         drops: &[LootDropRecord],
-        db: &CombatDatabase,
+        combat_rev: u64,
         path: &Path,
         ctx: &egui::Context,
     ) {
@@ -173,20 +174,10 @@ impl FightLinkCache {
             self.retry_at = None;
         }
 
-        let version = match db.data_version() {
-            Ok(version) => version,
-            Err(error) => {
-                self.failed(format!("checking combat history changes: {error}"), ctx);
-                return;
-            }
-        };
-        if self.data_version != Some(version) {
+        if self.combat_rev != Some(combat_rev) {
             self.revalidate();
-            self.data_version = Some(version);
+            self.combat_rev = Some(combat_rev);
         }
-        // Catch committed updates/deletions even when no packet update wakes
-        // the UI. A fight count cannot detect these changes.
-        ctx.request_repaint_after(Self::RETRY_DELAY);
 
         if let Some(pending) = &self.pending {
             let result = match pending.result.try_recv() {
@@ -197,6 +188,9 @@ impl FightLinkCache {
                 }
             };
             let pending = self.pending.take().unwrap();
+            if let Some(handle) = pending.handle {
+                let _ = handle.join();
+            }
             if pending.generation == self.generation {
                 match result {
                     Ok(links) => {
@@ -246,11 +240,12 @@ impl FightLinkCache {
                 let _ = tx.send(result);
                 repaint.request_repaint();
             }) {
-            Ok(_) => {
+            Ok(handle) => {
                 self.pending = Some(PendingFightLinks {
                     generation: self.generation,
                     start: self.resolved,
                     result,
+                    handle: Some(handle),
                 });
             }
             Err(error) => self.failed(format!("starting fight-link worker: {error}"), ctx),
@@ -261,6 +256,16 @@ impl FightLinkCache {
         tracing::warn!("[LOOT] {error}; retrying fight links");
         self.retry_at = Some(Instant::now() + Self::RETRY_DELAY);
         ctx.request_repaint_after(Self::RETRY_DELAY);
+    }
+
+    fn drain(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(pending) = self.pending.take() {
+            drop(pending.result);
+            if let Some(handle) = pending.handle {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -281,6 +286,7 @@ pub struct LootPanel {
     fight_links: FightLinkCache,
     /// Pending cross-panel fight open action.
     pending_open_fight: Option<FightSelection>,
+    pending_loot_mutated: bool,
     /// History: current page offset
     history_offset: i64,
     /// History: whether more results are available
@@ -338,6 +344,7 @@ impl Default for LootPanel {
             history_drops: Vec::new(),
             fight_links: FightLinkCache::default(),
             pending_open_fight: None,
+            pending_loot_mutated: false,
             history_offset: 0,
             history_has_more: false,
             history_total_count: None,
@@ -388,6 +395,7 @@ impl LootPanel {
             history_drops: Vec::new(),
             fight_links: FightLinkCache::default(),
             pending_open_fight: None,
+            pending_loot_mutated: false,
             history_offset: 0,
             history_has_more: false,
             history_total_count: None,
@@ -412,9 +420,15 @@ impl LootPanel {
     /// Bind paths for deletion and the background combat-history reader.
     pub fn set_database_paths(&mut self, loot_db_path: PathBuf, combat_db_path: PathBuf) {
         self.fight_links.reset();
-        self.fight_links.data_version = None;
+        self.fight_links.combat_rev = None;
         self.loot_db_path = loot_db_path;
         self.combat_db_path = combat_db_path;
+    }
+
+    /// Block until any background fight-link reader thread exits and closes its
+    /// SQLite handle (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.fight_links.drain();
     }
 
     /// Get a reference to the current filters (for saving).
@@ -1758,6 +1772,7 @@ impl LootPanel {
                     self.selected_for_delete.clear();
                     self.reset_history();
                     self.invalidate_autocomplete_cache();
+                    self.pending_loot_mutated = true;
                 }
                 Err(e) => tracing::warn!("[LOOT] batch delete failed: {}", e),
             },
@@ -2144,14 +2159,20 @@ impl LootPanel {
 
 impl Panel for LootPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
-        // Preload history and autocomplete cache if database is available
+        // Preload history; only load autocomplete lazily when search is open/active.
         if let Some(db) = ctx.loot_database {
             self.load_history(db);
-            self.load_autocomplete_cache(db);
+            if self.search_popup_open || !self.search_text.is_empty() {
+                self.load_autocomplete_cache(db);
+            }
         }
-        if let Some(db) = ctx.combat_database {
-            self.fight_links
-                .refresh(&self.history_drops, db, &self.combat_db_path, ui.ctx());
+        if ctx.combat_database.is_some() {
+            self.fight_links.refresh(
+                &self.history_drops,
+                ctx.data_revs.combat,
+                &self.combat_db_path,
+                ui.ctx(),
+            );
         }
 
         let labels = ctx.labels;
@@ -2172,6 +2193,9 @@ impl Panel for LootPanel {
         }
         if let Some(selection) = self.pending_open_fight.take() {
             actions.push(AppAction::OpenFight { selection });
+        }
+        if std::mem::take(&mut self.pending_loot_mutated) {
+            actions.push(AppAction::LootDbMutated);
         }
         actions
     }
@@ -2377,7 +2401,7 @@ mod fight_link_tests {
         let deadline = Instant::now() + StdDuration::from_secs(10);
         let mut starts = Vec::new();
         loop {
-            cache.refresh(drops, reader, path, ctx);
+            cache.refresh(drops, reader.data_version().unwrap_or(0) as u64, path, ctx);
             assert!(
                 cache.retry_at.is_none(),
                 "unexpected background query failure"
@@ -2554,7 +2578,12 @@ mod fight_link_tests {
             .unwrap();
         writer.repair_remote_deaths().unwrap();
 
-        cache.refresh(&drops, &reader, &path, &ctx);
+        cache.refresh(
+            &drops,
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         assert_ne!(cache.generation, generation);
         assert!(cache.pending.is_some());
         assert_eq!(cache.links.get(&1), Some(&FightSelection::Single(id)));
@@ -2562,7 +2591,12 @@ mod fight_link_tests {
         assert_eq!(cache.links.get(&1), Some(&FightSelection::Single(id)));
 
         writer.delete_fight(id).unwrap();
-        cache.refresh(&drops, &reader, &path, &ctx);
+        cache.refresh(
+            &drops,
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         assert_eq!(cache.links.get(&1), Some(&FightSelection::Single(id)));
         settle(&mut cache, &drops, &reader, &path, &ctx);
         assert!(cache.links.is_empty());
@@ -2577,7 +2611,12 @@ mod fight_link_tests {
         let reader = CombatDatabase::open_reader_at(&path).unwrap();
         let ctx = egui::Context::default();
         let mut cache = FightLinkCache::default();
-        cache.refresh(&[drop_record(1)], &reader, &path, &ctx);
+        cache.refresh(
+            &[drop_record(1)],
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         let old_generation = cache.pending.as_ref().unwrap().generation;
         cache.reset();
         assert_eq!(
@@ -2606,7 +2645,12 @@ mod fight_link_tests {
         let ctx = egui::Context::default();
         let mut cache = FightLinkCache::default();
         let drops = [drop_record(1)];
-        cache.refresh(&drops, &reader, &path, &ctx);
+        cache.refresh(
+            &drops,
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         let generation = cache.generation;
         writer.delete_fight(id).unwrap();
         settle(&mut cache, &drops, &reader, &path, &ctx);
@@ -2631,6 +2675,7 @@ mod fight_link_tests {
             generation,
             start: 0,
             result,
+            handle: None,
         });
         writer.delete_fight(id).unwrap();
         let mut replacement = fight(true);
@@ -2638,7 +2683,12 @@ mod fight_link_tests {
         replacement.encounter_run_id = Some("replacement-run".to_string());
         writer.insert_fight(&replacement).unwrap();
 
-        cache.refresh(&drops, &reader, &path, &ctx);
+        cache.refresh(
+            &drops,
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         assert_ne!(cache.generation, generation);
         assert_eq!(cache.pending.as_ref().unwrap().generation, generation);
         assert_eq!(cache.links.get(&1), Some(&FightSelection::Single(id)));
@@ -2664,13 +2714,23 @@ mod fight_link_tests {
         let drops = [drop_record(1)];
         let deadline = Instant::now() + StdDuration::from_secs(10);
         while cache.retry_at.is_none() {
-            cache.refresh(&drops, &reader, &missing, &ctx);
+            cache.refresh(
+                &drops,
+                reader.data_version().unwrap_or(0) as u64,
+                &missing,
+                &ctx,
+            );
             assert!(Instant::now() < deadline);
             std::thread::sleep(StdDuration::from_millis(1));
         }
         assert_eq!(cache.resolved, 0);
         assert!(cache.links.is_empty());
-        cache.refresh(&drops, &reader, &path, &ctx);
+        cache.refresh(
+            &drops,
+            reader.data_version().unwrap_or(0) as u64,
+            &path,
+            &ctx,
+        );
         assert!(
             cache.pending.is_none(),
             "failed queries are not retried every frame"
@@ -2682,7 +2742,12 @@ mod fight_link_tests {
         writer.delete_fight(id).unwrap();
         let deadline = Instant::now() + StdDuration::from_secs(10);
         while cache.retry_at.is_none() {
-            cache.refresh(&drops, &reader, &missing, &ctx);
+            cache.refresh(
+                &drops,
+                reader.data_version().unwrap_or(0) as u64,
+                &missing,
+                &ctx,
+            );
             assert_eq!(cache.links.get(&1), Some(&FightSelection::Single(id)));
             assert!(Instant::now() < deadline);
             std::thread::sleep(StdDuration::from_millis(1));

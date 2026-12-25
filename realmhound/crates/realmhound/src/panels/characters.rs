@@ -489,6 +489,8 @@ pub struct CharactersPanel {
     dragging_char_id: Option<i32>,
     /// Index where drop would occur (for visual indicator)
     drop_target_index: Option<usize>,
+    /// Measured row height for clip-rect virtualized character card rows.
+    last_card_row_height: f32,
     /// Where the open context menu is anchored (cursor or `...` button).
     context_menu_anchor: Option<CharacterContextMenuAnchor>,
     /// Character ID whose context menu is open (None = no menu)
@@ -597,6 +599,7 @@ impl CharactersPanel {
             stats_modal_opened_frame: 0,
             dragging_char_id: None,
             drop_target_index: None,
+            last_card_row_height: 260.0,
             context_menu_anchor: None,
             context_menu_char_id: None,
             pending_action: None,
@@ -1405,6 +1408,27 @@ impl CharactersPanel {
 
     /// Sort a character list in place for the given [`CharacterSort`] mode.
     /// `Custom` preserves the incoming (drag) order.
+    fn sort_character_refs(chars: &mut [&CachedCharacter], mode: CharacterSort) {
+        match mode {
+            CharacterSort::Custom => {}
+            CharacterSort::FameDesc => chars.sort_by(|a, b| b.fame.cmp(&a.fame)),
+            CharacterSort::FameAsc => chars.sort_by(|a, b| a.fame.cmp(&b.fame)),
+            CharacterSort::MaxedDesc => {
+                chars.sort_by(|a, b| b.maxed_count.cmp(&a.maxed_count).then(b.fame.cmp(&a.fame)))
+            }
+            CharacterSort::MaxedAsc => {
+                chars.sort_by(|a, b| a.maxed_count.cmp(&b.maxed_count).then(a.fame.cmp(&b.fame)))
+            }
+            CharacterSort::Class => chars.sort_by(|a, b| {
+                a.class_name()
+                    .cmp(b.class_name())
+                    .then(a.char_id.cmp(&b.char_id))
+            }),
+            CharacterSort::IdAsc => chars.sort_by(|a, b| a.char_id.cmp(&b.char_id)),
+            CharacterSort::IdDesc => chars.sort_by(|a, b| b.char_id.cmp(&a.char_id)),
+        }
+    }
+
     fn sort_characters(chars: &mut [CachedCharacter], mode: CharacterSort) {
         match mode {
             CharacterSort::Custom => {}
@@ -1697,30 +1721,24 @@ impl CharactersPanel {
         shadcn: &Shadcn,
     ) {
         let is_graveyard = self.active_tab == CharacterTab::Graveyard;
+        let account_data = std::sync::Arc::clone(&self.account_data);
 
-        // Get characters for the active tab.
-        let mut characters: Vec<CachedCharacter> = if is_graveyard {
-            let mut chars: Vec<CachedCharacter> = self
-                .account_data
+        // Borrow characters for the active tab without deep-cloning every frame.
+        let mut characters: Vec<&CachedCharacter> = if is_graveyard {
+            let mut chars: Vec<&CachedCharacter> = account_data
                 .characters
                 .get_dead_characters()
                 .iter()
-                .cloned()
                 .collect();
-            Self::sort_characters(&mut chars, self.sort_mode);
+            Self::sort_character_refs(&mut chars, self.sort_mode);
             chars
         } else {
             let show_seasonal = matches!(self.active_tab, CharacterTab::Seasonal);
             // Custom mode uses the persisted drag order; every other mode sorts
-            // a fresh copy of the tab's characters.
-            let mut chars: Vec<CachedCharacter> = self
-                .account_data
-                .characters
-                .get_sorted_characters(show_seasonal)
-                .iter()
-                .map(|c| (*c).clone())
-                .collect();
-            Self::sort_characters(&mut chars, self.sort_mode);
+            // a fresh reference list of the tab's characters.
+            let mut chars: Vec<&CachedCharacter> =
+                account_data.characters.get_sorted_characters(show_seasonal);
+            Self::sort_character_refs(&mut chars, self.sort_mode);
             chars
         };
         // Apply the toolbar search filter (class / ID / label).
@@ -1799,29 +1817,106 @@ impl CharactersPanel {
                     ui.scroll_with_delta(egui::vec2(0.0, wheel));
                 }
             }
-            // Use horizontal_wrapped for automatic line-breaking of cards.
-            // This respects the available width and wraps cards to the next row.
-            ui.horizontal_wrapped(|ui| {
-                // Set spacing between cards
-                ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
-                // Align cards to top so varying heights don't misalign
-                ui.style_mut().spacing.item_spacing.y = CARD_SPACING;
+            if is_dragging {
+                // During drag-and-drop, render via horizontal_wrapped so every
+                // card reports its exact rect for drop-index calculation.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
+                    ui.style_mut().spacing.item_spacing.y = CARD_SPACING;
 
-                for (index, char) in characters.iter().enumerate() {
-                    let card_rect = self.render_character_card_draggable(
-                        ui,
-                        char,
-                        index,
-                        is_graveyard,
-                        sprite_renderer,
-                        shadcn,
-                    );
-                    // Only track rects when dragging to avoid per-frame allocations
-                    if is_dragging {
+                    for (index, char) in characters.iter().enumerate() {
+                        let card_rect = self.render_character_card_draggable(
+                            ui,
+                            char,
+                            index,
+                            is_graveyard,
+                            sprite_renderer,
+                            shadcn,
+                        );
                         card_rects.push((char.char_id, card_rect));
                     }
-                }
-            });
+                });
+            } else {
+                // Clip-rect virtualized rows: only allocate/render visible rows
+                // of character cards instead of laying out all 50-100+ cards.
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    let card_outer_w =
+                        CARD_CONTENT_WIDTH + (CARD_FRAME_PADDING_X as f32) * 2.0 + 4.0;
+                    let avail_w = ui.available_width().max(card_outer_w);
+                    let cols = ((avail_w + CARD_SPACING) / (card_outer_w + CARD_SPACING))
+                        .floor()
+                        .max(1.0) as usize;
+                    let total_rows = characters.len().div_ceil(cols);
+                    let row_h = self.last_card_row_height.max(120.0);
+                    let row_pitch = row_h + CARD_SPACING;
+
+                    let top_y = ui.cursor().top();
+                    let clip = ui.clip_rect();
+                    // Pad by 1 row above/below so slightly taller rows never pop in.
+                    let first_row = (((clip.min.y - top_y) / row_pitch).floor().max(0.0) as usize)
+                        .saturating_sub(1)
+                        .min(total_rows);
+                    let last_row = ((((clip.max.y - top_y) / row_pitch).ceil().max(0.0) as usize)
+                        + 1)
+                    .min(total_rows);
+
+                    if first_row > 0 {
+                        let lead = if first_row < total_rows {
+                            first_row as f32 * row_pitch
+                        } else {
+                            first_row as f32 * row_pitch - CARD_SPACING
+                        };
+                        ui.add_space(lead);
+                    }
+
+                    let mut measured_row_h: Option<f32> = None;
+                    for row in first_row..last_row {
+                        let row_start = row * cols;
+                        let row_end = (row_start + cols).min(characters.len());
+                        let mut row_max_h = 0.0f32;
+                        ui.horizontal_top(|ui| {
+                            // Restore card-local spacing so the outer row container's
+                            // zero vertical spacing does not leak into card contents
+                            // (matching the drag fallback's `CARD_SPACING` geometry).
+                            ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
+                            for (offset, char) in characters[row_start..row_end].iter().enumerate()
+                            {
+                                let card_rect = self.render_character_card_draggable(
+                                    ui,
+                                    char,
+                                    row_start + offset,
+                                    is_graveyard,
+                                    sprite_renderer,
+                                    shadcn,
+                                );
+                                row_max_h = row_max_h.max(card_rect.height());
+                            }
+                        });
+                        if row_max_h > 0.0 {
+                            measured_row_h =
+                                Some(measured_row_h.map_or(row_max_h, |h| h.max(row_max_h)));
+                        }
+                        if row + 1 < last_row {
+                            ui.add_space(CARD_SPACING);
+                        }
+                    }
+                    if let Some(h) = measured_row_h {
+                        self.last_card_row_height = h;
+                    }
+
+                    let trailing_rows = total_rows.saturating_sub(last_row);
+                    if trailing_rows > 0 {
+                        let gap = if last_row > first_row {
+                            CARD_SPACING
+                        } else {
+                            0.0
+                        };
+                        ui.add_space(trailing_rows as f32 * row_pitch - CARD_SPACING + gap);
+                    }
+                });
+            }
 
             // Draw drop indicator line if dragging
             if let Some((dragging_id, pointer_pos)) = current_drop_target {
@@ -2113,6 +2208,7 @@ impl CharactersPanel {
                                 .with_stat_display(stat_display)
                                 .with_pet(pet_info.clone())
                                 .with_loot_boost(self.loot_boost_remaining(char.char_id))
+                                .with_loot_boost_paused(self.loot_boost_paused)
                                 .with_blood_ritual(
                                     self.account_data
                                         .characters

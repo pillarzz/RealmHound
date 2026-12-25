@@ -267,6 +267,19 @@ pub enum AppAction {
     /// Live Feed Taskbar tracking changed (per-card compass toggle) -- app
     /// should persist it and re-apply to the mission/quest panels.
     SaveTaskbarSettings(realmhound_core::settings::TaskbarSettings),
+    /// A panel mutated the combat SQLite database directly (delete / import).
+    CombatDbMutated,
+    /// A panel mutated the loot SQLite database directly (delete).
+    LootDbMutated,
+}
+
+/// Strictly monotonic app-local revision counters for SQLite databases.
+/// Panels compare these in O(1) instead of running per-frame SQLite queries
+/// or 1 Hz polling loops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataRevisions {
+    pub combat: u64,
+    pub loot: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +308,8 @@ pub struct PanelContext<'a> {
     /// Memo key that changes whenever `account_data` is re-cloned. Prefer over
     /// `AccountData::generation()`, which does not move on live inventory updates.
     pub account_epoch: u64,
+    /// Monotonic database revision counters (combat + loot) for O(1) cache invalidation.
+    pub data_revs: DataRevisions,
     /// Themed shadcn widget helpers.
     pub shadcn: &'a Shadcn,
     /// The running game client's launch time (Unix seconds), or 0 if no launch

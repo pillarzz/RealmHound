@@ -400,6 +400,10 @@ impl LootDatabase {
 
     fn ensure_compat_schema(&self) -> SqlResult<()> {
         self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp)",
+            [],
+        )?;
         let has_repairs: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_loot_repairs')",
             [],
@@ -593,6 +597,7 @@ impl LootDatabase {
             CREATE INDEX IF NOT EXISTS idx_drops_bag_type ON loot_drops(bag_type);
             CREATE INDEX IF NOT EXISTS idx_drops_char_id ON loot_drops(char_id);
             CREATE INDEX IF NOT EXISTS idx_drops_mob_type ON loot_drops(mob_type);
+            CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp);
             CREATE INDEX IF NOT EXISTS idx_items_drop_id ON loot_items(drop_id);
             "#,
         )
@@ -2706,15 +2711,171 @@ impl LootDatabase {
             .collect())
     }
 
-    /// Load items for a list of drops.
+    /// Load items for a list of drops in batched `IN (...)` queries instead of
+    /// one SQLite query per drop.
     fn load_items_for_drops(
         &self,
         mut drops: Vec<LootDropRecord>,
     ) -> SqlResult<Vec<LootDropRecord>> {
+        if drops.is_empty() {
+            return Ok(drops);
+        }
+        if drops.len() == 1 {
+            drops[0].items = self.get_items_for_drop(drops[0].id)?;
+            return Ok(drops);
+        }
+
+        let mut items_by_drop: std::collections::HashMap<i64, Vec<LootItemRecord>> =
+            std::collections::HashMap::with_capacity(drops.len());
+        const CHUNK_SIZE: usize = 500;
+        for chunk in drops.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT * FROM loot_items WHERE drop_id IN ({placeholders}) ORDER BY drop_id ASC, slot ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<i64> = chunk.iter().map(|d| d.id).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                let enchant_ids_str: String = row.get(6)?;
+                let parsed_enchant_ids = if enchant_ids_str.is_empty() {
+                    Vec::new()
+                } else {
+                    enchant_ids_str
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect()
+                };
+                Ok(LootItemRecord {
+                    id: row.get(0)?,
+                    drop_id: row.get(1)?,
+                    slot: row.get(2)?,
+                    item_id: row.get(3)?,
+                    item_name: row.get(4)?,
+                    enchant_count: row.get(5)?,
+                    enchant_ids: enchant_ids_str,
+                    parsed_enchant_ids,
+                })
+            })?;
+            for item in rows {
+                let item = item?;
+                items_by_drop.entry(item.drop_id).or_default().push(item);
+            }
+        }
         for drop in &mut drops {
-            drop.items = self.get_items_for_drop(drop.id)?;
+            if let Some(items) = items_by_drop.remove(&drop.id) {
+                drop.items = items;
+            }
         }
         Ok(drops)
+    }
+
+    /// Batched version of [`Self::find_drops_for_run`] for resolving loot links
+    /// across many fights in a few SQLite queries instead of N+1.
+    ///
+    /// Each entry in `queries` is `(map_seed, boss_types, time_lo, time_hi)`.
+    /// Returns one `Vec<LootDropRecord>` per input query, ordered oldest-first.
+    pub fn find_drops_for_runs(
+        &self,
+        queries: &[(i32, Vec<i32>, i64, i64)],
+    ) -> SqlResult<Vec<Vec<LootDropRecord>>> {
+        let mut results: Vec<Vec<LootDropRecord>> = vec![Vec::new(); queries.len()];
+        if queries.is_empty() {
+            return Ok(results);
+        }
+
+        // Group query indices by non-zero map_seed, tracking per-seed time bounds.
+        let mut seed_bounds: std::collections::HashMap<i32, (i64, i64, Vec<usize>)> =
+            std::collections::HashMap::new();
+        for (idx, (seed, boss_types, time_lo, time_hi)) in queries.iter().enumerate() {
+            if *seed == 0 || !boss_types.iter().any(|&t| t > 0) {
+                continue;
+            }
+            let entry = seed_bounds
+                .entry(*seed)
+                .or_insert_with(|| (*time_lo, *time_hi, Vec::new()));
+            entry.0 = entry.0.min(*time_lo);
+            entry.1 = entry.1.max(*time_hi);
+            entry.2.push(idx);
+        }
+        if seed_bounds.is_empty() {
+            return Ok(results);
+        }
+
+        let distinct_seeds: Vec<i32> = seed_bounds.keys().copied().collect();
+        let mut candidate_drops: Vec<LootDropRecord> = Vec::new();
+        const CHUNK_SIZE: usize = 500;
+        for chunk in distinct_seeds.chunks(CHUNK_SIZE) {
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            for seed in chunk {
+                let (lo, hi, _) = &seed_bounds[seed];
+                min_ts = min_ts.min(*lo);
+                max_ts = max_ts.max(*hi);
+            }
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|i| format!("?{}", 3 + i)).collect();
+            let sql = format!(
+                "SELECT * FROM loot_drops
+                 WHERE timestamp >= ?1 AND timestamp <= ?2
+                   AND map_seed IN ({})
+                 ORDER BY timestamp ASC, id ASC",
+                placeholders.join(", ")
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(2 + chunk.len());
+            params.push(Box::new(min_ts));
+            params.push(Box::new(max_ts));
+            for &seed in chunk {
+                params.push(Box::new(seed));
+            }
+            let chunk_drops = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                    Self::row_to_drop,
+                )?
+                .collect::<SqlResult<Vec<_>>>()?;
+            candidate_drops.extend(chunk_drops);
+        }
+
+        // Filter candidates down to drops that actually match at least one query
+        // BEFORE loading their items, avoiding unnecessary item reads.
+        let mut matched_indices: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut needed_drops: Vec<LootDropRecord> = Vec::new();
+        for drop in candidate_drops {
+            let Some((_, _, q_indices)) = seed_bounds.get(&drop.map_seed) else {
+                continue;
+            };
+            let mut matching_queries = Vec::new();
+            for &q_idx in q_indices {
+                let (_, ref boss_types, time_lo, time_hi) = queries[q_idx];
+                if drop.timestamp >= time_lo
+                    && drop.timestamp <= time_hi
+                    && drop.mob_type > 0
+                    && boss_types.contains(&drop.mob_type)
+                {
+                    matching_queries.push(q_idx);
+                }
+            }
+            if !matching_queries.is_empty() {
+                let drop_pos = needed_drops.len();
+                needed_drops.push(drop);
+                matched_indices.push((drop_pos, matching_queries));
+            }
+        }
+
+        let hydrated = self.load_items_for_drops(needed_drops)?;
+        for (drop_pos, q_indices) in matched_indices {
+            if q_indices.len() == 1 {
+                results[q_indices[0]].push(hydrated[drop_pos].clone());
+            } else {
+                for q_idx in q_indices {
+                    results[q_idx].push(hydrated[drop_pos].clone());
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Find every loot drop belonging to one boss fight, matched by map instance

@@ -23,6 +23,7 @@ mod power_throttling;
 mod single_instance;
 
 mod app;
+mod async_slot;
 mod audio;
 mod capture_manager;
 mod client_process;

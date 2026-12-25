@@ -4915,6 +4915,9 @@ impl PacketProcessor {
     /// to the Live Feed so its run timer settles to the committed per-run value.
     fn forward_dungeon_freeze(&mut self) {
         if let Some((map_seed, elapsed_ms)) = self.combat.take_dungeon_freeze() {
+            // Incomplete runs write to `dungeon_time_totals` without recording
+            // a fight, so bump `combat_history_rev` so Trophy Hall refreshes.
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
             self.record_feed_event(FeedContextEvent::DungeonTimerFrozen {
                 map_seed,
                 elapsed_ms,
@@ -4927,7 +4930,9 @@ impl PacketProcessor {
     /// History view to re-read its summaries. Awards for those cards are already
     /// reconciled by the manager.
     fn forward_combat_history_changes(&mut self) {
-        if !self.combat.take_pending_history_changes().is_empty() {
+        let persisted = self.combat.take_persisted_fights_dirty();
+        let changed = !self.combat.take_pending_history_changes().is_empty();
+        if persisted || changed {
             self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
     }

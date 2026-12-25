@@ -52,7 +52,8 @@ pub enum ModIconBase {
 }
 
 impl ModIconBase {
-    /// Every modifier base, used to preload all tier textures up front.
+    /// Every modifier base (used by tests/benchmarks; runtime loads lazily).
+    #[cfg(test)]
     pub const ALL: &'static [ModIconBase] = &[
         ModIconBase::EliteBoss,
         ModIconBase::EliteMinions,

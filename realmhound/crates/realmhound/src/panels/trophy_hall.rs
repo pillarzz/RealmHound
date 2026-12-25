@@ -804,38 +804,19 @@ impl TrophyHallPanel {
         }
 
         let asset_mgr = get_asset_manager();
-        all_items.sort_by(|a, b| {
-            let a_rank = item_rarity_rank(a.item_id, asset_mgr);
-            let b_rank = item_rarity_rank(b.item_id, asset_mgr);
-            b_rank.cmp(&a_rank).then_with(|| {
-                let a_obj = asset_mgr.get_object(a.item_id);
-                let b_obj = asset_mgr.get_object(b.item_id);
-                let a_fame = a_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                let b_fame = b_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                b_fame.cmp(&a_fame).then_with(|| {
-                    let a_feed = a_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                    let b_feed = b_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                    b_feed.cmp(&a_feed)
-                })
-            })
-        });
-        all_mob_items.sort_by(|a, b| {
-            a.mob_name.cmp(&b.mob_name).then_with(|| {
-                let a_rank = item_rarity_rank(a.item_id, asset_mgr);
-                let b_rank = item_rarity_rank(b.item_id, asset_mgr);
-                b_rank.cmp(&a_rank).then_with(|| {
-                    let a_obj = asset_mgr.get_object(a.item_id);
-                    let b_obj = asset_mgr.get_object(b.item_id);
-                    let a_fame = a_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                    let b_fame = b_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                    b_fame.cmp(&a_fame).then_with(|| {
-                        let a_feed = a_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        let b_feed = b_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        b_feed.cmp(&a_feed)
-                    })
-                })
-            })
-        });
+        let sort_key = |item_id: i32| {
+            let rank = item_rarity_rank(item_id, asset_mgr);
+            let (fame, feed) = asset_mgr
+                .with_object(item_id, |o| (o.fame_bonus, o.feed_power))
+                .unwrap_or((0, 0));
+            (
+                std::cmp::Reverse(rank),
+                std::cmp::Reverse(fame),
+                std::cmp::Reverse(feed),
+            )
+        };
+        all_items.sort_by_cached_key(|a| sort_key(a.item_id));
+        all_mob_items.sort_by_cached_key(|a| (a.mob_name.clone(), sort_key(a.item_id)));
 
         // Precompute enchantable set
         let mut enchantable = HashSet::new();
@@ -845,14 +826,15 @@ impl TrophyHallPanel {
             .chain(all_mob_items.iter().map(|i| i.item_id))
             .collect();
         for &id in &all_ids {
-            if let Some(obj) = asset_mgr.get_object(id) {
-                if obj
-                    .labels
-                    .split(',')
-                    .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
-                {
-                    enchantable.insert(id);
-                }
+            if asset_mgr
+                .with_object(id, |obj| {
+                    obj.labels
+                        .split(',')
+                        .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
+                })
+                .unwrap_or(false)
+            {
+                enchantable.insert(id);
             }
         }
 
@@ -2777,20 +2759,21 @@ fn render_mob_sprite(ui: &mut egui::Ui, mob_type: i32, sprite_renderer: &mut Spr
 
 /// Rarity rank for sorting: Shiny UT (4) > UT (3) > ST (2) > Tiered (1) > rest (0).
 fn item_rarity_rank(item_id: i32, asset_mgr: &realmhound_core::assets::AssetManager) -> u8 {
-    let Some(obj) = asset_mgr.get_object(item_id) else {
-        return 0;
-    };
-    if obj.is_shiny() && obj.is_ut() {
-        4
-    } else if obj.is_ut() {
-        3
-    } else if obj.is_st() {
-        2
-    } else if obj.is_tiered() {
-        1
-    } else {
-        0
-    }
+    asset_mgr
+        .with_object(item_id, |obj| {
+            if obj.is_shiny() && obj.is_ut() {
+                4
+            } else if obj.is_ut() {
+                3
+            } else if obj.is_st() {
+                2
+            } else if obj.is_tiered() {
+                1
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
 /// Non-dungeon locations that appear in loot DB but shouldn't be shown as dungeons.

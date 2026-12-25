@@ -104,7 +104,8 @@ pub enum EmbeddedIcon {
 }
 
 impl EmbeddedIcon {
-    /// Every embedded icon, used to load all textures up front.
+    /// Every embedded icon (used by tests/benchmarks; runtime loads lazily).
+    #[cfg(test)]
     pub const ALL: &'static [EmbeddedIcon] = &[
         EmbeddedIcon::SeasonalChar,
         EmbeddedIcon::Party,

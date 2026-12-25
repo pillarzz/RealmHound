@@ -70,20 +70,10 @@ pub fn build_dungeon_snapshot(
             .collect();
 
         // Sort: Shiny UT > UT > ST > Tiered > rest, then by feed power descending
-        items.sort_by(|a, b| {
-            let a_rank = snapshot_item_rarity_rank(a.item_id, asset_mgr);
-            let b_rank = snapshot_item_rarity_rank(b.item_id, asset_mgr);
-            b_rank.cmp(&a_rank).then_with(|| {
-                let a_feed = asset_mgr
-                    .get_object(a.item_id)
-                    .map(|o| o.feed_power)
-                    .unwrap_or(0);
-                let b_feed = asset_mgr
-                    .get_object(b.item_id)
-                    .map(|o| o.feed_power)
-                    .unwrap_or(0);
-                b_feed.cmp(&a_feed)
-            })
+        items.sort_by_cached_key(|a| {
+            let rank = snapshot_item_rarity_rank(a.item_id, asset_mgr);
+            let feed = asset_mgr.feed_power(a.item_id);
+            (std::cmp::Reverse(rank), std::cmp::Reverse(feed))
         });
 
         let completions = get_completions_for_dungeon(dungeon, &summed_dungeons);
@@ -310,18 +300,19 @@ fn add_dungeon_stats(target: &mut DungeonStats, source: &DungeonStats) {
 
 /// Rarity rank for sorting: Shiny UT (4) > UT (3) > ST (2) > Tiered (1) > rest (0).
 fn snapshot_item_rarity_rank(item_id: i32, asset_mgr: &AssetManager) -> u8 {
-    let Some(obj) = asset_mgr.get_object(item_id) else {
-        return 0;
-    };
-    if obj.is_shiny() && obj.is_ut() {
-        4
-    } else if obj.is_ut() {
-        3
-    } else if obj.is_st() {
-        2
-    } else if obj.is_tiered() {
-        1
-    } else {
-        0
-    }
+    asset_mgr
+        .with_object(item_id, |obj| {
+            if obj.is_shiny() && obj.is_ut() {
+                4
+            } else if obj.is_ut() {
+                3
+            } else if obj.is_st() {
+                2
+            } else if obj.is_tiered() {
+                1
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }

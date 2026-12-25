@@ -812,7 +812,7 @@ pub struct SummonProjectile {
 /// What activates a summoned creature: the item's own use, or one of the
 /// `On*Activate` procs the item carries. Mirrors the XML element names, so the
 /// UI can say where a summon came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SummonTrigger {
     Use,
     OnAbilityUse,
@@ -864,7 +864,7 @@ impl SummonTrigger {
 /// A summoned creature's object type is its identity, so this is the reverse
 /// lookup that names the source of a credited summon: `Summon Bear` (`0x89b1`)
 /// comes from Sovereign Mace, `MV Kimono Summon` (`0x500a`) from Flowering Kimono.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SummonSource {
     /// Object type of the item that spawns the creature.
     pub item_type: i32,
@@ -3566,10 +3566,11 @@ impl ObjectList {
     /// own `<Activate>` / `On*Activate` elements.
     ///
     /// The summoned entity is referenced by name (`objectId` for `SpawnCreep` and
-    /// `Pet`, `undeadId` for `RaiseDead`), so the files are read twice: once to
-    /// learn every object name -> type in them (the creature is usually defined in
-    /// `allies.xml`, the item in `equip.xml`), then once to collect each item's
-    /// summons. Returns the number of item -> creature links added.
+    /// `Pet`, `undeadId` for `RaiseDead`). Single-pass parser with deferred
+    /// entity-name resolution: collects each `<Object id="..." type="...">`
+    /// mapping alongside each item's summon declarations in one pass over `paths`,
+    /// then resolves creature names against both the parsed files and
+    /// `self.name_to_id`. Returns the number of item -> creature links added.
     pub fn merge_summon_sources_xml<P: AsRef<Path>>(
         &mut self,
         paths: &[P],
@@ -3577,20 +3578,30 @@ impl ObjectList {
         use quick_xml::events::Event;
         use quick_xml::Reader;
 
-        // Pass 1: name -> type across the files, so a creature referenced by name
-        // resolves wherever it is defined.
-        let mut name_to_type: HashMap<String, i32> = HashMap::new();
+        let mut local_name_to_type: HashMap<String, i32> = HashMap::new();
+        let mut deferred: Vec<(String, SummonSource, Option<String>)> = Vec::new();
+
         for path in paths {
             let file = File::open(path.as_ref())
                 .map_err(|e| format!("Failed to open summon XML: {}", e))?;
             let mut reader = Reader::from_reader(BufReader::new(file));
             reader.config_mut().trim_text(true);
             let mut buf = Vec::new();
+
+            let mut in_object = false;
+            let mut item_type: Option<i32> = None;
+            let mut is_item = false;
+            let mut item_name = String::new();
+            let mut in_display_id = false;
+            let mut mentions_damage = false;
+            let mut summoned_name: Option<String> = None;
+            let mut pending: Option<(SummonTrigger, f32, String)> = None;
+            let mut pending_lifetime_ms = 0i64;
+            let mut found: Vec<(String, SummonSource)> = Vec::new();
+
             loop {
                 match reader.read_event_into(&mut buf) {
-                    Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                        if e.name().as_ref() == b"Object" =>
-                    {
+                    Ok(Event::Empty(ref e)) if e.name().as_ref() == b"Object" => {
                         let mut id = None;
                         let mut typ = None;
                         for attr in e.attributes().flatten() {
@@ -3605,48 +3616,11 @@ impl ObjectList {
                             }
                         }
                         if let (Some(id), Some(typ)) = (id, typ) {
-                            name_to_type.entry(id.trim().to_string()).or_insert(typ);
+                            local_name_to_type
+                                .entry(id.trim().to_string())
+                                .or_insert(typ);
                         }
                     }
-                    Ok(Event::Eof) => break,
-                    Err(e) => return Err(format!("Summon XML parse error: {}", e)),
-                    _ => {}
-                }
-                buf.clear();
-            }
-        }
-
-        // Pass 2: the items and what they summon.
-        let mut added = 0usize;
-        for path in paths {
-            let file = File::open(path.as_ref())
-                .map_err(|e| format!("Failed to open summon XML: {}", e))?;
-            let mut reader = Reader::from_reader(BufReader::new(file));
-            reader.config_mut().trim_text(true);
-            let mut buf = Vec::new();
-
-            let mut in_object = false;
-            let mut item_type: Option<i32> = None;
-            let mut is_item = false;
-            let mut item_name = String::new();
-            let mut in_display_id = false;
-            // Whether the item's own effect text claims its summon deals damage
-            // (see `SummonSource::deals_damage`). Applied to every link this
-            // object declares when it ends, so element order cannot matter.
-            let mut mentions_damage = false;
-            // The creature's own display name, likewise read from that prose.
-            let mut summoned_name: Option<String> = None;
-            // Trigger, proc chance and the entity name of the activate element the
-            // reader is inside, whose text names the effect, plus that element's
-            // own `lifeTime` when it declares one.
-            let mut pending: Option<(SummonTrigger, f32, String)> = None;
-            let mut pending_lifetime_ms = 0i64;
-            // Item -> creature links found for the object being read, applied when
-            // the object ends so a name that arrives later cannot be missed.
-            let mut found: Vec<(i32, SummonSource)> = Vec::new();
-
-            loop {
-                match reader.read_event_into(&mut buf) {
                     Ok(Event::Start(ref e)) => match e.name().as_ref() {
                         b"Object" => {
                             in_object = true;
@@ -3655,6 +3629,7 @@ impl ObjectList {
                             item_name.clear();
                             found.clear();
                             mentions_damage = false;
+                            summoned_name = None;
                             for attr in e.attributes().flatten() {
                                 match attr.key.as_ref() {
                                     b"id" => {
@@ -3665,6 +3640,12 @@ impl ObjectList {
                                             parse_hex_type(&String::from_utf8_lossy(&attr.value))
                                     }
                                     _ => {}
+                                }
+                            }
+                            if let Some(typ) = item_type {
+                                let trimmed = item_name.trim();
+                                if !trimmed.is_empty() {
+                                    local_name_to_type.entry(trimmed.to_string()).or_insert(typ);
                                 }
                             }
                         }
@@ -3737,25 +3718,22 @@ impl ObjectList {
                         if in_display_id {
                             item_name = text.trim().to_string();
                         } else if let Some((trigger, chance, entity)) = pending.take() {
-                            // The element's text names the effect; only the summon
-                            // effects are indexed here. A `Pet`/`RaiseDead` with no
-                            // entity name (a necromancer skull raising whatever it
-                            // killed) has nothing to resolve and is skipped.
                             if matches!(text.trim(), "SpawnCreep" | "RaiseDead" | "Pet") {
-                                if let (Some(item_type), Some(entity_type)) =
-                                    (item_type, name_to_type.get(entity.trim()).copied())
-                                {
-                                    found.push((
-                                        entity_type,
-                                        SummonSource {
-                                            item_type,
-                                            item_name: item_name.clone(),
-                                            trigger,
-                                            chance,
-                                            deals_damage: false,
-                                            lifetime_ms: pending_lifetime_ms,
-                                        },
-                                    ));
+                                let entity_trimmed = entity.trim();
+                                if let Some(item_type) = item_type {
+                                    if !entity_trimmed.is_empty() {
+                                        found.push((
+                                            entity_trimmed.to_string(),
+                                            SummonSource {
+                                                item_type,
+                                                item_name: item_name.clone(),
+                                                trigger,
+                                                chance,
+                                                deals_damage: false,
+                                                lifetime_ms: pending_lifetime_ms,
+                                            },
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -3767,16 +3745,9 @@ impl ObjectList {
                             pending = None;
                             pending_lifetime_ms = 0;
                             if is_item {
-                                for (entity_type, mut source) in found.drain(..) {
+                                for (entity_name, mut source) in found.drain(..) {
                                     source.deals_damage = mentions_damage;
-                                    if let Some(name) = summoned_name.take() {
-                                        self.summon_names.entry(entity_type).or_insert(name);
-                                    }
-                                    let list = self.summon_sources.entry(entity_type).or_default();
-                                    if !list.contains(&source) {
-                                        list.push(source);
-                                        added += 1;
-                                    }
+                                    deferred.push((entity_name, source, summoned_name.clone()));
                                 }
                             }
                             mentions_damage = false;
@@ -3792,22 +3763,210 @@ impl ObjectList {
             }
         }
 
-        if added > 0 {
-            self.summons_by_item.clear();
-            for (&creature, sources) in &self.summon_sources {
-                for source in sources {
-                    self.summons_by_item
-                        .entry(source.item_type)
-                        .or_default()
-                        .push((creature, source.clone()));
-                }
+        let mut added = 0usize;
+        for (entity_name, source, summoned_name) in deferred {
+            let entity_type = local_name_to_type
+                .get(&entity_name)
+                .copied()
+                .or_else(|| self.name_to_id.get(&entity_name).copied());
+            let Some(entity_type) = entity_type else {
+                continue;
+            };
+            if let Some(name) = summoned_name {
+                self.summon_names.entry(entity_type).or_insert(name);
             }
-            for entries in self.summons_by_item.values_mut() {
-                entries.sort_by_key(|(creature, _)| *creature);
+            let list = self.summon_sources.entry(entity_type).or_default();
+            if !list.contains(&source) {
+                list.push(source);
+                added += 1;
             }
         }
 
+        if added > 0 {
+            self.rebuild_summons_by_item();
+        }
+
         Ok(added)
+    }
+
+    fn rebuild_summons_by_item(&mut self) {
+        self.summons_by_item.clear();
+        for (&creature, sources) in &self.summon_sources {
+            for source in sources {
+                self.summons_by_item
+                    .entry(source.item_type)
+                    .or_default()
+                    .push((creature, source.clone()));
+            }
+        }
+        for entries in self.summons_by_item.values_mut() {
+            entries.sort_by_key(|(creature, _)| *creature);
+        }
+    }
+
+    /// Load derived XML indexes (`always_positive_health_types`, `summon_sources`,
+    /// `summon_names`) from a tiny versioned JSON sidecar in `assets_dir`, or
+    /// build them from `assets_dir/xml/*.xml` and persist the sidecar atomically.
+    ///
+    /// Invalidated automatically whenever any XML file in `assets_dir/xml/` is
+    /// added, removed, resized, or modified.
+    pub fn load_or_build_xml_index(&mut self, assets_dir: &Path) -> (usize, usize) {
+        const SCHEMA_VERSION: u32 = 1;
+        const SIDECAR_NAME: &str = "xml_index_v1.json";
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct XmlIndexSidecar {
+            schema_version: u32,
+            xml_fingerprint: u64,
+            always_positive_health: Vec<i32>,
+            summon_sources: Vec<(i32, Vec<SummonSource>)>,
+            summon_names: Vec<(i32, String)>,
+        }
+
+        let xml_dir = assets_dir.join("xml");
+        let fingerprint = Self::xml_dir_fingerprint(assets_dir, &xml_dir);
+        let sidecar_path = assets_dir.join(SIDECAR_NAME);
+
+        if let Some(fp) = fingerprint {
+            if let Ok(raw) = std::fs::read(&sidecar_path) {
+                if let Ok(cache) = serde_json::from_slice::<XmlIndexSidecar>(&raw) {
+                    if cache.schema_version == SCHEMA_VERSION && cache.xml_fingerprint == fp {
+                        let aphi = cache.always_positive_health.len();
+                        self.always_positive_health_types
+                            .extend(cache.always_positive_health);
+                        let mut summon_count = 0usize;
+                        for (creature, sources) in cache.summon_sources {
+                            summon_count += sources.len();
+                            self.summon_sources.insert(creature, sources);
+                        }
+                        for (creature, name) in cache.summon_names {
+                            self.summon_names.insert(creature, name);
+                        }
+                        if summon_count > 0 {
+                            self.rebuild_summons_by_item();
+                        }
+                        tracing::debug!(
+                            "[ASSETS] Loaded XML index sidecar ({} APH, {} summon links)",
+                            aphi,
+                            summon_count
+                        );
+                        return (aphi, summon_count);
+                    }
+                }
+            }
+        }
+
+        let aphi = self.index_always_positive_health(&xml_dir);
+        let summon_paths: Vec<std::path::PathBuf> = ["equip.xml", "token.xml", "allies.xml"]
+            .iter()
+            .map(|name| xml_dir.join(name))
+            .filter(|path| path.exists())
+            .collect();
+        let (summon_count, summon_ok) = match self.merge_summon_sources_xml(&summon_paths) {
+            Ok(c) => (c, true),
+            Err(e) => {
+                tracing::warn!("[ASSETS] Failed to index summon sources: {}", e);
+                (0, false)
+            }
+        };
+
+        if summon_ok {
+            if let Some(fp) = fingerprint {
+                static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let sidecar = XmlIndexSidecar {
+                    schema_version: SCHEMA_VERSION,
+                    xml_fingerprint: fp,
+                    always_positive_health: self
+                        .always_positive_health_types
+                        .iter()
+                        .copied()
+                        .collect(),
+                    summon_sources: self
+                        .summon_sources
+                        .iter()
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect(),
+                    summon_names: self
+                        .summon_names
+                        .iter()
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&sidecar) {
+                    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tmp_path = assets_dir.join(format!(
+                        "{}.tmp.{}.{}",
+                        SIDECAR_NAME,
+                        std::process::id(),
+                        seq
+                    ));
+                    if std::fs::write(&tmp_path, bytes).is_ok()
+                        && std::fs::rename(&tmp_path, &sidecar_path).is_err()
+                    {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                }
+            }
+        }
+
+        (aphi, summon_count)
+    }
+
+    fn xml_dir_fingerprint(assets_dir: &Path, xml_dir: &Path) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+
+        let entries = std::fs::read_dir(xml_dir).ok()?;
+        let mut meta_list: Vec<(String, u64, u64, u32)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("xml") {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (secs, nanos) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            meta_list.push((name, md.len(), secs, nanos));
+        }
+        // Include ObjectID.list metadata because summon resolution also consults
+        // `self.name_to_id` loaded from ObjectID.list.
+        if let Ok(md) = std::fs::metadata(assets_dir.join("ObjectID.list")) {
+            let (secs, nanos) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            meta_list.push(("..ObjectID.list".to_string(), md.len(), secs, nanos));
+        }
+        meta_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Deterministic FNV-1a 64-bit hash so fingerprints are stable across
+        // process restarts (DefaultHasher uses a random per-process seed).
+        struct Fnv1a(u64);
+        impl Hasher for Fnv1a {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 ^= b as u64;
+                    self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+                }
+            }
+        }
+        let mut h = Fnv1a(0xcbf2_9ce4_8422_2325);
+        meta_list.len().hash(&mut h);
+        for item in &meta_list {
+            item.hash(&mut h);
+        }
+        Some(h.finish())
     }
 
     /// The items that spawn the given summoned creature, in declaration order.
@@ -5795,6 +5954,75 @@ mod tests {
             "the hidden afterimage stays out of the readout"
         );
         assert_eq!(eff.normal_bursts[0].min_damage as i32, 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_index_sidecar_round_trip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("rh_xml_idx_{}", std::process::id()));
+        let xml_dir = dir.join("xml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&xml_dir).unwrap();
+
+        std::fs::write(
+            xml_dir.join("boss.xml"),
+            r#"<Objects><Object type="0x1111" id="TestBoss"><AlwaysPositiveHealth/></Object></Objects>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            xml_dir.join("equip.xml"),
+            r#"<Objects>
+                <Object type="0x2222" id="TestMace">
+                    <DisplayId>Test Mace</DisplayId>
+                    <SlotType>28</SlotType>
+                    <EffectInfo description="Summon a Friendly Spirit that deals damage."/>
+                    <Activate objectId="MissingCreature">SpawnCreep</Activate>
+                    <Activate objectId="RealCreature">SpawnCreep</Activate>
+                </Object>
+            </Objects>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            xml_dir.join("allies.xml"),
+            r#"<Objects><Object type="0x3333" id="RealCreature"><Class>Summon</Class></Object></Objects>"#,
+        )
+        .unwrap();
+
+        // Run 1: builds and writes sidecar; also verifies summoned_name survives
+        // an unresolvable first summon entry.
+        let mut list1 = ObjectList::new();
+        let (aphi1, sum1) = list1.load_or_build_xml_index(&dir);
+        assert_eq!(aphi1, 1);
+        assert_eq!(sum1, 1);
+        assert!(list1.always_positive_health(0x1111));
+        assert_eq!(list1.summon_name(0x3333), Some("Friendly Spirit"));
+        assert!(dir.join("xml_index_v1.json").exists());
+
+        // Run 2: loads from sidecar with identical results.
+        let mut list2 = ObjectList::new();
+        let (aphi2, sum2) = list2.load_or_build_xml_index(&dir);
+        assert_eq!((aphi2, sum2), (1, 1));
+        assert!(list2.always_positive_health(0x1111));
+        assert_eq!(list2.summon_name(0x3333), Some("Friendly Spirit"));
+        assert_eq!(list2.summoned_by_item(0x2222).len(), 1);
+
+        // Corrupt sidecar falls back cleanly to rebuilding.
+        std::fs::write(dir.join("xml_index_v1.json"), b"{corrupt").unwrap();
+        let mut list3 = ObjectList::new();
+        let (aphi3, sum3) = list3.load_or_build_xml_index(&dir);
+        assert_eq!((aphi3, sum3), (1, 1));
+
+        // Adding a new XML invalidates the fingerprint and picks up the new boss.
+        std::fs::write(
+            xml_dir.join("boss2.xml"),
+            r#"<Objects><Object type="0x1112" id="TestBoss2"><AlwaysPositiveHealth/></Object></Objects>"#,
+        )
+        .unwrap();
+        let mut list4 = ObjectList::new();
+        let (aphi4, _) = list4.load_or_build_xml_index(&dir);
+        assert_eq!(aphi4, 2);
+        assert!(list4.always_positive_health(0x1112));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

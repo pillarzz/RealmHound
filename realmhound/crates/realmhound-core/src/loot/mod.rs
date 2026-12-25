@@ -62,9 +62,9 @@ where
             // `<BagType>` 4 = teal, 6 = white. Other tiers have no shiny
             // notification. Equipment is enriched with `bag_type` from equip.xml
             // at load time; items outside that merge report 0 and are ignored.
-            match manager.get_object(id).map(|asset| asset.bag_type) {
-                Some(4) => Some(LootBagType::Teal),
-                Some(6) => Some(LootBagType::White),
+            match manager.bag_type(id) {
+                4 => Some(LootBagType::Teal),
+                6 => Some(LootBagType::White),
                 _ => None,
             }
         } else {
@@ -397,9 +397,8 @@ pub fn bag_matches_beisa_profile(bag_type: LootBagType, item_ids: &[i32]) -> boo
     if matches!(bag_type, LootBagType::Red | LootBagType::BoostedRed)
         && item_ids.iter().any(|&i| {
             assets
-                .get_object(i)
-                .and_then(|o| o.get_tier())
-                .is_some_and(|t| t >= 13)
+                .with_object(i, |o| o.get_tier().is_some_and(|t| t >= 13))
+                .unwrap_or(false)
         })
     {
         return true;
@@ -498,9 +497,7 @@ pub fn spectral_penitentiary_boss_confirmed(item_ids: &[i32]) -> bool {
     let assets = crate::assets::get_asset_manager();
     item_ids.iter().any(|&id| {
         assets
-            .get_object(id)
-            .and_then(|o| o.get_tier())
-            .map(|t| t >= 13)
+            .with_object(id, |o| o.get_tier().is_some_and(|t| t >= 13))
             .unwrap_or(false)
     })
 }
@@ -819,19 +816,20 @@ fn is_tomb_spawner_item(item_id: i32) -> bool {
     if item_id <= 0 {
         return false;
     }
-    match crate::assets::get_asset_manager().get_object(item_id) {
-        Some(asset) => matches!(
-            ItemCategorizer::categorize(&asset).1,
-            ItemSubCategory::PetFood
-                | ItemSubCategory::PetEggs
-                | ItemSubCategory::PetSkins
-                | ItemSubCategory::Skins
-                | ItemSubCategory::EventTokens
-                | ItemSubCategory::HelpfulConsumables
-                | ItemSubCategory::Crates
-        ),
-        None => false,
-    }
+    crate::assets::get_asset_manager()
+        .with_object(item_id, |asset| {
+            matches!(
+                ItemCategorizer::categorize(asset).1,
+                ItemSubCategory::PetFood
+                    | ItemSubCategory::PetEggs
+                    | ItemSubCategory::PetSkins
+                    | ItemSubCategory::Skins
+                    | ItemSubCategory::EventTokens
+                    | ItemSubCategory::HelpfulConsumables
+                    | ItemSubCategory::Crates
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// True if a Tomb bag holds only "modifier spawner" loot (see

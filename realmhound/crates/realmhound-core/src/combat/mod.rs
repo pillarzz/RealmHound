@@ -17,9 +17,9 @@ mod tracker;
 mod types;
 
 pub use database::{
-    CombatDatabase, DungeonTimeTotal, EncounterRecord, FightQuery, FightRecord, FightSummary,
-    ParticipantRecord, RepairBatch, LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS, REQUIRED_TABLES,
-    SUPPORTED_SCHEMA_VERSION,
+    CombatDatabase, DungeonTimeTotal, EncounterRecord, FightCardCursor, FightQuery, FightRecord,
+    FightSummary, ParticipantRecord, RepairBatch, LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS,
+    REQUIRED_TABLES, SUPPORTED_SCHEMA_VERSION,
 };
 pub use export::{build_bundle, ExportBundle};
 pub use manager::CombatManager;

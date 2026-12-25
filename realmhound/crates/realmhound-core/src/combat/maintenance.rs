@@ -10,6 +10,7 @@ const JOBS: &[&str] = &[
     "local-nexus-v1",
     "stat-awards-v1",
     "close-calls-v1",
+    "history-cards-v1",
 ];
 
 pub(super) const PROGRESS_SCHEMA: &str = "
@@ -53,7 +54,8 @@ pub(super) const SCHEMA: &str = "
         char_id INTEGER NOT NULL,
         total INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_fight_close_calls_char ON fight_close_calls(char_id);
+    CREATE INDEX IF NOT EXISTS idx_fight_close_calls_char
+        ON fight_close_calls(char_id, fight_id) WHERE total > 0;
     CREATE INDEX IF NOT EXISTS idx_stat_awards_char ON stat_awards(char_id);
     CREATE INDEX IF NOT EXISTS idx_fights_repair_order ON fights(map_seed, started_at, id);
     CREATE TRIGGER IF NOT EXISTS queue_inserted_stat_card AFTER INSERT ON fights BEGIN
@@ -174,6 +176,12 @@ impl CombatDatabase {
                 batch.stat_awards.extend(recovered.stat_awards);
                 batch.close_calls.extend(recovered.close_calls);
                 batch.pending |= recovered.pending;
+            }
+            if self.history_cards_ready()? {
+                log.task("pending-history-cards");
+                let flushed = self.flush_pending_history_cards(BATCH_SIZE)?;
+                batch.history_changed |= flushed > 0;
+                batch.pending |= flushed >= BATCH_SIZE as usize;
             }
             Ok(batch)
         })();
@@ -322,6 +330,25 @@ impl CombatDatabase {
             );
             *active_repair = Some((*job).to_string());
             let (next, complete) = match *job {
+                "history-cards-v1" => {
+                    let text_cursor: String = self
+                        .conn
+                        .query_row(
+                            "SELECT text_cursor FROM historical_repairs WHERE repair_id=?1",
+                            params![job],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    let (next_cursor, next_seed, next_text, done) =
+                        self.backfill_history_cards_batch(cursor, seed, &text_cursor, 256)?;
+                    self.conn.execute(
+                        "UPDATE historical_repairs
+                         SET seed_cursor=?2, text_cursor=?3
+                         WHERE repair_id=?1",
+                        params![job, next_seed, next_text],
+                    )?;
+                    (next_cursor, done)
+                }
                 "encounter-grouping-v1" => {
                     let (next, complete, seed, time, changed) =
                         self.repair_encounter_groups(cutoff, cursor, seed, time)?;
@@ -753,7 +780,7 @@ impl CombatDatabase {
         for &char_id in chars {
             if char_id != 0 {
                 let total = self.conn.query_row(
-                    "SELECT COALESCE(SUM(total), 0) FROM fight_close_calls WHERE char_id=?1",
+                    "SELECT COALESCE(SUM(total), 0) FROM fight_close_calls WHERE char_id=?1 AND total > 0",
                     params![char_id],
                     |r| r.get(0),
                 )?;

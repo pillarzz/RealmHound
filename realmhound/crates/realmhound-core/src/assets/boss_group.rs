@@ -61,6 +61,35 @@ impl BossGroup {
         }
     }
 
+    /// Stable bit position for `history_cards.boss_group_mask`.
+    pub const fn bit(self) -> u32 {
+        match self {
+            BossGroup::Exaltation => 1 << 0,
+            BossGroup::Expert => 1 << 1,
+            BossGroup::Adept => 1 << 2,
+            BossGroup::Beginner => 1 << 3,
+            BossGroup::BeaconGuardian => 1 << 4,
+            BossGroup::RookieHero => 1 << 5,
+            BossGroup::AdeptHero => 1 << 6,
+            BossGroup::VeteranHero => 1 << 7,
+            BossGroup::AdeptEncounter => 1 << 8,
+            BossGroup::VeteranEncounter => 1 << 9,
+            BossGroup::SeasonalEncounter => 1 << 10,
+            BossGroup::TreasureCrate => 1 << 11,
+        }
+    }
+
+    /// Combine persisted group keys into a bitmask (`0` if none are known).
+    pub fn mask_from_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> u32 {
+        let mut mask = 0u32;
+        for key in keys {
+            if let Some(group) = Self::from_str(key) {
+                mask |= group.bit();
+            }
+        }
+        mask
+    }
+
     /// Parse from the persisted string form.
     pub fn from_str(s: &str) -> Option<Self> {
         Some(match s {

@@ -11659,6 +11659,9 @@ impl RealmHoundApp {
 
 impl eframe::App for RealmHoundApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.loot_panel.poll_delete_completion() {
+            self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
+        }
         self.image_clip.poll(ctx);
         match self.maintenance_ui_frames {
             0 => {

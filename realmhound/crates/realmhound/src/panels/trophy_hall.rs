@@ -3440,4 +3440,64 @@ mod gating_tests {
 
         assert!(panel.realmshark_loaded());
     }
+
+    #[test]
+    fn switching_data_source_cancels_stale_refresh_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let loot_path = temp.path().join("loot.db");
+        let combat_path = temp.path().join("combat.db");
+        let mut loot = LootDatabase::open_writer(&loot_path, None).unwrap();
+        loot.insert_loot_drop(&realmhound_core::loot::NewLootDrop {
+            timestamp: 1_000,
+            player: realmhound_core::loot::PlayerSnapshot {
+                dungeon: "The Shatters".to_string(),
+                map_seed: 1,
+                char_id: 1,
+                object_id: 1,
+                name: "Tester".to_string(),
+                class_id: 768,
+                skin_id: 0,
+                tex1: 0,
+                tex2: 0,
+                fame: 100,
+                is_seasonal: false,
+                exalt_bonus: 0,
+                loot_drop_active: false,
+                loot_tier_active: false,
+            },
+            bag_type: realmhound_core::loot::LootBagType::White,
+            mob_type: 1,
+            mob_name: "Boss".to_string(),
+            items: Vec::new(),
+        })
+        .unwrap();
+        let reader = LootDatabase::open_reader_at(&loot_path).unwrap();
+
+        let mut panel = TrophyHallPanel::new();
+        panel.set_database_paths(loot_path, combat_path);
+        let ctx = egui::Context::default();
+        let account = AccountData::new();
+        let revs = crate::panels::DataRevisions {
+            loot: 1,
+            ..Default::default()
+        };
+
+        panel.schedule_refresh_if_stale(Some(&reader), &account, 0, None, revs, &ctx);
+        assert!(panel.refresh_slot.is_pending());
+
+        // Switch data source before the RealmHound refresh completes.
+        panel.set_data_source(DataSource::RealmShark);
+        panel.schedule_refresh_if_stale(Some(&reader), &account, 0, None, revs, &ctx);
+        assert_eq!(panel.cached_data_source, Some(DataSource::RealmShark));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.refresh_slot.is_pending() {
+            panel.poll_background_tasks(&account, &ctx);
+            assert!(Instant::now() < deadline, "refresh worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.poll_background_tasks(&account, &ctx);
+
+        assert_eq!(panel.cached_data_source, Some(DataSource::RealmShark));
+    }
 }

@@ -1715,7 +1715,23 @@ impl LootPanel {
             self.history_drops.extend(result.drops);
         }
         self.history_retry_at = None;
-        self.history_needs_refresh = false;
+    }
+
+    /// Poll an in-flight batch delete regardless of which tab is active.
+    /// Returns `true` when a delete succeeded and callers should bump `data_revs.loot`.
+    pub fn poll_delete_completion(&mut self) -> bool {
+        if let Some(result) = self.delete_slot.poll() {
+            match result {
+                Ok(_) => {
+                    self.selected_for_delete.clear();
+                    self.reset_history();
+                    self.invalidate_autocomplete_cache();
+                    return true;
+                }
+                Err(e) => tracing::warn!("[LOOT] batch delete failed: {}", e),
+            }
+        }
+        false
     }
 
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
@@ -1748,16 +1764,8 @@ impl LootPanel {
                 }
             }
         }
-        if let Some(result) = self.delete_slot.poll() {
-            match result {
-                Ok(_) => {
-                    self.selected_for_delete.clear();
-                    self.reset_history();
-                    self.invalidate_autocomplete_cache();
-                    self.pending_loot_mutated = true;
-                }
-                Err(e) => tracing::warn!("[LOOT] batch delete failed: {}", e),
-            }
+        if self.poll_delete_completion() {
+            self.pending_loot_mutated = true;
         }
     }
 
@@ -1877,11 +1885,14 @@ impl LootPanel {
 
         // Use filtered query with source filters
         match db.get_drops_filtered(start, end, &self.source_filters, self.history_offset, limit) {
-            Ok(drops) => self.apply_history_result(HistoryLoadResult {
-                offset: self.history_offset,
-                total_count,
-                drops,
-            }),
+            Ok(drops) => {
+                self.apply_history_result(HistoryLoadResult {
+                    offset: self.history_offset,
+                    total_count,
+                    drops,
+                });
+                self.history_needs_refresh = false;
+            }
             Err(e) => {
                 tracing::error!("[LOOT] Failed to load history: {}", e);
             }
@@ -2954,5 +2965,109 @@ mod fight_link_tests {
         cache.retry_at = None;
         settle(&mut cache, &drops, &reader, &path, &ctx);
         assert!(cache.links.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod async_path_tests {
+    use super::*;
+    use realmhound_core::loot::{NewLootDrop, PlayerSnapshot};
+
+    fn insert_drop(db: &mut LootDatabase, ts: i64, dungeon: &str) -> i64 {
+        db.insert_loot_drop(&NewLootDrop {
+            timestamp: ts,
+            player: PlayerSnapshot {
+                dungeon: dungeon.to_string(),
+                map_seed: 1,
+                char_id: 1,
+                object_id: 1,
+                name: "Tester".to_string(),
+                class_id: 768,
+                skin_id: 0,
+                tex1: 0,
+                tex2: 0,
+                fame: 100,
+                is_seasonal: false,
+                exalt_bonus: 0,
+                loot_drop_active: false,
+                loot_tier_active: false,
+            },
+            bag_type: LootBagType::White,
+            mob_type: 1,
+            mob_name: "Boss".to_string(),
+            items: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn late_history_completion_preserves_newer_dirty_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let loot_path = temp.path().join("loot.db");
+        let combat_path = temp.path().join("combat.db");
+        let mut writer = LootDatabase::open_writer(&loot_path, None).unwrap();
+        insert_drop(&mut writer, 1_000, "The Shatters");
+        let reader = LootDatabase::open_reader_at(&loot_path).unwrap();
+
+        let mut panel = LootPanel::default();
+        panel.set_database_paths(loot_path, combat_path);
+        let ctx = egui::Context::default();
+
+        panel.schedule_history_load(&reader, &ctx);
+        assert!(!panel.history_needs_refresh);
+        // Simulate a new drop arriving while the previous history query is in flight.
+        panel.mark_history_dirty();
+        assert!(panel.history_needs_refresh);
+
+        let deadline = Instant::now() + StdDuration::from_secs(5);
+        while panel.history_slot.is_pending() {
+            panel.poll_background_tasks(&ctx);
+            assert!(Instant::now() < deadline, "history worker timed out");
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+
+        assert_eq!(panel.history_drops.len(), 1);
+        assert!(
+            panel.history_needs_refresh,
+            "completing an older history load must not clear a newer dirty flag"
+        );
+    }
+
+    #[test]
+    fn delete_completion_is_observed_without_panel_show() {
+        let temp = tempfile::tempdir().unwrap();
+        let loot_path = temp.path().join("loot.db");
+        let combat_path = temp.path().join("combat.db");
+        let mut writer = LootDatabase::open_writer(&loot_path, None).unwrap();
+        let drop_id = insert_drop(&mut writer, 1_000, "The Shatters");
+        drop(writer);
+
+        let mut panel = LootPanel::default();
+        panel.set_database_paths(loot_path.clone(), combat_path.clone());
+        panel.selected_for_delete.insert(drop_id);
+        panel.autocomplete_cache.loaded = true;
+        panel.history_needs_refresh = false;
+
+        let ctx = egui::Context::default();
+        let lp = loot_path.clone();
+        let cp = combat_path.clone();
+        panel.delete_slot.spawn("test-delete", ctx, move || {
+            let mut w = LootDatabase::open_writer(&lp, Some(&cp)).map_err(|e| e.to_string())?;
+            w.delete_drops(&[drop_id]).map_err(|e| e.to_string())
+        });
+
+        let mut observed = false;
+        let deadline = Instant::now() + StdDuration::from_secs(5);
+        while !observed {
+            observed = panel.poll_delete_completion();
+            assert!(Instant::now() < deadline, "delete worker timed out");
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+
+        assert!(panel.selected_for_delete.is_empty());
+        assert!(panel.history_needs_refresh);
+        assert!(!panel.autocomplete_cache.loaded);
+        let reader = LootDatabase::open_reader_at(&loot_path).unwrap();
+        assert_eq!(reader.total_drops().unwrap(), 0);
     }
 }

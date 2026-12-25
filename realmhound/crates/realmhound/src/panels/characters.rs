@@ -3469,6 +3469,9 @@ impl CharactersPanel {
         ];
 
         let dim = Color32::from_rgb(80, 80, 80);
+        // Collect the rendered icon rects per group so the tree connectors can
+        // be painted behind the rows once the grid has resolved column offsets.
+        let mut tree_groups: Vec<(egui::Rect, Vec<egui::Rect>)> = Vec::with_capacity(rows.len());
         egui::Grid::new("items_found_grid")
             .num_columns(3)
             .spacing([8.0, 4.0])
@@ -3496,6 +3499,7 @@ impl CharactersPanel {
                     ui.end_row();
                     (icon_resp | lbl_resp | val_resp).hover_tip(tooltip);
 
+                    let mut child_icons = Vec::with_capacity(2);
                     for (rarity_label, tier_idx, value, hint) in [
                         ("Divine:", 3, group.divine, "4-enchant (Divine) items."),
                         (
@@ -3510,6 +3514,7 @@ impl CharactersPanel {
                             let (gem_rect, gem_resp) = ui
                                 .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                             sprite_renderer.draw_enchant_tier_in_rect(ui, tier_idx, gem_rect);
+                            child_icons.push(gem_rect);
                             gem_resp.hover_tip(hint);
                         });
                         let lbl_resp = ui
@@ -3532,8 +3537,49 @@ impl CharactersPanel {
                         val_resp.hover_tip(hint);
                         lbl_resp.hover_tip(hint);
                     }
+                    tree_groups.push((rect, child_icons));
                 }
             });
+        Self::draw_items_found_tree_lines(ui, &tree_groups);
+    }
+
+    /// Paint thin grey tree connectors from each main item icon down to its
+    /// Divine / Legendary gem icons. Always drawn, including zero-count rows.
+    fn draw_items_found_tree_lines(ui: &egui::Ui, groups: &[(egui::Rect, Vec<egui::Rect>)]) {
+        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(100));
+        let painter = ui.painter();
+        for (parent, children) in groups {
+            let Some(first_child) = children.first() else {
+                continue;
+            };
+            let trunk_x = parent.left() + 2.0;
+            let branch_end_x = first_child.left() - 1.5;
+            let branch_len = branch_end_x - trunk_x;
+            if branch_len <= 0.5 {
+                continue;
+            }
+            let radius = 3.0_f32.min(branch_len * 0.75);
+            let top = parent.bottom() + 2.0;
+            for child in children {
+                let center_y = child.center().y;
+                if center_y <= top {
+                    continue;
+                }
+                let r = radius.min(center_y - top);
+                let mut points = Vec::with_capacity(10);
+                points.push(egui::pos2(trunk_x, top));
+                points.push(egui::pos2(trunk_x, center_y - r));
+                for step in 1..=6 {
+                    let t = step as f32 / 6.0;
+                    points.push(egui::pos2(
+                        trunk_x + r * t * t,
+                        center_y - r * (1.0 - t) * (1.0 - t),
+                    ));
+                }
+                points.push(egui::pos2(branch_end_x, center_y));
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
     }
 
     /// Render the MISC STATS section: lifetime "Lone fighter",

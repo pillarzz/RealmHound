@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::ui_ext::HoverTooltipExt;
-use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use eframe::egui::{self, Color32, RichText, ScrollArea};
 use realmhound_core::{
     assets::get_dungeon_portal_map,
@@ -27,7 +27,7 @@ pub enum DateFilter {
     ThisWeek,
     ThisMonth,
     AllTime,
-    /// User-defined inclusive date range (UTC days).
+    /// User-defined inclusive date range (local days).
     Custom {
         start: NaiveDate,
         end: NaiveDate,
@@ -43,15 +43,18 @@ impl Default for DateFilter {
 impl DateFilter {
     /// Get the inclusive (start, end) timestamps for this filter, in milliseconds.
     pub fn range_millis(&self) -> (i64, i64) {
-        let now = Utc::now();
+        self.range_millis_at(Local::now())
+    }
+
+    /// [`Self::range_millis`] with an injected clock. Calendar days are the
+    /// clock's own, so "Today" starts at the user's midnight rather than UTC's.
+    fn range_millis_at<Tz: TimeZone>(&self, now: DateTime<Tz>) -> (i64, i64) {
+        let tz = now.timezone();
         let end_now = now.timestamp_millis();
         match self {
-            DateFilter::Today => {
-                let start_of_day = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
-                (start_of_day.and_utc().timestamp_millis(), end_now)
-            }
-            DateFilter::ThisWeek => ((now - Duration::days(7)).timestamp_millis(), end_now),
-            DateFilter::ThisMonth => ((now - Duration::days(30)).timestamp_millis(), end_now),
+            DateFilter::Today => (day_start_millis(&tz, now.date_naive()), end_now),
+            DateFilter::ThisWeek => (end_now - Duration::days(7).num_milliseconds(), end_now),
+            DateFilter::ThisMonth => (end_now - Duration::days(30).num_milliseconds(), end_now),
             DateFilter::AllTime => (0, end_now),
             DateFilter::Custom { start, end } => {
                 // Guard against an inverted range by swapping if needed.
@@ -60,21 +63,27 @@ impl DateFilter {
                 } else {
                     (*end, *start)
                 };
-                let start_ms = lo
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_utc()
-                    .timestamp_millis();
-                let end_ms = hi
-                    .and_hms_opt(23, 59, 59)
-                    .unwrap()
-                    .and_utc()
-                    .timestamp_millis()
-                    + 999;
-                (start_ms, end_ms)
+                let next_day = hi.succ_opt().unwrap_or(hi);
+                (
+                    day_start_millis(&tz, lo),
+                    day_start_millis(&tz, next_day) - 1,
+                )
             }
         }
     }
+}
+
+/// First instant of `date` in `tz`, in milliseconds. Some zones change their
+/// clocks at midnight, so the day may only begin an hour later.
+fn day_start_millis<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> i64 {
+    let midnight = date.and_time(NaiveTime::MIN);
+    (0..=8)
+        .find_map(|quarters| {
+            tz.from_local_datetime(&(midnight + Duration::minutes(15 * quarters)))
+                .earliest()
+        })
+        .map(|start| start.timestamp_millis())
+        .unwrap_or_else(|| midnight.and_utc().timestamp_millis())
 }
 
 /// Click action from history row icons.
@@ -996,7 +1005,7 @@ impl LootPanel {
                             if matches!(self.history_date_filter, DateFilter::Custom { .. }) {
                                 self.history_date_filter
                             } else {
-                                let today = Utc::now().date_naive();
+                                let today = Local::now().date_naive();
                                 DateFilter::Custom {
                                     start: today - chrono::Duration::days(30),
                                     end: today,
@@ -2755,5 +2764,63 @@ mod fight_link_tests {
         cache.retry_at = None;
         settle(&mut cache, &drops, &reader, &path, &ctx);
         assert!(cache.links.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod date_filter_tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    fn clock(rfc3339: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(rfc3339).unwrap()
+    }
+
+    fn millis(rfc3339: &str) -> i64 {
+        clock(rfc3339).timestamp_millis()
+    }
+
+    #[test]
+    fn today_starts_at_the_users_midnight() {
+        // 22:30 in UTC-3 is already the next day in UTC.
+        assert_eq!(
+            DateFilter::Today.range_millis_at(clock("2026-12-15T22:30:00-03:00")),
+            (
+                millis("2026-12-15T00:00:00-03:00"),
+                millis("2026-12-15T22:30:00-03:00")
+            )
+        );
+        // 01:00 in UTC+2 is still the previous day in UTC.
+        assert_eq!(
+            DateFilter::Today
+                .range_millis_at(clock("2026-12-15T01:00:00+02:00"))
+                .0,
+            millis("2026-12-15T00:00:00+02:00")
+        );
+    }
+
+    #[test]
+    fn custom_range_covers_whole_local_days_in_either_order() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let expected = (
+            millis("2026-12-01T00:00:00-03:00"),
+            millis("2026-12-04T00:00:00-03:00") - 1,
+        );
+        for (start, end) in [(day(1), day(3)), (day(3), day(1))] {
+            let filter = DateFilter::Custom { start, end };
+            let now = clock("2026-12-15T12:00:00-03:00");
+            assert_eq!(filter.range_millis_at(now), expected);
+        }
+    }
+
+    #[test]
+    fn rolling_ranges_end_now() {
+        let now = clock("2026-12-15T12:00:00+02:00");
+        let end = now.timestamp_millis();
+        assert_eq!(
+            DateFilter::ThisWeek.range_millis_at(now),
+            (millis("2026-12-08T12:00:00+02:00"), end)
+        );
+        assert_eq!(DateFilter::AllTime.range_millis_at(now), (0, end));
     }
 }

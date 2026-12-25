@@ -10,7 +10,7 @@ use crate::ui_ext::HoverTooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText, ScrollArea};
 use realmhound_core::{
     assets::{
@@ -2296,7 +2296,7 @@ impl CombatHistoryPanel {
                             if matches!(self.filter_date, DateFilter::Custom { .. }) {
                                 self.filter_date
                             } else {
-                                let today = Utc::now().date_naive();
+                                let today = Local::now().date_naive();
                                 DateFilter::Custom {
                                     start: today - chrono::Duration::days(30),
                                     end: today,

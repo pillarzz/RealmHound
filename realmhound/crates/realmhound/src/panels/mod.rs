@@ -21,6 +21,7 @@ pub mod pet_card;
 pub mod pet_yard;
 pub mod quest;
 pub mod scroll_nav;
+mod skins;
 pub mod taskbar;
 pub mod treasury;
 #[cfg(test)]

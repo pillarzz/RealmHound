@@ -400,10 +400,49 @@ impl LootDatabase {
 
     fn ensure_compat_schema(&self) -> SqlResult<()> {
         self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp)",
-            [],
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp);
+             CREATE INDEX IF NOT EXISTS idx_drops_timestamp_id ON loot_drops(timestamp DESC, id DESC);
+             DROP INDEX IF EXISTS idx_drops_timestamp;
+             CREATE INDEX IF NOT EXISTS idx_items_item_id ON loot_items(item_id, drop_id);",
         )?;
+        let has_drops: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM loot_drops LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_items: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM loot_items LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_drops || has_items {
+            let expected = i64::from(has_drops) + i64::from(has_items);
+            let has_stat1: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )?;
+            let stats_ready = if has_stat1 {
+                self.conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_stat1
+                         WHERE tbl IN ('loot_drops', 'loot_items')
+                           AND idx IN ('idx_drops_timestamp_id', 'idx_items_item_id')",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    >= expected
+            } else {
+                false
+            };
+            if !stats_ready {
+                let _ = self
+                    .conn
+                    .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;");
+            }
+        }
         let has_repairs: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_loot_repairs')",
             [],
@@ -592,13 +631,14 @@ impl LootDatabase {
                 FOREIGN KEY (drop_id) REFERENCES loot_drops(id) ON DELETE CASCADE
             );
 
-            CREATE INDEX IF NOT EXISTS idx_drops_timestamp ON loot_drops(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_drops_timestamp_id ON loot_drops(timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_drops_dungeon ON loot_drops(dungeon);
             CREATE INDEX IF NOT EXISTS idx_drops_bag_type ON loot_drops(bag_type);
             CREATE INDEX IF NOT EXISTS idx_drops_char_id ON loot_drops(char_id);
             CREATE INDEX IF NOT EXISTS idx_drops_mob_type ON loot_drops(mob_type);
             CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp);
             CREATE INDEX IF NOT EXISTS idx_items_drop_id ON loot_items(drop_id);
+            CREATE INDEX IF NOT EXISTS idx_items_item_id ON loot_items(item_id, drop_id);
             "#,
         )
     }
@@ -2570,17 +2610,17 @@ impl LootDatabase {
             params.push(char_id.into());
         }
         if let Some(item_id) = filters.item_id {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM loot_items i WHERE i.drop_id = d.id AND i.item_id = ?)",
-            );
+            sql.push_str(" AND d.id IN (SELECT i.drop_id FROM loot_items i WHERE i.item_id = ?)");
             params.push(item_id.into());
         }
         // This EXISTS is separate from source-item matching: the selected source
         // item and the item satisfying both property groups may be different.
         if filters.property_item_ids.is_some() || filters.property_rarities.is_some() {
+            // Force idx_items_drop_id lookup per drop via unary `+`: probing
+            // idx_items_item_id for hundreds of json_each values is far slower.
             sql.push_str(" AND EXISTS (SELECT 1 FROM loot_items i WHERE i.drop_id = d.id");
             if let Some(ids) = &filters.property_item_ids {
-                sql.push_str(" AND i.item_id IN (SELECT value FROM json_each(?))");
+                sql.push_str(" AND +i.item_id IN (SELECT value FROM json_each(?))");
                 // One JSON parameter avoids SQLite's bind limit for large asset sets.
                 params.push(serde_json::json!(ids).to_string().into());
             }
@@ -2615,8 +2655,20 @@ impl LootDatabase {
             sql.push_str(&format!(" AND ({})", name_parts.join(" OR ")));
         }
         if let Some(bag_types) = &filters.bag_types {
-            sql.push_str(" AND d.bag_type IN (SELECT value FROM json_each(?))");
-            params.push(serde_json::json!(bag_types).to_string().into());
+            if bag_types.is_empty() {
+                sql.push_str(" AND 0");
+            } else if bag_types.len() <= 32 {
+                let ph = std::iter::repeat_n("?", bag_types.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(&format!(" AND d.bag_type IN ({ph})"));
+                for &bt in bag_types {
+                    params.push(bt.into());
+                }
+            } else {
+                sql.push_str(" AND d.bag_type IN (SELECT value FROM json_each(?))");
+                params.push(serde_json::json!(bag_types).to_string().into());
+            }
         }
         (sql, params)
     }

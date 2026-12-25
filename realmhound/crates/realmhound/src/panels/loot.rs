@@ -15,6 +15,7 @@ use realmhound_core::{
     loot::{LootBagType, LootDatabase, LootDropRecord, LootItemRecord, SourceFilters},
 };
 
+use crate::async_slot::AsyncSlot;
 use crate::panels::character_card::{format_fame, render_fame_icon};
 use crate::panels::loot_filters::{render_filter_bar, LootFilters, PropertyFilters};
 use crate::panels::{AppAction, Panel, PanelContext};
@@ -270,6 +271,20 @@ impl FightLinkCache {
 }
 
 /// Loot panel state.
+struct HistoryLoadResult {
+    offset: i64,
+    total_count: Option<i64>,
+    drops: Vec<LootDropRecord>,
+}
+
+struct AutocompleteLoadResult {
+    dungeons: Vec<String>,
+    mobs: Vec<(i32, String)>,
+    items: Vec<(i32, String)>,
+}
+
+const LOOT_ASYNC_RETRY_DELAY: StdDuration = StdDuration::from_secs(1);
+
 pub struct LootPanel {
     /// Bag type filters (display filters)
     filters: LootFilters,
@@ -321,12 +336,20 @@ pub struct LootPanel {
     /// Last observed vertical scroll offset of the history list, so PageUp/
     /// PageDown can compute a target offset relative to the current position.
     history_scroll_offset: f32,
-    /// Loot history database path for the short-lived delete writer. Injected so
+    /// Loot history database path for background readers and delete writer. Injected so
     /// the panel resolves no path itself.
     loot_db_path: PathBuf,
     /// Paired combat history database path, threaded to the delete writer so its
     /// schema initialization keeps the same Unknown-source backfill behavior.
     combat_db_path: PathBuf,
+    /// Background worker slot for paged history queries.
+    history_slot: AsyncSlot<Result<HistoryLoadResult, String>>,
+    history_retry_at: Option<Instant>,
+    /// Background worker slot for autocomplete distinct queries.
+    autocomplete_slot: AsyncSlot<Result<AutocompleteLoadResult, String>>,
+    autocomplete_retry_at: Option<Instant>,
+    /// Background worker slot for batch deletion (holds a short-lived writer).
+    delete_slot: AsyncSlot<Result<usize, String>>,
 }
 
 impl Default for LootPanel {
@@ -363,6 +386,11 @@ impl Default for LootPanel {
             history_scroll_offset: 0.0,
             loot_db_path: PathBuf::new(),
             combat_db_path: PathBuf::new(),
+            history_slot: AsyncSlot::new(),
+            history_retry_at: None,
+            autocomplete_slot: AsyncSlot::new(),
+            autocomplete_retry_at: None,
+            delete_slot: AsyncSlot::new(),
         }
     }
 }
@@ -414,6 +442,11 @@ impl LootPanel {
             history_scroll_offset: 0.0,
             loot_db_path: PathBuf::new(),
             combat_db_path: PathBuf::new(),
+            history_slot: AsyncSlot::new(),
+            history_retry_at: None,
+            autocomplete_slot: AsyncSlot::new(),
+            autocomplete_retry_at: None,
+            delete_slot: AsyncSlot::new(),
         }
     }
 
@@ -425,10 +458,13 @@ impl LootPanel {
         self.combat_db_path = combat_db_path;
     }
 
-    /// Block until any background fight-link reader thread exits and closes its
-    /// SQLite handle (required before Windows account deletion).
+    /// Block until any background DB reader/writer thread exits and closes its
+    /// SQLite handle (required before Windows account deletion and exit).
     pub fn drain_background_readers(&mut self) {
         self.fight_links.drain();
+        self.history_slot.drain();
+        self.autocomplete_slot.drain();
+        self.delete_slot.drain();
     }
 
     /// Get a reference to the current filters (for saving).
@@ -1148,7 +1184,11 @@ impl LootPanel {
         }
 
         // If nothing is visible and there is nothing more to load, show empty state.
-        if self.history_drops.is_empty() && !self.history_needs_refresh && !self.history_has_more {
+        if self.history_drops.is_empty()
+            && !self.history_needs_refresh
+            && !self.history_slot.is_pending()
+            && !self.history_has_more
+        {
             ui.vertical_centered(|ui| {
                 ui.add_space(50.0);
                 if self.source_filters.is_empty() && !prop_active {
@@ -1266,7 +1306,7 @@ impl LootPanel {
         self.history_scroll_offset = scroll_output.state.offset.y;
 
         // Check if user has scrolled near the bottom (infinite scroll trigger)
-        if self.history_has_more && !self.history_needs_refresh {
+        if self.history_has_more && !self.history_needs_refresh && !self.history_slot.is_pending() {
             let content_height = scroll_output.content_size.y;
             let visible_height = scroll_output.inner_rect.height();
             let scroll_offset = scroll_output.state.offset.y;
@@ -1652,7 +1692,164 @@ impl LootPanel {
         }
     }
 
-    /// Load history drops from database.
+    fn apply_history_result(&mut self, result: HistoryLoadResult) {
+        let limit = 100usize;
+        self.history_has_more = result.drops.len() == limit;
+        if result.offset == 0 {
+            self.history_total_count = result.total_count;
+            self.history_white_count = 0;
+            self.history_orange_count = 0;
+            self.history_red_count = 0;
+        }
+        for drop in &result.drops {
+            if let Some(bag) = LootBagType::from_id(drop.bag_type) {
+                self.history_white_count += usize::from(bag.is_white());
+                self.history_orange_count += usize::from(bag.is_orange());
+                self.history_red_count += usize::from(bag.is_red());
+            }
+        }
+        if result.offset == 0 {
+            self.fight_links.reset();
+            self.history_drops = result.drops;
+        } else {
+            self.history_drops.extend(result.drops);
+        }
+        self.history_retry_at = None;
+        self.history_needs_refresh = false;
+    }
+
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.history_slot.poll() {
+            match result {
+                Ok(data) => self.apply_history_result(data),
+                Err(e) => {
+                    tracing::error!("[LOOT] Failed to load history: {}", e);
+                    self.history_needs_refresh = true;
+                    let retry_at = Instant::now() + LOOT_ASYNC_RETRY_DELAY;
+                    self.history_retry_at = Some(retry_at);
+                    ctx.request_repaint_after(LOOT_ASYNC_RETRY_DELAY);
+                }
+            }
+        }
+        if let Some(result) = self.autocomplete_slot.poll() {
+            match result {
+                Ok(data) => {
+                    self.autocomplete_cache.dungeons = data.dungeons;
+                    self.autocomplete_cache.mobs = data.mobs;
+                    self.autocomplete_cache.items = data.items;
+                    self.autocomplete_cache.loaded = true;
+                    self.autocomplete_retry_at = None;
+                }
+                Err(e) => {
+                    tracing::error!("[LOOT] Failed to load autocomplete: {}", e);
+                    let retry_at = Instant::now() + LOOT_ASYNC_RETRY_DELAY;
+                    self.autocomplete_retry_at = Some(retry_at);
+                    ctx.request_repaint_after(LOOT_ASYNC_RETRY_DELAY);
+                }
+            }
+        }
+        if let Some(result) = self.delete_slot.poll() {
+            match result {
+                Ok(_) => {
+                    self.selected_for_delete.clear();
+                    self.reset_history();
+                    self.invalidate_autocomplete_cache();
+                    self.pending_loot_mutated = true;
+                }
+                Err(e) => tracing::warn!("[LOOT] batch delete failed: {}", e),
+            }
+        }
+    }
+
+    fn schedule_history_load(&mut self, db: &LootDatabase, ctx: &egui::Context) {
+        if !self.history_needs_refresh {
+            return;
+        }
+        if self.loot_db_path.as_os_str().is_empty() {
+            self.load_history(db);
+            return;
+        }
+        if let Some(retry_at) = self.history_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.history_retry_at = None;
+        }
+        if self.sql_prop_filters != Some(self.prop_filters) {
+            self.prop_filters.apply_to_source(&mut self.source_filters);
+            self.sql_prop_filters = Some(self.prop_filters);
+        }
+        let (start, end) = self.history_date_filter.range_millis();
+        let filters = self.source_filters.clone();
+        let offset = self.history_offset;
+        let path = self.loot_db_path.clone();
+        // Clear before spawn so subsequent frames don't re-spawn and livelock.
+        self.history_needs_refresh = false;
+        self.history_slot
+            .spawn("loot-history-load", ctx.clone(), move || {
+                let reader = LootDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open loot reader failed: {e}"))?;
+                let total_count = if offset == 0 {
+                    Some(
+                        reader
+                            .count_drops_filtered(start, end, &filters)
+                            .map_err(|e| format!("count_drops_filtered failed: {e}"))?,
+                    )
+                } else {
+                    None
+                };
+                let drops = reader
+                    .get_drops_filtered(start, end, &filters, offset, 100)
+                    .map_err(|e| format!("get_drops_filtered failed: {e}"))?;
+                Ok(HistoryLoadResult {
+                    offset,
+                    total_count,
+                    drops,
+                })
+            });
+    }
+
+    fn schedule_autocomplete_load(&mut self, db: &LootDatabase, ctx: &egui::Context) {
+        if self.autocomplete_cache.loaded || self.autocomplete_slot.is_pending() {
+            return;
+        }
+        if self.loot_db_path.as_os_str().is_empty() {
+            self.load_autocomplete_cache(db);
+            return;
+        }
+        if let Some(retry_at) = self.autocomplete_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.autocomplete_retry_at = None;
+        }
+        let path = self.loot_db_path.clone();
+        self.autocomplete_slot
+            .spawn("loot-autocomplete-load", ctx.clone(), move || {
+                let reader = LootDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open loot reader failed: {e}"))?;
+                let dungeons = reader
+                    .get_distinct_dungeons()
+                    .map_err(|e| format!("get_distinct_dungeons failed: {e}"))?;
+                let mobs = reader
+                    .get_distinct_mobs()
+                    .map_err(|e| format!("get_distinct_mobs failed: {e}"))?;
+                let items = reader
+                    .get_distinct_items()
+                    .map_err(|e| format!("get_distinct_items failed: {e}"))?;
+                Ok(AutocompleteLoadResult {
+                    dungeons,
+                    mobs,
+                    items,
+                })
+            });
+    }
+
+    /// Load history drops from database synchronously (used by tests and fallback).
     pub fn load_history(&mut self, db: &LootDatabase) {
         if !self.history_needs_refresh {
             return;
@@ -1666,42 +1863,25 @@ impl LootPanel {
         let limit = 100i64;
 
         // When loading first page, also get total count for display
-        if self.history_offset == 0 {
+        let total_count = if self.history_offset == 0 {
             match db.count_drops_filtered(start, end, &self.source_filters) {
-                Ok(count) => {
-                    self.history_total_count = Some(count);
-                }
+                Ok(count) => Some(count),
                 Err(e) => {
                     tracing::error!("[LOOT] Failed to count history: {}", e);
-                    self.history_total_count = None;
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
 
         // Use filtered query with source filters
         match db.get_drops_filtered(start, end, &self.source_filters, self.history_offset, limit) {
-            Ok(drops) => {
-                self.history_has_more = drops.len() == limit as usize;
-                if self.history_offset == 0 {
-                    self.history_white_count = 0;
-                    self.history_orange_count = 0;
-                    self.history_red_count = 0;
-                }
-                for drop in &drops {
-                    if let Some(bag) = LootBagType::from_id(drop.bag_type) {
-                        self.history_white_count += usize::from(bag.is_white());
-                        self.history_orange_count += usize::from(bag.is_orange());
-                        self.history_red_count += usize::from(bag.is_red());
-                    }
-                }
-                if self.history_offset == 0 {
-                    self.fight_links.reset();
-                    self.history_drops = drops;
-                } else {
-                    self.history_drops.extend(drops);
-                }
-                self.history_needs_refresh = false;
-            }
+            Ok(drops) => self.apply_history_result(HistoryLoadResult {
+                offset: self.history_offset,
+                total_count,
+                drops,
+            }),
             Err(e) => {
                 tracing::error!("[LOOT] Failed to load history: {}", e);
             }
@@ -1710,6 +1890,8 @@ impl LootPanel {
 
     /// Reset history state for a fresh load (when filters change).
     fn reset_history(&mut self) {
+        self.history_slot.cancel();
+        self.history_retry_at = None;
         self.history_offset = 0;
         self.history_drops.clear();
         self.fight_links.reset();
@@ -1761,10 +1943,24 @@ impl LootPanel {
             self.pending_delete = None;
             return;
         }
-        if !do_confirm {
+        if !do_confirm || self.delete_slot.is_pending() {
             return;
         }
         self.pending_delete = None;
+
+        if !self.loot_db_path.as_os_str().is_empty() {
+            let loot_path = self.loot_db_path.clone();
+            let combat_path = self.combat_db_path.clone();
+            self.delete_slot
+                .spawn("loot-delete-drops", ui.ctx().clone(), move || {
+                    let mut writer = LootDatabase::open_writer(&loot_path, Some(&combat_path))
+                        .map_err(|e| format!("open writer for batch delete failed: {e}"))?;
+                    writer
+                        .delete_drops(&ids)
+                        .map_err(|e| format!("batch delete failed: {e}"))
+                });
+            return;
+        }
 
         match LootDatabase::open_writer(&self.loot_db_path, Some(&self.combat_db_path)) {
             Ok(mut writer) => match writer.delete_drops(&ids) {
@@ -1840,6 +2036,8 @@ impl LootPanel {
 
     /// Invalidate autocomplete cache (call after new drops are recorded).
     pub fn invalidate_autocomplete_cache(&mut self) {
+        self.autocomplete_slot.cancel();
+        self.autocomplete_retry_at = None;
         self.autocomplete_cache.loaded = false;
     }
 
@@ -2159,11 +2357,12 @@ impl LootPanel {
 
 impl Panel for LootPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
+        self.poll_background_tasks(ui.ctx());
         // Preload history; only load autocomplete lazily when search is open/active.
         if let Some(db) = ctx.loot_database {
-            self.load_history(db);
+            self.schedule_history_load(db, ui.ctx());
             if self.search_popup_open || !self.search_text.is_empty() {
-                self.load_autocomplete_cache(db);
+                self.schedule_autocomplete_load(db, ui.ctx());
             }
         }
         if ctx.combat_database.is_some() {

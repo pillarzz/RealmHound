@@ -1364,6 +1364,10 @@ impl RealmHoundApp {
             treasury_panel: TreasuryPanel::new(),
             trophy_hall_panel: {
                 let mut panel = TrophyHallPanel::new();
+                panel.set_database_paths(
+                    persistence.loot_database().to_path_buf(),
+                    persistence.combat_database().to_path_buf(),
+                );
                 // Flat compatibility exposes RealmShark imports only for a
                 // configured main account.
                 if has_main_account {
@@ -1682,6 +1686,7 @@ impl RealmHoundApp {
         if reason == RelaunchReason::AccountDeletion {
             self.combat_panel.drain_background_readers();
             self.loot_panel.drain_background_readers();
+            self.trophy_hall_panel.drain_background_readers();
             self.chat_panel.drain_background_readers();
             self.loot_reader.take();
             self.combat_reader.take();
@@ -11921,6 +11926,9 @@ impl eframe::App for RealmHoundApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Drain panel workers (including LootPanel's delete writer) before exit.
+        self.loot_panel.drain_background_readers();
+        self.trophy_hall_panel.drain_background_readers();
         // Stop the worker (which flushes account/vault data on shutdown), with
         // a bounded join timeout so a stuck worker can't hang exit.
         self.worker.shutdown(std::time::Duration::from_secs(5));

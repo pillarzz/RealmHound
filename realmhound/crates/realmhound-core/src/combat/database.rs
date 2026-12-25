@@ -14,14 +14,17 @@ use super::types::{
     ParticipantEndStatus, PatternContribution, PetInfo, SummonContribution, WeaponContribution,
 };
 
+#[path = "history_cards.rs"]
+mod history_cards;
 #[path = "legacy_repairs.rs"]
 mod legacy_repairs;
 #[path = "maintenance.rs"]
 mod maintenance;
+pub use history_cards::FightCardCursor;
 pub use maintenance::RepairBatch;
 
 /// Database schema version for migrations.
-pub const SCHEMA_VERSION: i32 = 72;
+pub const SCHEMA_VERSION: i32 = 73;
 
 /// Highest combat-history schema version this build can validate and open. Used
 /// by flat-layout migration to reject databases written by a newer build.
@@ -565,7 +568,8 @@ impl CombatDatabase {
         conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;",
+             PRAGMA cache_size = -64000;
+             PRAGMA mmap_size = 268435456;",
         )?;
         Ok(Self {
             conn,
@@ -595,6 +599,7 @@ impl CombatDatabase {
     /// Checkpoint the WAL and close, so a following relaunch leaves no `-wal` tail.
     pub fn close(mut self) -> SqlResult<()> {
         self.loot_reader = None;
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
         let _: (i64, i64, i64) =
             self.conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -609,7 +614,8 @@ impl CombatDatabase {
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;",
+             PRAGMA cache_size = -64000;
+             PRAGMA mmap_size = 268435456;",
         )?;
         Ok(())
     }
@@ -623,6 +629,7 @@ impl CombatDatabase {
             self.create_tables()?;
             self.conn.execute_batch(maintenance::PROGRESS_SCHEMA)?;
             self.conn.execute_batch(maintenance::SCHEMA)?;
+            self.conn.execute_batch(history_cards::SCHEMA)?;
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION))?;
         } else if version < SCHEMA_VERSION {
@@ -1051,6 +1058,29 @@ impl CombatDatabase {
         }
         self.create_tables()?;
         self.conn.execute_batch(maintenance::SCHEMA)?;
+        if from_version < 73 {
+            let has_death_repair_cols = self.column_exists("fight_participants", "end_status")?
+                && self.column_exists("fight_participants", "grave_type")?;
+            let tx = self.conn.transaction()?;
+            if has_death_repair_cols {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS idx_participants_death_repair;
+                     CREATE INDEX idx_participants_death_repair
+                         ON fight_participants(end_status, grave_type, fight_id)
+                         WHERE end_status = 'nexused' AND grave_type = 0;",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_fight_close_calls_char;
+                 CREATE INDEX idx_fight_close_calls_char
+                     ON fight_close_calls(char_id, fight_id)
+                     WHERE total > 0;
+                 CREATE INDEX IF NOT EXISTS idx_fights_boss_started
+                     ON fights(boss_object_type, started_at DESC);",
+            )?;
+            tx.execute_batch(history_cards::SCHEMA)?;
+            tx.commit()?;
+        }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
@@ -1955,6 +1985,30 @@ impl CombatDatabase {
             }
             tx.execute_batch(maintenance::SCHEMA)?;
             tx.execute_batch("PRAGMA user_version = 70")?;
+            tx.commit()?;
+        }
+        if from_version < 73 {
+            let has_death_repair_cols = self.column_exists("fight_participants", "end_status")?
+                && self.column_exists("fight_participants", "grave_type")?;
+            let tx = self.conn.transaction()?;
+            if has_death_repair_cols {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS idx_participants_death_repair;
+                     CREATE INDEX idx_participants_death_repair
+                         ON fight_participants(end_status, grave_type, fight_id)
+                         WHERE end_status = 'nexused' AND grave_type = 0;",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_fight_close_calls_char;
+                 CREATE INDEX idx_fight_close_calls_char
+                     ON fight_close_calls(char_id, fight_id)
+                     WHERE total > 0;
+                 CREATE INDEX IF NOT EXISTS idx_fights_boss_started
+                     ON fights(boss_object_type, started_at DESC);",
+            )?;
+            tx.execute_batch(history_cards::SCHEMA)?;
+            tx.execute_batch("PRAGMA user_version = 73")?;
             tx.commit()?;
         }
         Ok(())
@@ -3162,7 +3216,8 @@ impl CombatDatabase {
             CREATE INDEX IF NOT EXISTS idx_death_broadcasts_unprocessed
                 ON death_broadcasts(processed, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_participants_death_repair
-                ON fight_participants(end_status, grave_type, fight_id);
+                ON fight_participants(end_status, grave_type, fight_id)
+                WHERE end_status = 'nexused' AND grave_type = 0;
             CREATE INDEX IF NOT EXISTS idx_encounter_runs_recent
                 ON encounter_runs(ended_at DESC, started_at DESC);
             "#,
@@ -3508,6 +3563,17 @@ impl CombatDatabase {
         if crate::assets::is_legacy_lod_ivory_boss(fight.boss_object_type) {
             self.complete_lod_dragons_before_ivory(fight.started_at, fight.local_char_id)?;
         }
+        if self.history_cards_ready().unwrap_or(false) {
+            let key = fight
+                .encounter_run_id
+                .as_deref()
+                .map(|run| format!("E{run}"))
+                .unwrap_or_else(|| format!("S{fight_id}"));
+            let _ = self.rebuild_history_card(&key);
+            if crate::assets::is_legacy_lod_ivory_boss(fight.boss_object_type) {
+                let _ = self.flush_pending_history_cards(64);
+            }
+        }
         Ok(fight_id)
     }
 
@@ -3569,6 +3635,11 @@ impl CombatDatabase {
     pub fn list_fights(&self, query: &FightQuery, limit: i64) -> SqlResult<Vec<FightSummary>> {
         if limit <= 0 {
             return Ok(Vec::new());
+        }
+        if self.history_cards_ready()? {
+            return self
+                .list_fights_cursor(query, None, limit)
+                .map(|(rows, _, _)| rows);
         }
         let variants = self.display_variants()?;
         if query.filter_lone_fighter || query.filter_last_hero || query.filter_most_damage_taken {
@@ -4219,43 +4290,6 @@ impl CombatDatabase {
         Ok(out)
     }
 
-    /// The anchor phase of a run: the last real (non-aux) boss engaged, which is
-    /// the final/main boss in a linear dungeon. Aux damage-summary fights (nests,
-    /// hives, orbs, messengers, cores) are excluded from candidacy so a big add
-    /// can never hijack the headline or completion state. Returns
-    /// `(boss_object_type, boss_max_hp, boss_start_hp, killed)`.
-    fn run_anchor(&self, run_id: &str) -> SqlResult<Option<(i32, i32, i32, bool)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT boss_object_type, boss_max_hp, boss_start_hp, killed, ended_at, started_at
-             FROM fights WHERE encounter_run_id = ?1",
-        )?;
-        let phase_rows: Vec<(PhaseStat, i64)> = stmt
-            .query_map(params![run_id], |r| {
-                Ok((
-                    (
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get::<_, i32>(3)? != 0,
-                        r.get(4)?,
-                    ),
-                    r.get(5)?,
-                ))
-            })?
-            .collect::<SqlResult<_>>()?;
-        let rows: Vec<PhaseStat> = phase_rows.iter().map(|(phase, _)| *phase).collect();
-        if let Some(dancer) = mv_dancer_main(phase_rows.iter().map(|(p, start)| (p.0, *start))) {
-            if let Some(p) = rows.iter().filter(|p| p.0 == dancer).max_by_key(|p| p.4) {
-                let enc_id = rows
-                    .iter()
-                    .find_map(|p| crate::assets::encounter_for_boss_type(p.0))
-                    .map(|e| e.id);
-                return Ok(Some((p.0, p.1, p.2, run_killed(enc_id, &rows, p.3))));
-            }
-        }
-        Ok(pick_anchor(&rows))
-    }
-
     /// One summary per encounter run. The headline is the dungeon name; boss
     /// stats/icon and completion come from the run anchor (last real boss); the
     /// participant count is distinct across all phases.
@@ -4666,11 +4700,7 @@ impl CombatDatabase {
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let anchor = self.run_anchor(run_id)?;
-        let anchor_killed = anchor.map(|a| a.3).unwrap_or(false);
-        let anchor_object_type = anchor.map(|a| a.0).unwrap_or(0);
-
-        // Ordered phases with hydrated participants.
+        // Ordered phases with hydrated participants (batched in one query).
         let mut stmt = self.conn.prepare(
             r#"SELECT id, started_at, ended_at, dungeon, map_seed, boss_object_type,
                       boss_name, boss_max_hp, boss_start_hp, local_object_id, local_char_id, killed,
@@ -4682,8 +4712,48 @@ impl CombatDatabase {
         let mut phases: Vec<FightRecord> = stmt
             .query_map(params![run_id], |row| Self::map_fight_header(row))?
             .collect::<SqlResult<_>>()?;
-        for phase in &mut phases {
-            phase.participants = self.participants_for(phase.id)?;
+        let phase_stats: Vec<PhaseStat> = phases
+            .iter()
+            .map(|p| {
+                (
+                    p.boss_object_type,
+                    p.boss_max_hp,
+                    p.boss_start_hp,
+                    p.killed,
+                    p.ended_at,
+                )
+            })
+            .collect();
+        let anchor = if let Some(dancer) =
+            mv_dancer_main(phases.iter().map(|p| (p.boss_object_type, p.started_at)))
+        {
+            phases
+                .iter()
+                .filter(|p| p.boss_object_type == dancer)
+                .max_by_key(|p| p.ended_at)
+                .map(|p| {
+                    let enc_id = phases
+                        .iter()
+                        .find_map(|ph| crate::assets::encounter_for_boss_type(ph.boss_object_type))
+                        .map(|e| e.id);
+                    (
+                        p.boss_object_type,
+                        p.boss_max_hp,
+                        p.boss_start_hp,
+                        run_killed(enc_id, &phase_stats, p.killed),
+                    )
+                })
+        } else {
+            pick_anchor(&phase_stats)
+        };
+        let anchor_killed = anchor.map(|a| a.3).unwrap_or(false);
+        let anchor_object_type = anchor.map(|a| a.0).unwrap_or(0);
+        if !phases.is_empty() {
+            let phase_ids: Vec<i64> = phases.iter().map(|p| p.id).collect();
+            let mut by_fight = self.participants_for_batch(&phase_ids)?;
+            for phase in &mut phases {
+                phase.participants = by_fight.remove(&phase.id).unwrap_or_default();
+            }
         }
 
         let object_types: Vec<i32> = phases.iter().map(|p| p.boss_object_type).collect();
@@ -4763,6 +4833,14 @@ impl CombatDatabase {
                     "DELETE FROM encounter_runs WHERE run_id = ?1",
                     params![run_id],
                 )?;
+                tx.execute(
+                    "DELETE FROM history_cards WHERE card_key = ?1",
+                    params![format!("E{run_id}")],
+                )?;
+                tx.execute(
+                    "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                    params![format!("E{run_id}")],
+                )?;
                 tx.commit()
             }
         }
@@ -4783,6 +4861,14 @@ impl CombatDatabase {
                         params![id],
                     )?;
                     tx.execute("DELETE FROM fights WHERE id = ?1", params![id])?;
+                    tx.execute(
+                        "DELETE FROM history_cards WHERE card_key = ?1",
+                        params![format!("S{id}")],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                        params![format!("S{id}")],
+                    )?;
                 }
                 FightSelection::Encounter(run_id) => {
                     tx.execute(
@@ -4798,6 +4884,14 @@ impl CombatDatabase {
                         "DELETE FROM encounter_runs WHERE run_id = ?1",
                         params![run_id],
                     )?;
+                    tx.execute(
+                        "DELETE FROM history_cards WHERE card_key = ?1",
+                        params![format!("E{run_id}")],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                        params![format!("E{run_id}")],
+                    )?;
                 }
             }
         }
@@ -4809,6 +4903,9 @@ impl CombatDatabase {
     /// `Encounter` selection, standalone fights as `Single`). Used by the
     /// "delete filtered" action to remove all matches, not just the visible page.
     pub fn selections_matching(&self, query: &FightQuery) -> SqlResult<Vec<FightSelection>> {
+        if self.history_cards_ready()? {
+            return self.selections_matching_cards(query);
+        }
         if query.filter_lone_fighter || query.filter_last_hero || query.filter_most_damage_taken {
             self.register_card_stat_functions(self.display_variants()?)?;
         }
@@ -5095,6 +5192,9 @@ impl CombatDatabase {
             tx.execute("DELETE FROM fight_participants", [])?;
             tx.execute("DELETE FROM fights", [])?;
             tx.execute("DELETE FROM encounter_runs", [])?;
+            tx.execute("DELETE FROM history_cards", [])?;
+            tx.execute("DELETE FROM pending_history_cards", [])?;
+            tx.execute("DELETE FROM known_players", [])?;
             tx.commit()?;
         }
         // VACUUM cannot run inside a transaction.
@@ -5512,6 +5612,60 @@ impl CombatDatabase {
         }
     }
 
+    fn map_participant_row(row: &rusqlite::Row) -> SqlResult<ParticipantRecord> {
+        let pet_type: i32 = row.get(17)?;
+        let pet = if pet_type > 0 {
+            Some(PetInfo {
+                pet_type,
+                abilities: parse_pet_abilities(row.get::<_, Option<String>>(18)?.as_deref()),
+            })
+        } else {
+            None
+        };
+        let damage_taken: Option<i64> = row.get(19)?;
+        let damage_taken_provenance = row
+            .get::<_, Option<String>>(20)?
+            .map(|s| DamageTakenProvenance::from_str(&s))
+            .unwrap_or(DamageTakenProvenance::Observed);
+        let guarded_damage: Option<i64> = row.get(21)?;
+        let guarded_hits: Option<i64> = row.get(22)?;
+        let damage_blocked: Option<i64> = row.get(23)?;
+        let damage_taken_hits: Option<i64> = row.get(24)?;
+        let summon_damage: i64 = row.get(25)?;
+        let summon_hits: i64 = row.get(26)?;
+        Ok(ParticipantRecord {
+            object_id: row.get(0)?,
+            object_type: row.get(1)?,
+            name: row.get(2)?,
+            equipment: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
+            equipment_enchants: parse_enchants(row.get::<_, Option<String>>(7)?.as_deref()),
+            damage: row.get(8)?,
+            hits: row.get(9)?,
+            is_local: row.get::<_, i32>(10)? != 0,
+            provenance: DamageProvenance::from_str(&row.get::<_, String>(11)?),
+            skin_id: row.get(12)?,
+            tex1: row.get::<_, i32>(13)? as u32,
+            tex2: row.get::<_, i32>(14)? as u32,
+            end_status: ParticipantEndStatus::from_str(
+                &row.get::<_, String>(15)?,
+                row.get::<_, i32>(16)?,
+            ),
+            pet,
+            damage_taken,
+            damage_taken_provenance,
+            damage_taken_hits,
+            damage_blocked,
+            guarded_damage,
+            guarded_hits,
+            summon_damage,
+            summon_hits,
+            summons: parse_summons(row.get::<_, Option<String>>(27)?.as_deref()),
+            weapons: parse_weapons(row.get::<_, Option<String>>(28)?.as_deref()),
+            packet_damage: row.get(29)?,
+            packet_hits: row.get::<_, i64>(30)? as u64,
+        })
+    }
+
     fn participants_for(&self, fight_id: i64) -> SqlResult<Vec<ParticipantRecord>> {
         let mut stmt = self.conn.prepare(
             r#"SELECT object_id, object_type, name, equip0, equip1, equip2, equip3,
@@ -5519,63 +5673,47 @@ impl CombatDatabase {
                       end_status, grave_type, pet_type, pet_abilities, damage_taken,
                       damage_taken_provenance, guarded_damage, guarded_hits, damage_blocked,
                       damage_taken_hits, summon_damage, summon_hits, summons, weapons,
-                    packet_damage, packet_hits
+                      packet_damage, packet_hits
                FROM fight_participants WHERE fight_id = ?1 ORDER BY damage DESC, hits DESC"#,
         )?;
-        let rows = stmt.query_map(params![fight_id], |row| {
-            let pet_type: i32 = row.get(17)?;
-            let pet = if pet_type > 0 {
-                Some(PetInfo {
-                    pet_type,
-                    abilities: parse_pet_abilities(row.get::<_, Option<String>>(18)?.as_deref()),
-                })
-            } else {
-                None
-            };
-            let damage_taken: Option<i64> = row.get(19)?;
-            let damage_taken_provenance = row
-                .get::<_, Option<String>>(20)?
-                .map(|s| DamageTakenProvenance::from_str(&s))
-                .unwrap_or(DamageTakenProvenance::Observed);
-            let guarded_damage: Option<i64> = row.get(21)?;
-            let guarded_hits: Option<i64> = row.get(22)?;
-            let damage_blocked: Option<i64> = row.get(23)?;
-            let damage_taken_hits: Option<i64> = row.get(24)?;
-            let summon_damage: i64 = row.get(25)?;
-            let summon_hits: i64 = row.get(26)?;
-            Ok(ParticipantRecord {
-                object_id: row.get(0)?,
-                object_type: row.get(1)?,
-                name: row.get(2)?,
-                equipment: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
-                equipment_enchants: parse_enchants(row.get::<_, Option<String>>(7)?.as_deref()),
-                damage: row.get(8)?,
-                hits: row.get(9)?,
-                is_local: row.get::<_, i32>(10)? != 0,
-                provenance: DamageProvenance::from_str(&row.get::<_, String>(11)?),
-                skin_id: row.get(12)?,
-                tex1: row.get::<_, i32>(13)? as u32,
-                tex2: row.get::<_, i32>(14)? as u32,
-                end_status: ParticipantEndStatus::from_str(
-                    &row.get::<_, String>(15)?,
-                    row.get::<_, i32>(16)?,
-                ),
-                pet,
-                damage_taken,
-                damage_taken_provenance,
-                damage_taken_hits,
-                damage_blocked,
-                guarded_damage,
-                guarded_hits,
-                summon_damage,
-                summon_hits,
-                summons: parse_summons(row.get::<_, Option<String>>(27)?.as_deref()),
-                weapons: parse_weapons(row.get::<_, Option<String>>(28)?.as_deref()),
-                packet_damage: row.get(29)?,
-                packet_hits: row.get::<_, i64>(30)? as u64,
-            })
-        })?;
+        let rows = stmt.query_map(params![fight_id], Self::map_participant_row)?;
         rows.collect()
+    }
+
+    fn participants_for_batch(
+        &self,
+        fight_ids: &[i64],
+    ) -> SqlResult<HashMap<i64, Vec<ParticipantRecord>>> {
+        let mut out: HashMap<i64, Vec<ParticipantRecord>> = HashMap::new();
+        if fight_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in fight_ids.chunks(900) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT object_id, object_type, name, equip0, equip1, equip2, equip3,
+                        enchants, damage, hits, is_local, provenance, skin_id, tex1, tex2,
+                        end_status, grave_type, pet_type, pet_abilities, damage_taken,
+                        damage_taken_provenance, guarded_damage, guarded_hits, damage_blocked,
+                        damage_taken_hits, summon_damage, summon_hits, summons, weapons,
+                        packet_damage, packet_hits, fight_id
+                 FROM fight_participants
+                 WHERE fight_id IN ({placeholders})
+                 ORDER BY fight_id ASC, damage DESC, hits DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter());
+            for row in stmt.query_map(params, |row| {
+                let fid: i64 = row.get(31)?;
+                Ok((fid, Self::map_participant_row(row)?))
+            })? {
+                let (fid, rec) = row?;
+                out.entry(fid).or_default().push(rec);
+            }
+        }
+        Ok(out)
     }
 
     /// Total number of stored fights.
@@ -5594,11 +5732,21 @@ impl CombatDatabase {
         )?;
         self.conn
             .execute("DELETE FROM fights WHERE id = ?1", [fight_id])?;
+        let key = format!("S{fight_id}");
+        self.conn
+            .execute("DELETE FROM history_cards WHERE card_key = ?1", [&key])?;
+        self.conn.execute(
+            "DELETE FROM pending_history_cards WHERE card_key = ?1",
+            [&key],
+        )?;
         Ok(())
     }
 
     /// Distinct dungeon names across all recorded fights (for search suggestions).
     pub fn distinct_dungeons(&self) -> SqlResult<Vec<String>> {
+        if self.history_cards_ready()? {
+            return self.distinct_dungeons_cards();
+        }
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT dungeon FROM fights \
              WHERE dungeon IS NOT NULL AND dungeon <> '' ORDER BY dungeon",
@@ -5663,6 +5811,9 @@ impl CombatDatabase {
     /// ('You' for an unresolved local player, 'Unknown' for unresolved attackers)
     /// are excluded. Returns `(name, sprite_id, tex1, tex2)`.
     pub fn distinct_players(&self) -> SqlResult<Vec<(String, i32, u32, u32)>> {
+        if self.history_cards_ready()? {
+            return self.distinct_players_known();
+        }
         let mut stmt = self.conn.prepare(
             "SELECT name, CASE WHEN skin_id > 0 THEN skin_id ELSE object_type END, tex1, tex2 \
              FROM ( \
@@ -5693,6 +5844,9 @@ impl CombatDatabase {
     /// participant rows; grouped encounters count distinct object ids across
     /// phases, matching the count shown on each card. Zero is excluded.
     pub fn distinct_participant_counts(&self) -> SqlResult<Vec<i64>> {
+        if self.history_cards_ready()? {
+            return self.distinct_participant_counts_cards();
+        }
         let mut set = std::collections::BTreeSet::new();
         let mut stmt = self.conn.prepare(
             "SELECT COUNT(*) FROM fight_participants p

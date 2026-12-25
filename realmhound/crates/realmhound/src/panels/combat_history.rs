@@ -19,9 +19,9 @@ use realmhound_core::{
     },
     combat::{
         build_bundle, sanitize_player_name, AbilityActivation, BoostWindow, CombatDatabase,
-        DamageProvenance, DamageTakenProvenance, EncounterRecord, FightQuery, FightRecord,
-        FightSelection, FightSummary, ParticipantEndStatus, ParticipantRecord, WeaponContribution,
-        LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS,
+        DamageProvenance, DamageTakenProvenance, EncounterRecord, FightCardCursor, FightQuery,
+        FightRecord, FightSelection, FightSummary, ParticipantEndStatus, ParticipantRecord,
+        WeaponContribution, LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS,
     },
     loot::{LootDatabase, LootDropRecord, LootItemRecord},
 };
@@ -1006,6 +1006,15 @@ pub struct CombatHistoryPanel {
     loot_links_slot:
         crate::async_slot::AsyncSlot<Result<HashMap<FightSelection, Vec<LootDropRecord>>, String>>,
     autocomplete_slot: crate::async_slot::AsyncSlot<Result<AutocompleteCache, String>>,
+    list_slot: crate::async_slot::AsyncSlot<ListLoadResult>,
+    selections_slot: crate::async_slot::AsyncSlot<SelectionsLoadResult>,
+    list_request_id: u64,
+    in_flight_list_query: Option<FightQuery>,
+    selections_request_id: u64,
+    next_cursor: Option<FightCardCursor>,
+    use_cursor_paging: bool,
+    load_more_pending: bool,
+    pending_select_all: bool,
     loot_links_retry_at: Option<Instant>,
     loot_links_pending_retry: bool,
     autocomplete_retry_at: Option<Instant>,
@@ -1013,6 +1022,22 @@ pub struct CombatHistoryPanel {
     last_loot_rev: Option<u64>,
     pending_combat_mutated: bool,
 }
+
+type ListLoadResult = Result<
+    (
+        u64,
+        u64,
+        u64,
+        FightQuery,
+        bool,
+        bool,
+        Vec<FightSummary>,
+        Option<FightCardCursor>,
+        bool,
+    ),
+    String,
+>;
+type SelectionsLoadResult = Result<(u64, FightQuery, Vec<FightSelection>), String>;
 
 impl Default for CombatHistoryPanel {
     fn default() -> Self {
@@ -1066,6 +1091,15 @@ impl Default for CombatHistoryPanel {
             loot_db_path: std::path::PathBuf::new(),
             loot_links_slot: crate::async_slot::AsyncSlot::new(),
             autocomplete_slot: crate::async_slot::AsyncSlot::new(),
+            list_slot: crate::async_slot::AsyncSlot::new(),
+            selections_slot: crate::async_slot::AsyncSlot::new(),
+            list_request_id: 0,
+            in_flight_list_query: None,
+            selections_request_id: 0,
+            next_cursor: None,
+            use_cursor_paging: false,
+            load_more_pending: false,
+            pending_select_all: false,
             loot_links_retry_at: None,
             loot_links_pending_retry: false,
             autocomplete_retry_at: None,
@@ -1092,11 +1126,13 @@ impl CombatHistoryPanel {
         self.loot_db_path = loot_db_path;
     }
 
-    /// Block until any background loot-link or autocomplete reader threads exit
-    /// and close their SQLite handles (required before Windows account deletion).
+    /// Block until any background reader threads exit and close their SQLite
+    /// handles (required before Windows account deletion).
     pub fn drain_background_readers(&mut self) {
         self.loot_links_slot.drain();
         self.autocomplete_slot.drain();
+        self.list_slot.drain();
+        self.selections_slot.drain();
     }
 
     /// Filter the list to a specific character and open the list view. Invoked
@@ -1144,6 +1180,16 @@ impl CombatHistoryPanel {
         let Some(cur) = self.selected.clone() else {
             return;
         };
+        if let Some(idx) = self.summaries.iter().position(|s| s.selection() == cur) {
+            let new_idx = idx as i32 + delta;
+            if new_idx >= 0 && (new_idx as usize) < self.summaries.len() {
+                self.selected = Some(self.summaries[new_idx as usize].selection());
+                self.detail = None;
+                self.encounter = None;
+                self.expanded_phases.clear();
+            }
+            return;
+        }
         let Some(idx) = self.filtered_selection.iter().position(|s| *s == cur) else {
             return;
         };
@@ -1160,6 +1206,11 @@ impl CombatHistoryPanel {
     /// Whether the opened card has a previous/next neighbour in the filtered
     /// list, driving the enabled state of the navigation buttons.
     fn selection_neighbours(&self) -> (bool, bool) {
+        if let Some(cur) = self.selected.as_ref() {
+            if let Some(i) = self.summaries.iter().position(|s| s.selection() == *cur) {
+                return (i > 0, i + 1 < self.summaries.len());
+            }
+        }
         let idx = self
             .selected
             .as_ref()
@@ -1205,6 +1256,13 @@ impl CombatHistoryPanel {
         self.loot_links_retry_at = None;
         self.loot_links_pending_retry = false;
         self.loot_links_slot.cancel();
+        self.list_slot.cancel();
+        self.in_flight_list_query = None;
+        self.selections_slot.cancel();
+        self.next_cursor = None;
+        self.use_cursor_paging = false;
+        self.load_more_pending = false;
+        self.pending_select_all = false;
         self.loaded_limit = PAGE_SIZE;
         self.last_query = None;
         self.needs_refresh = true;
@@ -1253,25 +1311,61 @@ impl CombatHistoryPanel {
         egui_ctx: Option<&egui::Context>,
     ) -> bool {
         let query = self.current_query();
+        if query
+            .groups
+            .as_ref()
+            .is_some_and(|g| g.len() == 1 && g[0] == NO_GROUPS_KEY)
+        {
+            self.summaries.clear();
+            self.filtered_selection.clear();
+            self.has_more = false;
+            self.next_cursor = None;
+            self.load_more_pending = false;
+            self.last_query = Some(query);
+            self.rebuild_loot_links(loot_db, egui_ctx);
+            return true;
+        }
         // A new filter/search/date starts the window fresh at one page; a poll or
         // scroll-triggered grow keeps the (possibly enlarged) window.
         if self.last_query.as_ref() != Some(&query) {
             self.loaded_limit = PAGE_SIZE;
+            self.next_cursor = None;
+            self.load_more_pending = false;
+            self.filtered_selection.clear();
+        }
+        if db.history_cards_ready().unwrap_or(false) {
+            let append = self.load_more_pending && self.last_query.as_ref() == Some(&query);
+            let cursor = if append { self.next_cursor } else { None };
+            return match db.list_fights_cursor(&query, cursor, PAGE_SIZE) {
+                Ok((list, next_cursor, has_more)) => {
+                    if append {
+                        self.summaries.extend(list);
+                    } else {
+                        self.summaries = list;
+                    }
+                    self.next_cursor = next_cursor;
+                    self.use_cursor_paging = true;
+                    self.has_more = has_more;
+                    self.load_more_pending = false;
+                    self.last_query = Some(query);
+                    self.rebuild_loot_links(loot_db, egui_ctx);
+                    true
+                }
+                Err(e) => {
+                    self.load_more_pending = false;
+                    tracing::warn!("[COMBAT] list_fights_cursor failed: {}", e);
+                    false
+                }
+            };
         }
         match db.list_fights(&query, self.loaded_limit) {
             Ok(list) => {
-                let selections = match db.selections_matching(&query) {
-                    Ok(selections) => selections,
-                    Err(e) => {
-                        // Keep the prior list and selection state on a transient query error.
-                        tracing::warn!("[COMBAT] selections_matching failed: {}", e);
-                        return false;
-                    }
-                };
                 // A full window means more rows may exist past what we loaded.
                 self.has_more = list.len() as i64 >= self.loaded_limit;
                 self.summaries = list;
-                self.filtered_selection = selections;
+                self.use_cursor_paging = false;
+                self.next_cursor = None;
+                self.load_more_pending = false;
                 self.last_query = Some(query);
                 self.rebuild_loot_links(loot_db, egui_ctx);
                 true
@@ -1282,6 +1376,66 @@ impl CombatHistoryPanel {
                 false
             }
         }
+    }
+
+    fn dispatch_list_load(
+        &mut self,
+        query: FightQuery,
+        append: bool,
+        cursor: Option<FightCardCursor>,
+        limit: i64,
+        combat_rev: u64,
+        loot_rev: u64,
+        egui_ctx: &egui::Context,
+    ) {
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
+        self.in_flight_list_query = Some(query.clone());
+        let path = self.combat_db_path.clone();
+        self.list_slot
+            .spawn("combat-history-list", egui_ctx.clone(), move || {
+                let db = CombatDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open combat reader failed: {e}"))?;
+                if db.history_cards_ready().unwrap_or(false) {
+                    let (rows, next_cursor, has_more) = db
+                        .list_fights_cursor(&query, cursor, PAGE_SIZE)
+                        .map_err(|e| format!("list_fights_cursor failed: {e}"))?;
+                    Ok((
+                        req_id,
+                        combat_rev,
+                        loot_rev,
+                        query,
+                        append,
+                        true,
+                        rows,
+                        next_cursor,
+                        has_more,
+                    ))
+                } else {
+                    let rows = db
+                        .list_fights(&query, limit)
+                        .map_err(|e| format!("list_fights failed: {e}"))?;
+                    let has_more = rows.len() as i64 >= limit;
+                    Ok((
+                        req_id, combat_rev, loot_rev, query, false, false, rows, None, has_more,
+                    ))
+                }
+            });
+    }
+
+    fn dispatch_selections_load(&mut self, query: FightQuery, egui_ctx: &egui::Context) {
+        self.selections_request_id = self.selections_request_id.wrapping_add(1);
+        let req_id = self.selections_request_id;
+        let path = self.combat_db_path.clone();
+        self.selections_slot
+            .spawn("combat-history-selections", egui_ctx.clone(), move || {
+                let db = CombatDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open combat reader failed: {e}"))?;
+                let selections = db
+                    .selections_matching(&query)
+                    .map_err(|e| format!("selections_matching failed: {e}"))?;
+                Ok((req_id, query, selections))
+            });
     }
 
     /// Build the batched loot-link queries from the current fight summaries.
@@ -1523,13 +1677,80 @@ impl CombatHistoryPanel {
             }
         }
 
+        if let Some(result) = self.list_slot.poll() {
+            self.in_flight_list_query = None;
+            match result {
+                Ok((
+                    req_id,
+                    fetched_combat_rev,
+                    fetched_loot_rev,
+                    query,
+                    append,
+                    used_cursor,
+                    rows,
+                    next_cursor,
+                    has_more,
+                )) => {
+                    if req_id == self.list_request_id && query == self.current_query() {
+                        if append {
+                            self.summaries.extend(rows);
+                        } else {
+                            self.summaries = rows;
+                        }
+                        self.use_cursor_paging = used_cursor;
+                        self.next_cursor = next_cursor;
+                        self.has_more = has_more;
+                        self.load_more_pending = false;
+                        self.last_query = Some(query);
+                        self.last_refresh_failed = false;
+                        self.last_combat_rev = Some(fetched_combat_rev);
+                        self.last_loot_rev = Some(fetched_loot_rev);
+                        // Only clear needs_refresh if no newer mutation arrived while in flight.
+                        if fetched_combat_rev == data_revs.combat {
+                            self.needs_refresh = false;
+                        }
+                        self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                    }
+                }
+                Err(e) => {
+                    self.load_more_pending = false;
+                    self.last_refresh_failed = true;
+                    self.last_poll = Some(Instant::now());
+                    tracing::warn!("[COMBAT] async list load failed: {e}");
+                }
+            }
+        }
+        if let Some(result) = self.selections_slot.poll() {
+            match result {
+                Ok((req_id, query, selections)) => {
+                    if req_id == self.selections_request_id && query == self.current_query() {
+                        if self.pending_select_all {
+                            self.selected_for_delete.extend(selections.iter().cloned());
+                            self.pending_select_all = false;
+                        }
+                        self.filtered_selection = selections;
+                    } else {
+                        self.pending_select_all = false;
+                    }
+                }
+                Err(e) => {
+                    self.pending_select_all = false;
+                    tracing::warn!("[COMBAT] async selections_matching failed: {e}");
+                }
+            }
+        }
+
         let combat_changed = self.last_combat_rev != Some(data_revs.combat);
         let loot_changed = self.last_loot_rev != Some(data_revs.loot);
         if combat_changed {
             self.needs_refresh = true;
+            self.load_more_pending = false;
+            self.next_cursor = None;
+            self.pending_select_all = false;
             self.autocomplete.loaded = false;
             self.autocomplete_retry_at = None;
             self.autocomplete_slot.cancel();
+            self.filtered_selection.clear();
         }
         self.load_autocomplete(db, egui_ctx);
 
@@ -1540,6 +1761,53 @@ impl CombatHistoryPanel {
 
         if self.needs_refresh {
             if self.last_refresh_failed && !poll_due {
+                return;
+            }
+            let query = self.current_query();
+            if query
+                .groups
+                .as_ref()
+                .is_some_and(|g| g.len() == 1 && g[0] == NO_GROUPS_KEY)
+            {
+                self.list_slot.cancel();
+                self.in_flight_list_query = None;
+                self.selections_slot.cancel();
+                self.summaries.clear();
+                self.filtered_selection.clear();
+                self.has_more = false;
+                self.next_cursor = None;
+                self.load_more_pending = false;
+                self.pending_select_all = false;
+                self.last_query = Some(query);
+                self.needs_refresh = false;
+                self.last_refresh_failed = false;
+                self.last_combat_rev = Some(data_revs.combat);
+                self.last_loot_rev = Some(data_revs.loot);
+                self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                return;
+            }
+            if !self.combat_db_path.as_os_str().is_empty() {
+                if self.in_flight_list_query.as_ref() != Some(&query) {
+                    let is_same_query = self.last_query.as_ref() == Some(&query);
+                    if !is_same_query {
+                        self.loaded_limit = PAGE_SIZE;
+                        self.next_cursor = None;
+                        self.load_more_pending = false;
+                        self.pending_select_all = false;
+                        self.filtered_selection.clear();
+                    }
+                    let append = self.load_more_pending && self.use_cursor_paging && is_same_query;
+                    let cursor = if append { self.next_cursor } else { None };
+                    self.dispatch_list_load(
+                        query,
+                        append,
+                        cursor,
+                        self.loaded_limit,
+                        data_revs.combat,
+                        data_revs.loot,
+                        egui_ctx,
+                    );
+                }
                 return;
             }
             let ok = self.reload(db, loot_db, Some(egui_ctx));
@@ -1944,18 +2212,35 @@ impl CombatHistoryPanel {
                 // clears the ENTIRE selection -- including entries hidden by a
                 // filter that has since been reset, which would otherwise be
                 // impossible to find and de-select.
-                let all_selected = !self.filtered_selection.is_empty()
-                    && self
-                        .filtered_selection
+                let all_selected = if !self.filtered_selection.is_empty() {
+                    self.filtered_selection
                         .iter()
-                        .all(|s| self.selected_for_delete.contains(s));
+                        .all(|s| self.selected_for_delete.contains(s))
+                } else {
+                    !self.has_more
+                        && !self.summaries.is_empty()
+                        && self
+                            .summaries
+                            .iter()
+                            .all(|s| self.selected_for_delete.contains(&s.selection()))
+                };
                 let mut select_all = all_selected;
                 if ui.checkbox(&mut select_all, "Select").changed() {
                     if all_selected {
                         self.selected_for_delete.clear();
-                    } else {
+                        self.pending_select_all = false;
+                    } else if !self.filtered_selection.is_empty() {
                         let filtered = self.filtered_selection.clone();
                         self.selected_for_delete.extend(filtered);
+                    } else if !self.combat_db_path.as_os_str().is_empty() {
+                        self.pending_select_all = true;
+                        let query = self.current_query();
+                        self.dispatch_selections_load(query, ui.ctx());
+                    } else if let Some(db) = ctx.combat_database {
+                        if let Ok(sels) = db.selections_matching(&self.current_query()) {
+                            self.selected_for_delete.extend(sels.iter().cloned());
+                            self.filtered_selection = sels;
+                        }
                     }
                 }
                 shadcn.band_divider(ui);
@@ -2955,11 +3240,15 @@ impl CombatHistoryPanel {
         // the bottom and more rows may exist, grow the window by a page and
         // reload next frame. `!needs_refresh` avoids re-triggering while a grow
         // reload is already pending.
-        if self.has_more && !self.needs_refresh {
+        if self.has_more && !self.needs_refresh && !self.list_slot.is_pending() {
             let viewport = area_out.inner_rect.height();
             let remaining = area_out.content_size.y - (self.list_scroll_offset + viewport);
             if remaining <= CARD_HEIGHT * 2.0 {
-                self.loaded_limit += PAGE_SIZE;
+                if self.use_cursor_paging && self.next_cursor.is_some() {
+                    self.load_more_pending = true;
+                } else {
+                    self.loaded_limit += PAGE_SIZE;
+                }
                 self.needs_refresh = true;
                 ui.ctx().request_repaint();
             }

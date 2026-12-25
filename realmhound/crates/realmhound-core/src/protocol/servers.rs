@@ -77,6 +77,36 @@ pub fn short_server_name(name: &str) -> &str {
     }
 }
 
+const KNOWN_SERVER_NAMES: &[&str] = &[
+    "USWest4",
+    "USWest3",
+    "USWest",
+    "USSouthWest",
+    "USSouth3",
+    "USSouth",
+    "USNorthWest",
+    "USMidWest2",
+    "USMidWest",
+    "USEast2",
+    "USEast",
+    "EUWest2",
+    "EUWest",
+    "EUSouthWest",
+    "EUSouth",
+    "EUNorth",
+    "EUEast",
+    "Australia",
+    "Asia",
+];
+
+/// Resolve a server name (case-insensitively) to its canonical spelling.
+pub fn canonical_server_name(name: &str) -> Option<&'static str> {
+    KNOWN_SERVER_NAMES
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +130,13 @@ mod tests {
     fn unknown_ip_returns_none() {
         let ip = Ipv4Addr::new(192, 168, 1, 1);
         assert_eq!(ip_to_server_name(ip), None);
+    }
+
+    #[test]
+    fn canonical_server_name_matches_known_servers() {
+        assert_eq!(canonical_server_name("USNorthWest"), Some("USNorthWest"));
+        assert_eq!(canonical_server_name("usnorthwest"), Some("USNorthWest"));
+        assert_eq!(canonical_server_name("NotAServer"), None);
     }
 
     #[test]

@@ -602,11 +602,10 @@ pub(crate) fn parse_who_roster(text: &str) -> Option<Vec<String>> {
 /// Parse a `/server` reply into `(server_name, optional_realm_name)`.
 ///
 /// The in-game `/server` command prints one line identifying the current server
-/// and location, e.g. `EUWest NexusPortal.Meridian` inside a realm or
-/// `EUWest Nexus` in the Nexus / Vault / hub. The location half mirrors the
-/// `realm_name_field` from MapInfo, so a realm portal reads `NexusPortal.<Realm>`
-/// and any hub reads `Nexus`. Returns `None` for any line that is not a
-/// recognizable `/server` reply.
+/// and location: legacy replies use `EUWest NexusPortal.Meridian` inside a realm
+/// and `EUWest Nexus` in the Nexus / Vault / hub; newer replies drop the
+/// `NexusPortal.` prefix and print `USNorthWest Reverie` directly. Returns `None`
+/// for any line that is not a recognizable `/server` reply.
 fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     let trimmed = text.trim();
     // Exactly a "<Server> <Location>" pair split on the first whitespace.
@@ -628,6 +627,18 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
         } else {
             Some((server.to_string(), Some(realm.to_string())))
         }
+    } else if let Some(canonical_server) =
+        realmhound_core::protocol::servers::canonical_server_name(server)
+    {
+        // New plain "<Server> <Realm>" form: require a single capitalized
+        // alphanumeric realm token and a known server so ordinary lines such as
+        // "EUWest is popping right now" or "Hello there" are still ignored.
+        let plain_realm = location
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && location.chars().all(|c| c.is_ascii_alphanumeric());
+        plain_realm.then(|| (canonical_server.to_string(), Some(location.to_string())))
     } else {
         None
     }
@@ -2929,10 +2940,10 @@ impl LiveFeedPanel {
                 }
                 // Scope dedup to the current realm so an identical boss in a
                 // different realm entered within the window still notifies.
-                if existing.boss_id == boss_id
-                    && existing.boss_name == boss_name
-                    && existing.realm_name == realm
-                {
+                // Match on display name rather than id so encounters that
+                // share a name across variant object ids (e.g. the Permafrost
+                // Lord spawn variants 3871 / 8174) collapse into one entry.
+                if existing.boss_name == boss_name && existing.realm_name == realm {
                     return false;
                 }
             }
@@ -7731,6 +7742,7 @@ mod tests {
         panel.realm_name = Some("Mesa".to_string());
         assert!(panel.push_boss_call(22128, "Beer God".to_string()));
         assert!(!panel.push_boss_call(22128, "Beer God".to_string()));
+        assert!(!panel.push_boss_call(22129, "Beer God".to_string()));
         assert_eq!(boss_call_count(&panel), 1);
         panel.apply_realm_discovery(DiscoveryEvent::CrystalMessage {
             object_id: Some(123),
@@ -9471,6 +9483,13 @@ mod tests {
     }
 
     #[test]
+    fn parse_server_command_plain_realm_format() {
+        let (server, realm) = parse_server_command("USNorthWest Reverie").unwrap();
+        assert_eq!(server, "USNorthWest");
+        assert_eq!(realm.as_deref(), Some("Reverie"));
+    }
+
+    #[test]
     fn parse_server_command_nexus_has_no_realm() {
         let (server, realm) = parse_server_command("EUWest Nexus").unwrap();
         assert_eq!(server, "EUWest");
@@ -9491,6 +9510,9 @@ mod tests {
         assert!(parse_server_command("Hello there").is_none());
         assert!(parse_server_command("EUWest NexusPortal.").is_none());
         assert!(parse_server_command("EU-West Nexus").is_none());
+        assert!(parse_server_command("EUWest test").is_none());
+        assert!(parse_server_command("UnknownServer Reverie").is_none());
+        assert!(parse_server_command("USNorthWest").is_none());
     }
 
     #[test]
@@ -9565,6 +9587,14 @@ mod tests {
         let (server, realm) = parse_server_command_packet(&p).unwrap();
         assert_eq!(server, "EUWest");
         assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn server_command_packet_accepts_plain_realm_system_message() {
+        let p = text_packet("", -1, "", "USNorthWest Reverie");
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "USNorthWest");
+        assert_eq!(realm.as_deref(), Some("Reverie"));
     }
 
     #[test]

@@ -296,7 +296,6 @@ fn parse_area_unlock_json(message: &str) -> Option<AreaUnlockMsg> {
 /// loot tracker, and account data, and emits [`WorkerAction`]s for the worker.
 /// Worker-side record of a recent boss callout for alert dedup.
 struct RecentBossCallAlert {
-    boss_id: i32,
     boss_name: String,
     realm: Option<String>,
     at: std::time::Instant,
@@ -1749,20 +1748,19 @@ impl PacketProcessor {
     }
 
     /// Apply the Live Feed's 5s per-realm boss-call suppression on the worker.
-    fn should_play_boss_call(&mut self, boss_id: i32, boss_name: &str) -> bool {
+    fn should_play_boss_call(&mut self, _boss_id: i32, boss_name: &str) -> bool {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
         let now = std::time::Instant::now();
         self.recent_boss_calls
             .retain(|call| now.duration_since(call.at) <= WINDOW);
-        if self.recent_boss_calls.iter().any(|call| {
-            call.boss_id == boss_id
-                && call.boss_name == boss_name
-                && call.realm == self.current_realm
-        }) {
+        if self
+            .recent_boss_calls
+            .iter()
+            .any(|call| call.boss_name == boss_name && call.realm == self.current_realm)
+        {
             return false;
         }
         self.recent_boss_calls.push(RecentBossCallAlert {
-            boss_id,
             boss_name: boss_name.to_string(),
             realm: self.current_realm.clone(),
             at: now,
@@ -5800,6 +5798,10 @@ mod keyper_tests {
         processor.current_realm = Some("Mesa".to_string());
         assert!(processor.should_play_boss_call(1234, "Sphinx"));
         assert!(!processor.should_play_boss_call(1234, "Sphinx"));
+        assert!(
+            !processor.should_play_boss_call(1235, "Sphinx"),
+            "alias ids for the same boss name must also suppress"
+        );
         processor.current_realm = Some("Ocean".to_string());
         assert!(
             processor.should_play_boss_call(1234, "Sphinx"),

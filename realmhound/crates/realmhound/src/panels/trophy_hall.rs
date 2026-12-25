@@ -22,6 +22,7 @@ use realmhound_core::{
 use std::collections::{HashMap, HashSet};
 
 use crate::panels::missions::attach_dungeon_tooltip;
+use crate::panels::skins::{CollectionKind, SkinsPage};
 use crate::panels::{AppAction, Panel, PanelContext};
 use crate::rendering::rarity::{has_no_enchant_slots, rarity_name, restricted_rarities};
 use crate::rendering::SpriteRenderer;
@@ -78,6 +79,7 @@ impl DataSource {
 enum Page {
     Index,
     Detail { name: String },
+    Skins(CollectionKind),
 }
 
 /// A row in the index grid.
@@ -170,6 +172,7 @@ pub struct TrophyHallPanel {
     last_sorted_order: Option<SortOrder>,
     /// Last rendered dungeon-detail viewport size, reused by image clips.
     clip_viewport: egui::Vec2,
+    skins: SkinsPage,
 }
 
 impl TrophyHallPanel {
@@ -205,6 +208,7 @@ impl TrophyHallPanel {
             expand_all_initialized: false,
             last_sorted_order: None,
             clip_viewport: egui::Vec2::ZERO,
+            skins: SkinsPage::new(),
         }
     }
 
@@ -978,6 +982,37 @@ impl TrophyHallPanel {
         )
     }
 
+    /// Page switch at the start of every top-level page's controls.
+    fn render_page_switch(&mut self, ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn) {
+        let current = match self.page {
+            Page::Skins(kind) => Some(kind),
+            _ => None,
+        };
+        for (target, label) in [
+            (None, "Dungeons"),
+            (Some(CollectionKind::Player), "Skins"),
+            (Some(CollectionKind::Pet), "Pet skins"),
+            (Some(CollectionKind::Blueprint), "Blueprints"),
+        ] {
+            let mut selected = current == target;
+            if shadcn.tgl(ui, &mut selected, label).clicked() {
+                self.page = target.map_or(Page::Index, Page::Skins);
+            }
+        }
+        shadcn.band_divider(ui);
+    }
+
+    fn render_skins(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, kind: CollectionKind) {
+        let shadcn = ctx.shadcn;
+        shadcn.header_band(ui, shadcn.secondary_header_fill(), |ui| {
+            shadcn.band_row_wrapped(ui, |ui| {
+                self.render_page_switch(ui, shadcn);
+                self.skins.render_controls(ui, shadcn, kind);
+            });
+        });
+        self.skins.render(ui, ctx, kind);
+    }
+
     fn render_index(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
         realmhound_core::prof_function!();
         let mut actions = Vec::new();
@@ -986,11 +1021,12 @@ impl TrophyHallPanel {
         // Controls row: filters first (shared with the dungeon page, so they keep
         // the same place in both), then view mode + sort + search.
         shadcn.header_band(ui, shadcn.secondary_header_fill(), |ui| {
-            shadcn.band_row(ui, |ui| {
+            shadcn.band_row_wrapped(ui, |ui| {
+                self.render_page_switch(ui, shadcn);
                 if self.render_filter_group(ui, shadcn, &mut ctx.sprite_renderer) {
                     actions.push(AppAction::SaveTrophyHallView);
                 }
-                ui.separator();
+                shadcn.band_divider(ui);
                 ui.label("View:");
                 egui::ComboBox::from_id_salt("dungeon_view_mode")
                     .selected_text(match self.view_mode {
@@ -1002,7 +1038,7 @@ impl TrophyHallPanel {
                         ui.selectable_value(&mut self.view_mode, ViewMode::List, "☰ List");
                         ui.selectable_value(&mut self.view_mode, ViewMode::Icon, "⊞ Icon");
                     });
-                ui.separator();
+                shadcn.band_divider(ui);
                 ui.label("Sort:");
                 egui::ComboBox::from_id_salt("dungeon_sort")
                     .selected_text(match self.sort {
@@ -1024,7 +1060,7 @@ impl TrophyHallPanel {
                         );
                     });
 
-                ui.separator();
+                shadcn.band_divider(ui);
                 ui.label("🔍");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
@@ -1032,7 +1068,7 @@ impl TrophyHallPanel {
                         .hint_text("Search..."),
                 );
 
-                ui.separator();
+                shadcn.band_divider(ui);
                 if self.view_mode == ViewMode::List {
                     ui.label("Columns:");
                     egui::ComboBox::from_id_salt("dungeon_column_count")
@@ -1076,7 +1112,7 @@ impl TrophyHallPanel {
                             }
                         }
                     }
-                    ui.separator();
+                    shadcn.band_divider(ui);
                     crate::image_clip::clip_button_labeled(
                         ui,
                         crate::image_clip::ClipTarget::TrophyIndex,
@@ -2680,6 +2716,10 @@ impl Panel for TrophyHallPanel {
         match self.page.clone() {
             Page::Index => self.render_index(ui, ctx),
             Page::Detail { name } => self.render_detail(ui, ctx, &name),
+            Page::Skins(kind) => {
+                self.render_skins(ui, ctx, kind);
+                Vec::new()
+            }
         }
     }
 }

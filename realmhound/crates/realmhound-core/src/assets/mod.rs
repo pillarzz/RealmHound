@@ -45,6 +45,7 @@ pub mod item_category;
 mod manager;
 mod object_list;
 pub mod realmeye_drops;
+mod skins;
 mod sprite_atlas;
 mod stat_bonus;
 pub mod unity;
@@ -90,11 +91,11 @@ pub use manager::{
     loot_emitter_for_boss, mv_loot_completion_targets, mv_spirit_tier, object_name_override,
     parse_grave_tier, prismimic_display_name, same_boss_for_loot, shatters_boss_name,
     shatters_hm_boss_name, shatters_hm_boss_sprite, shatters_hm_named_boss, spectral_hm_taunt_boss,
-    spectral_hm_taunt_boss_of_type, AssetManager, AssetStats, AuxTarget, CharacterDyeInfo, DyeInfo,
-    DyeStyle, Encounter, GraveTier, ASSET_MANAGER, LEGACY_LOD_IVORY_BOSS, MV_CHALLENGE_GATE_TYPE,
-    MV_DANCER_TYPES, MV_SPIRIT_TYPE, MV_UMI_SPIRIT_TYPE, MV_UMI_TYPE,
-    SHATTERS_BRIDGE_SENTINEL_TYPE, SHATTERS_KING_TYPE, SHATTERS_QUEEN_TYPE,
-    SHATTERS_STONE_IDOL_TYPE, SHATTERS_TEMPEST_TYPE, SHATTERS_THE_SOURCE_TYPE,
+    spectral_hm_taunt_boss_of_type, AssetManager, AssetStats, AuxTarget, BlueprintItem,
+    CharacterDyeInfo, DyeInfo, DyeStyle, Encounter, GraveTier, ASSET_MANAGER,
+    LEGACY_LOD_IVORY_BOSS, MV_CHALLENGE_GATE_TYPE, MV_DANCER_TYPES, MV_SPIRIT_TYPE,
+    MV_UMI_SPIRIT_TYPE, MV_UMI_TYPE, SHATTERS_BRIDGE_SENTINEL_TYPE, SHATTERS_KING_TYPE,
+    SHATTERS_QUEEN_TYPE, SHATTERS_STONE_IDOL_TYPE, SHATTERS_TEMPEST_TYPE, SHATTERS_THE_SOURCE_TYPE,
     SHATTERS_TWILIGHT_ARCHMAGE_TYPE, SPECTRAL_HM_BOSS_TYPES, SPECTRAL_HM_TAUNTS,
     SPECTRAL_MURCIAN_TYPE,
 };
@@ -114,6 +115,7 @@ pub use realmeye_drops::{
     GEM_OF_TENDERNESS_ITEM_ID, KILLER_BEE_QUEEN_OBJECT_ID, MV_FISHING_LOOT_OBJECT_ID,
     PLAGUED_NEST_PORTAL_OBJECT_ID,
 };
+pub use skins::{PetSkin, PlayerSkin, SkinCatalog};
 pub use sprite_atlas::{MaskPosition, SpriteAtlas, SpriteData};
 pub use stat_bonus::{StatBonuses, StatKind};
 pub use unity::{find_resources_assets, generate_asset_lists, ExtractionResult, UnityExtractor};

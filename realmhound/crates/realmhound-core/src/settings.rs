@@ -2628,6 +2628,10 @@ pub struct SoundSettings {
     #[serde(default)]
     pub realm_events: RealmEventSounds,
 
+    /// Dungeon chat-ping and FOV portal notification sounds. Off by default.
+    #[serde(default)]
+    pub dungeons: DungeonSounds,
+
     /// Enchantment notification sounds (tiered enchants and unique/awakened
     /// enchants) that play when a matching enchant appears in a loot bag. Both
     /// categories are off by default.
@@ -2745,6 +2749,53 @@ pub struct EnchantEntry {
     /// used for matching). Resolved lazily from assets in the settings UI.
     #[serde(default)]
     pub icon_id: u16,
+}
+
+/// Which dungeon event triggered a dungeon notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DungeonTriggerKind {
+    Ping,
+    Portal,
+}
+
+/// One selected dungeon in the Dungeons sound section.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DungeonSoundOverride {
+    /// Canonical dungeon display name from the Character Stats catalog.
+    #[serde(default)]
+    pub dungeon: String,
+    /// Playback volume (0.0-1.0) for this dungeon.
+    #[serde(default = "default_event_volume")]
+    pub volume: f32,
+    /// Notify when another player pings this dungeon in chat.
+    #[serde(default = "default_true")]
+    pub ping: bool,
+    /// Notify when this dungeon's portal appears in the player's FOV.
+    #[serde(default = "default_true")]
+    pub portal: bool,
+}
+
+/// Dungeon chat-ping / FOV-portal notification settings. Uses the same
+/// None/All/Selected semantics as the realm-event sections; per-dungeon
+/// `ping`/`portal` flags choose which trigger kinds are active.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DungeonSounds {
+    #[serde(default)]
+    pub mode: EventMode,
+    #[serde(default = "default_event_volume")]
+    pub default_volume: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<DungeonSoundOverride>,
+}
+
+impl Default for DungeonSounds {
+    fn default() -> Self {
+        Self {
+            mode: EventMode::None,
+            default_volume: default_event_volume(),
+            overrides: Vec::new(),
+        }
+    }
 }
 
 /// Configuration for the realm-event notification sounds.
@@ -2903,6 +2954,8 @@ impl Default for SoundSettings {
             sound_volumes: HashMap::new(),
             // Realm-event notifications all off by default
             realm_events: RealmEventSounds::default(),
+            // Dungeon ping/portal notifications off by default
+            dungeons: DungeonSounds::default(),
             // Enchantment notifications off by default (seeded examples)
             enchantments: EnchantmentSounds::default(),
         }
@@ -3438,6 +3491,35 @@ mod tests {
         assert_eq!(back.realm_events.veteran.overrides.len(), 1);
         assert_eq!(back.realm_events.veteran.overrides[0].boss_id, 22146);
         assert_eq!(back.realm_events.veteran.overrides[0].volume, 0.8);
+    }
+
+    #[test]
+    fn dungeon_sounds_default_off_and_round_trip() {
+        let d = SoundSettings::default();
+        assert_eq!(d.dungeons.mode, EventMode::None);
+        assert_eq!(d.dungeons.default_volume, 0.10);
+        assert!(d.dungeons.overrides.is_empty());
+
+        let parsed: SoundSettings = serde_json::from_str(r#"{ "volume": 0.5 }"#).unwrap();
+        assert_eq!(parsed.dungeons.mode, EventMode::None);
+
+        let mut s = SoundSettings::default();
+        s.dungeons.mode = EventMode::Selected;
+        s.dungeons.default_volume = 0.4;
+        s.dungeons.overrides.push(DungeonSoundOverride {
+            dungeon: "Woodland Labyrinth".into(),
+            volume: 0.8,
+            ping: true,
+            portal: false,
+        });
+        let back: SoundSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.dungeons.mode, EventMode::Selected);
+        assert_eq!(back.dungeons.default_volume, 0.4);
+        assert_eq!(back.dungeons.overrides.len(), 1);
+        assert_eq!(back.dungeons.overrides[0].dungeon, "Woodland Labyrinth");
+        assert!(back.dungeons.overrides[0].ping);
+        assert!(!back.dungeons.overrides[0].portal);
     }
 
     #[test]

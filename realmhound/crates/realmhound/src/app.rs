@@ -75,6 +75,8 @@ mod event_row {
     pub const TIER_W: f32 = 66.0;
     /// Width reserved for the `📂` custom-sound picker button.
     pub const PICKER_W: f32 = 30.0;
+    /// Width reserved for the Ping / Portal trigger toggles on dungeon rows.
+    pub const TRIGGERS_W: f32 = 132.0;
     /// Icon box size for the leading boss sprite.
     pub const ICON: f32 = 20.0;
     /// Upper bound for the auto-measured event-label column width.
@@ -753,6 +755,8 @@ pub struct RealmHoundApp {
     maintenance_ui_frames: u8,
     /// Last live-demand flag sent to the worker (`None` until the first frame).
     live_demand: Option<bool>,
+    /// Screenshot stitching and clipboard state for the Image Clip buttons.
+    image_clip: crate::image_clip::ImageClipController,
     /// Debug "App resolution" width input (pixels, as typed).
     debug_window_width: String,
     /// Debug "App resolution" height input (pixels, as typed).
@@ -976,6 +980,7 @@ enum SoundSubTab {
     General,
     LootBags,
     RealmBosses,
+    Dungeons,
     Enchantments,
 }
 
@@ -1327,6 +1332,7 @@ impl RealmHoundApp {
             capture_start_error: None,
             maintenance_ui_frames: 0,
             live_demand: None,
+            image_clip: crate::image_clip::ImageClipController::new(),
             // Honour the REALMHOUND_RECORD env var so the Debug toggle reflects
             // any recording already started at capture start.
             record_raw_packets: std::env::var("REALMHOUND_RECORD")
@@ -2449,6 +2455,7 @@ impl RealmHoundApp {
                                                 (SoundSubTab::General, "General"),
                                                 (SoundSubTab::LootBags, "Loot bags"),
                                                 (SoundSubTab::RealmBosses, "Realm Bosses"),
+                                                (SoundSubTab::Dungeons, "Dungeons"),
                                                 (SoundSubTab::Enchantments, "Enchantments"),
                                             ] {
                                                 let sub_selected = self.sound_sub_tab == sub;
@@ -5835,6 +5842,9 @@ impl RealmHoundApp {
                 settings_changed |=
                     self.render_realm_event_sounds(ui, shadcn, &mut current_settings);
             }
+            SoundSubTab::Dungeons => {
+                settings_changed |= self.render_dungeon_sounds(ui, shadcn, &mut current_settings);
+            }
             SoundSubTab::Enchantments => {
                 settings_changed |=
                     self.render_sound_enchantments(ui, shadcn, &mut current_settings);
@@ -5850,7 +5860,7 @@ impl RealmHoundApp {
         }
     }
 
-    /// General sound sub-tab: master volume and dungeon alerts.
+    /// General sound sub-tab: master volume, social/custom alerts, and key pops.
     fn render_sound_general(
         &mut self,
         ui: &mut egui::Ui,
@@ -6229,35 +6239,6 @@ impl RealmHoundApp {
                     );
                 }
             });
-        });
-
-        ui.add_space(12.0);
-
-        // Dungeon alerts section
-        let dangerous_mods_tip = format!(
-            "Plays a warning sound when entering a dungeon with a dangerous \
-             (red-outline) modifier:\n{}",
-            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
-        );
-        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon Alerts", |ui| {
-            egui::Grid::new("dungeon_alerts_grid")
-                .num_columns(5)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.dimitus_dungeon, "Dimitus mod")
-                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::DimitusAlert, current_settings);
-                    ui.end_row();
-
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.bad_mod_warning, "Dangerous mods")
-                        .hover_tip(dangerous_mods_tip.as_str())
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::BadModWarning, current_settings);
-                    ui.end_row();
-                });
         });
 
         ui.add_space(12.0);
@@ -6980,6 +6961,459 @@ impl RealmHoundApp {
                     icon_id,
                 });
             let state = self.event_pickers.entry(picker_id).or_default();
+            state.text.clear();
+            state.prev_text.clear();
+            state.popup_open = false;
+            state.selected = None;
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Render the Dungeons sub-tab: ping/portal notifications and dungeon mod alerts.
+    fn render_dungeon_sounds(
+        &mut self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        current: &mut realmhound_core::settings::SoundSettings,
+    ) -> bool {
+        use crate::sound::EventSound;
+        use realmhound_core::settings::EventMode;
+
+        ui.label(
+            RichText::new(
+                "Set up notification sounds for dungeons that other players ping in the chat \
+                 or dungeon portals that appear on screen around you.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+
+        let catalog = crate::dungeon_sound::catalog();
+        let label_w = Self::dungeon_label_col_width(ui, &catalog);
+        let mut changed = false;
+
+        shadcn.card(ui, "snd_dungeons", "Dungeon pings and portals", |ui| {
+            let section = &mut current.dungeons;
+
+            ui.horizontal(|ui| {
+                ui.label("Notifications:");
+                for (m, label, tip) in [
+                    (EventMode::None, "None", "No dungeon notification sounds."),
+                    (
+                        EventMode::All,
+                        "All",
+                        "Every eligible dungeon notifies using the default sound. Add dungeons \
+                         below to override their sound/volume or disable Ping/Portal per dungeon.",
+                    ),
+                    (
+                        EventMode::Selected,
+                        "Selected",
+                        "Only the dungeons you add below notify, using the enabled Ping/Portal \
+                         buttons for each one.",
+                    ),
+                ] {
+                    if ui
+                        .selectable_value(&mut section.mode, m, label)
+                        .on_hover_text(tip)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+
+            if section.mode == EventMode::None {
+                return;
+            }
+
+            ui.add_space(6.0);
+
+            let category_key = crate::dungeon_sound::DUNGEON_DEFAULT_KEY;
+            let has_category_custom = current.custom_sounds.contains_key(category_key);
+
+            shadcn.field_row(ui, |ui| {
+                ui.set_min_height(event_row::ROW_H);
+                fixed_cell(ui, label_w, event_row::ROW_H, |ui| {
+                    ui.label("Default volume:").on_hover_text(
+                        "Starting volume for dungeons you add next. Does not change dungeons \
+                         already in the list -- adjust those with their own sliders.",
+                    );
+                });
+                fixed_cell(ui, event_row::TRIGGERS_W, event_row::ROW_H, |_ui| {});
+                if shadcn
+                    .slider_value(ui, "dungeon_def_vol", &mut section.default_volume, 0.0, 1.0)
+                    .on_hover_cursor(egui::CursorIcon::Default)
+                    .changed()
+                {
+                    changed = true;
+                }
+                fixed_cell(ui, event_row::PCT_W, event_row::ROW_H, |ui| {
+                    ui.label(format!("{:.0}%", section.default_volume * 100.0));
+                });
+                fixed_cell(ui, event_row::PICKER_W, event_row::ROW_H, |ui| {
+                    if !has_category_custom {
+                        changed |= self.render_custom_sound_picker_tip(
+                            ui,
+                            category_key,
+                            &mut current.custom_sounds,
+                            &mut current.custom_sound_names,
+                            "Choose a custom sound file for the whole category",
+                        );
+                    }
+                });
+                if ui
+                    .small_button("🔊 Test")
+                    .hover_tip("Test default sound")
+                    .clicked()
+                {
+                    self.audio_tx.send(AudioCommand::PlayEvent {
+                        sound: EventSound::Adept,
+                        custom_key: category_key.to_string(),
+                        instance_id: None,
+                        volume: section.default_volume,
+                    });
+                }
+            });
+
+            if has_category_custom {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(22.0);
+                    ui.add_space(event_row::ICON + 6.0);
+                    changed |= self.render_custom_sound_reset(
+                        ui,
+                        category_key,
+                        &mut current.custom_sounds,
+                        &mut current.custom_sound_names,
+                    );
+                });
+            }
+
+            ui.add_space(8.0);
+
+            let hint = match section.mode {
+                EventMode::Selected => {
+                    "Choose the dungeons you want to hear notification sounds for:"
+                }
+                _ => "Customize a specific dungeon's sound, volume, or triggers:",
+            };
+            ui.label(RichText::new(hint).weak().small());
+
+            let default_volume = section.default_volume;
+            changed |= self.render_dungeon_picker(
+                ui,
+                shadcn,
+                &catalog,
+                default_volume,
+                &mut section.overrides,
+            );
+
+            if !section.overrides.is_empty() {
+                ui.add_space(6.0);
+                let mut remove: Option<usize> = None;
+                for (idx, ov) in section.overrides.iter_mut().enumerate() {
+                    let key = crate::dungeon_sound::override_key(&ov.dungeon);
+                    let has_custom = current.custom_sounds.contains_key(&key);
+                    let portal_id = catalog
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(&ov.dungeon))
+                        .and_then(|e| e.portal_id)
+                        .or_else(|| crate::dungeon_sound::portal_icon_id(&ov.dungeon));
+                    let mut trigger_changed = false;
+
+                    shadcn.field_row(ui, |ui| {
+                        ui.set_min_height(event_row::ROW_H);
+                        fixed_cell(ui, label_w, event_row::ROW_H, |ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(event_row::ICON, event_row::ICON),
+                                egui::Sense::hover(),
+                            );
+                            if let Some(pid) = portal_id {
+                                self.sprite_renderer.draw_sprite_in_rect(ui, pid, r);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&ov.dungeon).strong());
+                        });
+                        fixed_cell(ui, event_row::TRIGGERS_W, event_row::ROW_H, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                // `tgl` toggles its `&mut bool` on click but does
+                                // not mark the response as changed, so use
+                                // `clicked()` or the edit is lost on the next frame.
+                                trigger_changed |= shadcn
+                                    .tgl(ui, &mut ov.ping, "Ping")
+                                    .hover_tip(
+                                        "Play when another player pings this dungeon in chat.",
+                                    )
+                                    .clicked();
+                                trigger_changed |= shadcn
+                                    .tgl(ui, &mut ov.portal, "Portal")
+                                    .hover_tip(
+                                        "Play when this dungeon's portal appears in your field \
+                                         of view.",
+                                    )
+                                    .clicked();
+                            });
+                        });
+                        if shadcn
+                            .slider_value(
+                                ui,
+                                &format!("dungeon_vol_{}", ov.dungeon),
+                                &mut ov.volume,
+                                0.0,
+                                1.0,
+                            )
+                            .on_hover_cursor(egui::CursorIcon::Default)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        fixed_cell(ui, event_row::PCT_W, event_row::ROW_H, |ui| {
+                            ui.label(format!("{:.0}%", ov.volume * 100.0));
+                        });
+                        fixed_cell(ui, event_row::PICKER_W, event_row::ROW_H, |ui| {
+                            if !has_custom {
+                                changed |= self.render_custom_sound_picker(
+                                    ui,
+                                    &key,
+                                    &mut current.custom_sounds,
+                                    &mut current.custom_sound_names,
+                                );
+                            }
+                        });
+                        if ui.small_button("🔊 Test").hover_tip("Test").clicked() {
+                            self.audio_tx.send(AudioCommand::PlayEvent {
+                                sound: EventSound::Adept,
+                                custom_key: key.clone(),
+                                instance_id: None,
+                                volume: ov.volume,
+                            });
+                        }
+                        if ui.small_button("🗑").hover_tip("Remove").clicked() {
+                            remove = Some(idx);
+                        }
+                    });
+                    changed |= trigger_changed;
+
+                    if has_custom {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
+                            ui.add_space(event_row::ICON + 6.0);
+                            changed |= self.render_custom_sound_reset(
+                                ui,
+                                &key,
+                                &mut current.custom_sounds,
+                                &mut current.custom_sound_names,
+                            );
+                        });
+                    }
+                }
+
+                if let Some(idx) = remove {
+                    let ov = section.overrides.remove(idx);
+                    let key = crate::dungeon_sound::override_key(&ov.dungeon);
+                    if let Some(filename) = current.custom_sounds.remove(&key) {
+                        if let Some(dir) = custom_sounds_dir() {
+                            let _ = fs::remove_file(dir.join(filename));
+                        }
+                    }
+                    current.custom_sound_names.remove(&key);
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        let dangerous_mods_tip = format!(
+            "Plays a warning sound when entering a dungeon with a dangerous \
+             (red-outline) modifier:\n{}",
+            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
+        );
+        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon mods", |ui| {
+            egui::Grid::new("dungeon_alerts_grid")
+                .num_columns(5)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    changed |= shadcn
+                        .switch(ui, &mut current.dimitus_dungeon, "Dimitus mod")
+                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::DimitusAlert,
+                        current,
+                    );
+                    ui.end_row();
+
+                    changed |= shadcn
+                        .switch(ui, &mut current.bad_mod_warning, "Dangerous mods")
+                        .hover_tip(dangerous_mods_tip.as_str())
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::BadModWarning,
+                        current,
+                    );
+                    ui.end_row();
+                });
+        });
+
+        changed
+    }
+
+    fn dungeon_label_col_width(
+        ui: &egui::Ui,
+        catalog: &[crate::dungeon_sound::DungeonCatalogEntry],
+    ) -> f32 {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let measure = |text: &str| -> f32 {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        };
+        let mut max_w = measure("Default volume:");
+        for entry in catalog {
+            max_w = max_w.max(measure(entry.name));
+        }
+        let total = event_row::ICON + 6.0 + max_w * 1.06 + 12.0;
+        total.clamp(120.0, event_row::LABEL_MAX)
+    }
+
+    fn render_dungeon_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        catalog: &[crate::dungeon_sound::DungeonCatalogEntry],
+        default_volume: f32,
+        overrides: &mut Vec<realmhound_core::settings::DungeonSoundOverride>,
+    ) -> bool {
+        let mut changed = false;
+        let already: std::collections::HashSet<String> =
+            overrides.iter().map(|o| o.dungeon.to_lowercase()).collect();
+        let state = self.event_pickers.entry("dungeon").or_default();
+
+        if state.text != state.prev_text {
+            state.selected = None;
+            state.prev_text = state.text.clone();
+        }
+
+        let response = ui.horizontal(|ui| {
+            ui.label("Add dungeon:");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut state.text)
+                    .hint_text("Type or select a dungeon name…")
+                    .desired_width(220.0),
+            );
+            if !state.text.is_empty() && shadcn.btn(ui, "\u{00d7}").clicked() {
+                state.text.clear();
+                state.popup_open = false;
+                state.selected = None;
+            }
+            r
+        });
+        let response = response.inner;
+
+        let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if response.has_focus() {
+            state.popup_open = true;
+        }
+
+        let query = state.text.trim().to_lowercase();
+        let results: Vec<(String, Option<i32>)> = catalog
+            .iter()
+            .filter(|entry| !already.contains(&entry.name.to_lowercase()))
+            .filter(|entry| query.is_empty() || entry.name.to_lowercase().contains(&query))
+            .map(|entry| (entry.name.to_string(), entry.portal_id))
+            .collect();
+        let total = results.len();
+        let mut chosen: Option<String> = None;
+
+        if enter_pressed && state.popup_open && total > 0 {
+            let idx = state.selected.unwrap_or(0).min(total - 1);
+            chosen = results.get(idx).map(|(name, _)| name.clone());
+        }
+
+        if state.popup_open && response.has_focus() && total > 0 {
+            let key_down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+            let key_up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+            let key_escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if key_escape {
+                state.popup_open = false;
+                state.selected = None;
+            } else if key_down {
+                state.selected = Some(match state.selected {
+                    None => 0,
+                    Some(i) => (i + 1).min(total - 1),
+                });
+            } else if key_up {
+                state.selected = match state.selected {
+                    None => None,
+                    Some(0) => None,
+                    Some(i) => Some(i - 1),
+                };
+            }
+        }
+
+        if state.popup_open && total > 0 {
+            let selected = state.selected;
+            let popup_id = ui.make_persistent_id("dungeon_popup");
+            let popup_pos = response.rect.left_bottom() + egui::vec2(0.0, 2.0);
+            let area = egui::Area::new(popup_id)
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Tooltip)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(240.0);
+                        ui.set_max_height(320.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (row, (name, portal_id)) in results.iter().enumerate() {
+                                    let is_selected = selected == Some(row);
+                                    ui.horizontal(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(pid) = portal_id {
+                                            self.sprite_renderer
+                                                .draw_sprite_in_rect(ui, *pid, rect);
+                                        }
+                                        let resp =
+                                            ui.add(egui::Button::new(name).selected(is_selected));
+                                        if is_selected {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                        if resp.clicked() {
+                                            chosen = Some(name.clone());
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                });
+            ui.ctx().move_to_top(area.response.layer_id);
+
+            if ui.input(|i| i.pointer.any_click()) && !response.has_focus() && chosen.is_none() {
+                let state = self.event_pickers.entry("dungeon").or_default();
+                state.popup_open = false;
+                state.selected = None;
+            }
+        }
+
+        if let Some(name) = chosen {
+            overrides.push(realmhound_core::settings::DungeonSoundOverride {
+                dungeon: name,
+                volume: default_volume,
+                ping: true,
+                portal: true,
+            });
+            let state = self.event_pickers.entry("dungeon").or_default();
             state.text.clear();
             state.prev_text.clear();
             state.popup_open = false;
@@ -10778,6 +11212,10 @@ impl RealmHoundApp {
             .update_owned_unlocks_with_gen(&self.account_data, unlocks_gen);
 
         let api_refresh_allowed = self.client_relaunched_today();
+        let clip_state = self.image_clip.frame_state();
+        if clip_state.is_some() {
+            crate::image_clip::block_pointer_hover(ui.ctx());
+        }
         let mut ctx = PanelContext {
             sprite_renderer: &mut self.sprite_renderer,
             access_token: &self.captured_access_token,
@@ -10794,6 +11232,8 @@ impl RealmHoundApp {
             mission_view: &self.mission_view,
             live_char_id: self.live_char_id,
             api_refresh_allowed,
+            image_clip: &mut self.image_clip,
+            clip: clip_state,
         };
 
         // Detect tab activation/leave so panels can reset transient state or
@@ -10848,6 +11288,17 @@ impl RealmHoundApp {
                 ActiveTab::Missions => self.missions_panel.show(ui, &mut ctx),
             }
         };
+
+        let clip_report = ctx.clip.take().map(|clip| clip.report);
+        drop(ctx);
+        if let Some(report) = clip_report {
+            self.image_clip.record_report(report);
+        }
+        if let Some(target) = self.image_clip.take_request() {
+            if !self.image_clip.is_capturing() {
+                self.image_clip.start(ui.ctx(), target);
+            }
+        }
 
         // Persist treasury sort settings when they change
         if self.treasury_panel.take_sort_settings_dirty() {
@@ -11203,6 +11654,7 @@ impl RealmHoundApp {
 
 impl eframe::App for RealmHoundApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.image_clip.poll(ctx);
         match self.maintenance_ui_frames {
             0 => {
                 self.maintenance_ui_frames = 1;
@@ -11358,6 +11810,8 @@ impl eframe::App for RealmHoundApp {
                 self.worker
                     .send_control(ControlMsg::SetWatchlist(watchlist));
             }
+
+            self.image_clip.render_status(ctx);
         }
 
         // A minimized window never paints, so stop the worker waking it, unless

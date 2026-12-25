@@ -23,7 +23,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
 
 #[cfg(feature = "profiling")]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -490,16 +489,6 @@ struct LinearOverlayCache {
     enchant_smooth_failed: [bool; 4],
 }
 
-/// Idle timeout before CPU-only `characters_masks.png` (atlas 3) is evicted
-/// from `atlas_images`.
-const MASK_IDLE_EVICT: Duration = Duration::from_secs(15);
-
-/// Idle timeout before primary CPU atlases (`characters`, `mapObjects`,
-/// `groundTiles`) are evicted from `atlas_images` to reclaim ~256 MiB RSS.
-/// Already-baked GPU sprites remain resident in `outlined_atlas` / `raw_atlas`;
-/// any newly encountered sprite triggers an async background reload.
-const PRIMARY_ATLAS_IDLE_EVICT: Duration = Duration::from_secs(60);
-
 /// Default 512x512 GPU page cap per resettable per-player character atlas pool
 /// (2 pages = 2 MiB VRAM). If a single visible frame requires more pages, the
 /// cap adapts up to [`MAX_CHAR_ATLAS_PAGES_HARD`] so active views never thrash.
@@ -516,10 +505,8 @@ pub struct SpriteRenderer {
     linear_overlay_atlas: RefCell<LinearOverlayCache>,
     /// Atlas dimensions
     atlas_dimensions: HashMap<u8, (u32, u32)>,
-    /// Atlas images (CPU-side source sheets; all idle-evicted after timeout)
+    /// Atlas images (CPU-side source sheets; kept resident once loaded)
     atlas_images: HashMap<u8, DynamicImage>,
-    /// Last access timestamp per CPU atlas ID (for generalized idle eviction).
-    atlas_last_used: RefCell<HashMap<u8, Instant>>,
     /// In-flight on-demand background reloads keyed by atlas ID.
     atlas_reload_rx: RefCell<HashMap<u8, mpsc::Receiver<LoadedAtlasData>>>,
     /// Atlas IDs whose on-demand reload failed/missing, preventing retry loops.
@@ -649,7 +636,6 @@ impl SpriteRenderer {
             }),
             atlas_dimensions: HashMap::new(),
             atlas_images: HashMap::new(),
-            atlas_last_used: RefCell::new(HashMap::new()),
             atlas_reload_rx: RefCell::new(HashMap::new()),
             atlas_reload_failed: RefCell::new(HashSet::new()),
             load_state: AtlasLoadState::NotStarted,
@@ -986,19 +972,9 @@ impl SpriteRenderer {
         }
     }
 
-    fn idle_evict_timeout(atlas_id: u8) -> Duration {
-        if atlas_id == 3 {
-            MASK_IDLE_EVICT
-        } else {
-            PRIMARY_ATLAS_IDLE_EVICT
-        }
-    }
-
-    /// Poll for loaded atlas data, handle lazy/on-demand reloads, enforce
-    /// frame-boundary VRAM caps on per-player character atlas pools, and evict
-    /// idle CPU-side atlases (`characters_masks` after 15s, primary atlases
-    /// after 60s).
-    pub fn poll_atlas_loading(&mut self, ctx: &egui::Context) -> bool {
+    /// Poll for loaded atlas data, handle lazy/on-demand reloads, and enforce
+    /// frame-boundary VRAM caps on per-player character atlas pools.
+    pub fn poll_atlas_loading(&mut self, _ctx: &egui::Context) -> bool {
         self.frame_seq = self.frame_seq.wrapping_add(1);
 
         // Enforce frame-boundary VRAM caps on resettable per-player character
@@ -1073,51 +1049,6 @@ impl SpriteRenderer {
             self.atlas_dimensions
                 .insert(data.atlas_id, (data.width, data.height));
             self.atlas_images.insert(data.atlas_id, data.image);
-            self.atlas_last_used
-                .borrow_mut()
-                .insert(data.atlas_id, Instant::now());
-        }
-
-        // Evict idle CPU-side atlas images once past their timeout.
-        if self.atlas_rx.is_none()
-            && self.load_state != AtlasLoadState::NotStarted
-            && !self.atlas_images.is_empty()
-        {
-            let mut to_evict: Vec<u8> = Vec::new();
-            let mut next_wakeup: Option<Duration> = None;
-            {
-                let last_used = self.atlas_last_used.borrow();
-                for &atlas_id in self.atlas_images.keys() {
-                    if let Some(&ts) = last_used.get(&atlas_id) {
-                        let timeout = Self::idle_evict_timeout(atlas_id);
-                        let elapsed = ts.elapsed();
-                        if elapsed >= timeout {
-                            to_evict.push(atlas_id);
-                        } else {
-                            let rem = timeout - elapsed;
-                            next_wakeup = Some(match next_wakeup {
-                                Some(cur) => cur.min(rem),
-                                None => rem,
-                            });
-                        }
-                    }
-                }
-            }
-            if !to_evict.is_empty() {
-                let mut last_used = self.atlas_last_used.borrow_mut();
-                for atlas_id in to_evict {
-                    self.atlas_images.remove(&atlas_id);
-                    last_used.remove(&atlas_id);
-                    tracing::debug!(
-                        "[ASSETS] Evicted idle CPU atlas {} ({:?}) from RAM",
-                        atlas_id,
-                        Self::atlas_name_for_id(atlas_id)
-                    );
-                }
-            }
-            if let Some(rem) = next_wakeup {
-                ctx.request_repaint_after(rem);
-            }
         }
 
         if self.load_state == AtlasLoadState::Ready {
@@ -1138,9 +1069,6 @@ impl SpriteRenderer {
                     Ok(data) => {
                         self.atlas_dimensions
                             .insert(data.atlas_id, (data.width, data.height));
-                        self.atlas_last_used
-                            .borrow_mut()
-                            .insert(data.atlas_id, Instant::now());
                         self.atlas_images.insert(data.atlas_id, data.image);
                         self.atlases_pending = self.atlases_pending.saturating_sub(1);
                     }
@@ -1186,7 +1114,6 @@ impl SpriteRenderer {
     #[cfg(test)]
     pub(crate) fn evict_all_cpu_atlases_for_bench(&mut self) {
         self.atlas_images.clear();
-        self.atlas_last_used.borrow_mut().clear();
     }
 
     /// Get the display name for an item ID.
@@ -1350,26 +1277,17 @@ impl SpriteRenderer {
         Some(rx)
     }
 
-    /// Borrow a resident CPU atlas image and refresh its idle-eviction timer.
-    /// Centralizes all CPU-sheet reads so active baking always updates
-    /// `atlas_last_used` and cannot race with idle eviction.
+    /// Borrow a resident CPU atlas image.
     #[inline]
     fn get_atlas_image(&self, atlas_id: u8) -> Option<&DynamicImage> {
-        let img = self.atlas_images.get(&atlas_id)?;
-        self.atlas_last_used
-            .borrow_mut()
-            .insert(atlas_id, Instant::now());
-        Some(img)
+        self.atlas_images.get(&atlas_id)
     }
 
-    /// Touch `atlas_id`'s idle timestamp if resident, or trigger a one-shot
-    /// background reload if `load_state == Ready` and it was evicted / not yet
-    /// lazily loaded. Returns `true` iff `atlas_id` is currently resident.
+    /// Return `true` if `atlas_id` is currently resident, or trigger a one-shot
+    /// background load if `load_state == Ready` and it has not been lazily
+    /// loaded yet.
     fn touch_or_request_atlas(&self, ctx: &egui::Context, atlas_id: u8) -> bool {
         if self.atlas_images.contains_key(&atlas_id) {
-            self.atlas_last_used
-                .borrow_mut()
-                .insert(atlas_id, Instant::now());
             return true;
         }
         if self.load_state == AtlasLoadState::Ready
@@ -2612,12 +2530,7 @@ impl SpriteRenderer {
         }
         let full = (x, y, width, height);
         let atlas = match self.get_atlas_image(atlas_id) {
-            Some(a) => {
-                self.atlas_last_used
-                    .borrow_mut()
-                    .insert(atlas_id, Instant::now());
-                a
-            }
+            Some(a) => a,
             None => return None,
         };
         let Some((_, _, checked_width, checked_height)) =
@@ -3337,9 +3250,6 @@ impl SpriteRenderer {
         }
 
         let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
-        self.atlas_last_used
-            .borrow_mut()
-            .insert(sprite_data.atlas_id, Instant::now());
 
         Self::crop_atlas_region(
             sprite_data.atlas_id,
@@ -6700,25 +6610,6 @@ mod tests {
     }
 
     #[test]
-    fn evict_idle_mask_atlas_frees_atlas_3() {
-        let Some(expired) = Instant::now().checked_sub(MASK_IDLE_EVICT + Duration::from_secs(1))
-        else {
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut renderer = SpriteRenderer::new();
-        renderer.load_state = AtlasLoadState::Ready;
-        renderer
-            .atlas_images
-            .insert(3, DynamicImage::new_rgba8(8, 8));
-        renderer.atlas_last_used.borrow_mut().insert(3, expired);
-
-        assert!(renderer.poll_atlas_loading(&ctx));
-        assert!(!renderer.atlas_images.contains_key(&3));
-        assert!(!renderer.atlas_last_used.borrow().contains_key(&3));
-    }
-
-    #[test]
     fn dynamic_atlas_extrude_clamps_border_and_insets_uv() {
         let ctx = egui::Context::default();
         let mut atlas = DynamicAtlas::new_extruded("test_ext", TextureOptions::LINEAR, 64);
@@ -6805,27 +6696,6 @@ mod tests {
             assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
             assert_eq!(renderer.outlined_dir_cache.len(), 5);
         }
-    }
-
-    #[test]
-    fn get_atlas_image_refreshes_eviction_timer() {
-        let Some(expired) =
-            Instant::now().checked_sub(PRIMARY_ATLAS_IDLE_EVICT + Duration::from_secs(1))
-        else {
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut renderer = SpriteRenderer::new();
-        renderer.load_state = AtlasLoadState::Ready;
-        renderer
-            .atlas_images
-            .insert(2, DynamicImage::new_rgba8(8, 8));
-        renderer.atlas_last_used.borrow_mut().insert(2, expired);
-
-        // Reading through `get_atlas_image` must refresh the timer.
-        assert!(renderer.get_atlas_image(2).is_some());
-        assert!(renderer.poll_atlas_loading(&ctx));
-        assert!(renderer.atlas_images.contains_key(&2));
     }
 
     #[test]

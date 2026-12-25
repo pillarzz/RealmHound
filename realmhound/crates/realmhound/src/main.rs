@@ -31,7 +31,9 @@ mod clipboard;
 mod discovery;
 #[cfg(target_os = "macos")]
 mod dock_icon;
+mod dungeon_sound;
 mod enchant_sound;
+mod image_clip;
 mod memo;
 mod modals;
 mod overlay;

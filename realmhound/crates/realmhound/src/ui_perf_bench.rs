@@ -296,6 +296,7 @@ fn ui_perf_benchmark() {
             let mut show_ms = 0.0;
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -312,6 +313,8 @@ fn ui_perf_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let s0 = Instant::now();
                     let _ = feed.show(ui, &mut pctx);
@@ -354,6 +357,7 @@ fn ui_perf_benchmark() {
         for _ in 0..3 {
             let out = ctx2.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -370,6 +374,8 @@ fn ui_perf_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let _ = feed_unlock.show(ui, &mut pctx);
                 });
@@ -682,6 +688,7 @@ fn issue_145_benchmark() {
             let mut show_ms = 0.0;
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &bench_token,
@@ -698,6 +705,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let t0 = Instant::now();
                     let _ = panel.show(ui, &mut pctx);
@@ -737,6 +746,7 @@ fn issue_145_benchmark() {
             let mut show_ms = 0.0;
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &bench_token,
@@ -753,6 +763,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let t0 = Instant::now();
                     let _ = panel.show(ui, &mut pctx);
@@ -790,6 +802,7 @@ fn issue_145_benchmark() {
             let mut show_ms = 0.0;
             let _ = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -806,6 +819,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let t0 = Instant::now();
                     let _ = panel.show(ui, &mut pctx);
@@ -841,6 +856,7 @@ fn issue_145_benchmark() {
             let mut show_ms = 0.0;
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -857,6 +873,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let t0 = Instant::now();
                     let _ = panel.show(ui, &mut pctx);
@@ -929,6 +947,7 @@ fn issue_145_benchmark() {
             let mut show_ms = 0.0;
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -945,6 +964,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let t0 = Instant::now();
                     let _ = panel.show(ui, &mut pctx);
@@ -1032,6 +1053,7 @@ fn issue_145_benchmark() {
         for _ in 0..5 {
             let out = ctx.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -1048,6 +1070,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let _ = quest_panel.show(ui, &mut pctx);
                 });
@@ -1068,6 +1092,7 @@ fn issue_145_benchmark() {
         for _ in 0..5 {
             let out = ctx2.run(make_raw_input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut image_clip = crate::image_clip::ImageClipController::default();
                     let mut pctx = PanelContext {
                         sprite_renderer: &mut sprites,
                         access_token: &None,
@@ -1084,6 +1109,8 @@ fn issue_145_benchmark() {
                         mission_view: &mission_view,
                         live_char_id: Some(1),
                         api_refresh_allowed: false,
+                        image_clip: &mut image_clip,
+                        clip: None,
                     };
                     let _ = loot_panel.show(ui, &mut pctx);
                 });

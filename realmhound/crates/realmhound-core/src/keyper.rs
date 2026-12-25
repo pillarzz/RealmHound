@@ -36,16 +36,24 @@ pub fn is_keyper_tower(object_type: i32) -> bool {
     KEYPER_TOWER_IDS.contains(&object_type)
 }
 
-/// Classify a chat taunt from `#The Keyper` into a Keyper-event cue.
+/// Classify a chat taunt from `#The Keyper` (or one of its event reskins) into
+/// a Keyper-event cue.
 ///
-/// `name` is the raw sender name (e.g. `"#The Keyper"`); `text` is the message.
-/// Matching is done on lowercase substrings so straight vs. curly apostrophes
-/// and trailing metadata don't matter. Returns `None` for non-Keyper senders
-/// and for the Keyper's ordinary in-fight banter.
+/// `name` is the raw sender name (e.g. `"#The Keyper"` or `"#The Skeyper"`);
+/// `text` is the message. Matching is done on lowercase substrings so straight
+/// vs. curly apostrophes and trailing metadata don't matter. Returns `None`
+/// for non-Keyper senders and for the Keyper's ordinary in-fight banter.
 pub fn classify_keyper_taunt(name: &str, text: &str) -> Option<KeyperCue> {
-    if !name
+    let name = name
+        .split(',')
+        .next()
+        .unwrap_or(name)
+        .trim()
         .trim_start_matches('#')
-        .eq_ignore_ascii_case("The Keyper")
+        .trim();
+    if !KEYPER_SENDER_NAMES
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
     {
         return None;
     }
@@ -62,6 +70,15 @@ pub fn classify_keyper_taunt(name: &str, text: &str) -> Option<KeyperCue> {
     }
     None
 }
+
+/// Sender names used by The Keyper and its seasonal event reskins.
+const KEYPER_SENDER_NAMES: &[&str] = &[
+    "The Keyper",
+    "The Skeyper",
+    "Keyper of the Arena",
+    "The Festival Overseer",
+    "The Sweeper",
+];
 
 #[cfg(test)]
 mod tests {
@@ -80,6 +97,14 @@ mod tests {
             classify_keyper_taunt("#The Keyper", "Wha- Again? REALLY?!"),
             Some(KeyperCue::KeyperSpawned)
         );
+        // Winter/event reskin sender still announces the same encounter.
+        assert_eq!(
+            classify_keyper_taunt(
+                "#The Skeyper",
+                "Hands off those crystals! I need them to scrounge up more keys!"
+            ),
+            Some(KeyperCue::KeyperSpawned)
+        );
     }
 
     #[test]
@@ -87,6 +112,13 @@ mod tests {
         assert_eq!(
             classify_keyper_taunt(
                 "#The Keyper",
+                "Ah, there we go! Let\u{2019}s see those lowlifes try to take down my crystals this time!"
+            ),
+            Some(KeyperCue::TowersAppeared)
+        );
+        assert_eq!(
+            classify_keyper_taunt(
+                "#The Skeyper",
                 "Ah, there we go! Let\u{2019}s see those lowlifes try to take down my crystals this time!"
             ),
             Some(KeyperCue::TowersAppeared)

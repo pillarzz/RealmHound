@@ -48,6 +48,12 @@ const CARD_HEIGHT: f32 = 52.0;
 /// excluded since guard damage is only tracked on the main O3 body.
 const O3_BOSS_TYPE: i32 = 45363;
 
+/// Share of the party's total guarded damage dealt by one player.
+fn guarded_damage_share(guarded: Option<i64>, total: Option<i64>) -> Option<f64> {
+    let (guarded, total) = (guarded?, total?);
+    (total > 0).then(|| guarded as f64 / total as f64 * 100.0)
+}
+
 /// Boss HP bar fill for a remaining-HP fraction: green, then orange below half,
 /// then red below a quarter. `None` once empty, leaving the grey track bare.
 pub(crate) fn boss_hp_fill_color(frac: f32) -> Option<Color32> {
@@ -948,6 +954,8 @@ pub struct CombatHistoryPanel {
     show_damage_taken: bool,
     /// Show the Damage blocked column in the detail table.
     show_damage_blocked: bool,
+    /// Show the guarded-damage share column for O3 cards. Off by default.
+    show_guarded_pct: bool,
     /// Whether the Team Overview table shows the "Hits taken" column. Off by
     /// default: it is a per-player survivability detail, not a headline figure.
     show_hits_taken: bool,
@@ -1033,6 +1041,7 @@ impl Default for CombatHistoryPanel {
             show_hits: true,
             show_damage_taken: true,
             show_damage_blocked: true,
+            show_guarded_pct: false,
             show_hits_taken: false,
             show_performance: false,
             detail_scroll_offset: 0.0,
@@ -3204,6 +3213,14 @@ impl CombatHistoryPanel {
         }
 
         let shadcn = ctx.shadcn;
+        let clip_mode = matches!(
+            ctx.clip.as_ref().map(|clip| &clip.target),
+            Some(crate::image_clip::ClipTarget::CombatSingle { fight_id: id }) if *id == fight_id
+        );
+        let is_o3 = self
+            .detail
+            .as_ref()
+            .is_some_and(|fight| fight.boss_object_type == O3_BOSS_TYPE);
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -3230,6 +3247,17 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
+                if is_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
+                if !clip_mode {
+                    ui.separator();
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::CombatSingle { fight_id },
+                        ctx.image_clip,
+                    );
+                }
             });
         });
         if go_back {
@@ -3263,12 +3291,26 @@ impl CombatHistoryPanel {
         if let Some(delta) = page_scroll_delta(ui) {
             self.detail_scroll_delta = Some(delta);
         }
-        let mut area = ScrollArea::vertical()
-            .id_salt("combat_history_fight_detail")
-            .auto_shrink([false, false]);
-        if let Some(delta) = self.detail_scroll_delta.take() {
-            area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+        let clip_offset = ctx.clip.as_ref().map(|clip| clip.offset.y).unwrap_or(0.0);
+        let mut area = if clip_mode {
+            ScrollArea::vertical()
+                .id_salt("image_clip_combat_scroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip_offset)
+        } else {
+            ScrollArea::vertical()
+                .id_salt("combat_history_fight_detail")
+                .auto_shrink([false, false])
+        };
+        if !clip_mode {
+            if let Some(delta) = self.detail_scroll_delta.take() {
+                area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+            }
         }
+        let mut clip_content_width: Option<f32> = None;
         let scroll_out = area.show(ui, |ui| {
             // --- Header: stylized boss HP bar + meta ---
             let portal_map = get_dungeon_portal_map();
@@ -3420,10 +3462,11 @@ impl CombatHistoryPanel {
                     self.render_my_performance(ui, ctx, &fight, width);
                 });
                 paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+                clip_content_width = Some(card.response.rect.width());
                 return;
             }
 
-            let loot_x = self.render_participant_table(
+            let (loot_x, table_width) = self.render_participant_table(
                 ui,
                 ctx,
                 &fight.participants,
@@ -3432,9 +3475,20 @@ impl CombatHistoryPanel {
                 fight.boss_object_type == O3_BOSS_TYPE,
                 &mut player_click,
             );
+            clip_content_width = Some(table_width);
             self.render_boss_loot(ui, ctx, &FightSelection::Single(fight_id), None, loot_x);
         });
-        self.detail_scroll_offset = scroll_out.state.offset.y;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
+        } else {
+            self.detail_scroll_offset = scroll_out.state.offset.y;
+        }
         if let Some((name, icon, tex1, tex2)) = player_click {
             self.apply_player_click(name, icon, tex1, tex2);
         }
@@ -4362,6 +4416,9 @@ impl CombatHistoryPanel {
         enc: &EncounterRecord,
         phase: &FightRecord,
         anchor_id: Option<i64>,
+        run_id: &str,
+        clip_mode: bool,
+        clip_content_width: &mut Option<f32>,
     ) {
         let phase_name = match phase.aux_member_count {
             Some(count) if count > 0 => format!("{} x{count}", phase.boss_name),
@@ -4379,10 +4436,20 @@ impl CombatHistoryPanel {
         } else {
             ("Escaped", Color32::GRAY)
         };
-        let expanded = self.expanded_phases.contains(&phase.id);
+        let expanded = clip_mode || self.expanded_phases.contains(&phase.id);
         let arrow = if expanded { "▼" } else { "▶" };
         let header = format!("{arrow}  {phase_name}   {phase_stats}");
         ui.horizontal(|ui| {
+            if !clip_mode {
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::CombatEncounterPhase {
+                        run_id: run_id.to_string(),
+                        phase_id: phase.id,
+                    },
+                    ctx.image_clip,
+                );
+            }
             if phase.boss_object_type != 0 {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -4446,6 +4513,7 @@ impl CombatHistoryPanel {
                 self.render_my_performance(ui, ctx, phase, width);
             });
             paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+            *clip_content_width = Some(card.response.rect.width());
         }
         ui.add_space(6.0);
     }
@@ -4808,6 +4876,7 @@ impl CombatHistoryPanel {
         const DARK_YELLOW: Color32 = Color32::from_rgb(0xab, 0x83, 0x00);
         const DARK_BG: Color32 = Color32::from_rgb(0x0b, 0x0a, 0x10);
 
+        const LEFT_PAD: f32 = 1.0;
         const PORTAL: f32 = 40.0;
         const GAP: f32 = 10.0;
         const BAR_WIDTH: f32 = 360.0;
@@ -4818,22 +4887,25 @@ impl CombatHistoryPanel {
 
         // The diamond overhangs the bar's right end, so reserve half of it.
         let bar_inset = PORTAL + GAP;
-        let total_w = bar_inset + BAR_WIDTH + DIAMOND * 0.5;
+        let total_w = LEFT_PAD + bar_inset + BAR_WIDTH + DIAMOND * 0.5;
         let row_h = DIAMOND;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
         let painter = ui.painter().clone();
+        let content_left = rect.left() + LEFT_PAD;
 
-        // Location portal on the far left, vertically centered.
+        // Location portal on the far left, vertically centered. The baked 1px
+        // outline extends 1px past the 40x40 sprite rect, so keep it inside the
+        // allocated rect; clip captures crop at the scroll viewport's left edge.
         if portal_id != 0 {
             let p_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + PORTAL * 0.5, rect.center().y),
+                egui::pos2(content_left + PORTAL * 0.5, rect.center().y),
                 egui::vec2(PORTAL, PORTAL),
             );
             sprite_renderer.draw_outlined_sprite_in_rect(ui, portal_id, p_rect);
         }
 
         // Fixed-width bar, vertically centered in the row.
-        let bar_left = rect.left() + bar_inset;
+        let bar_left = content_left + bar_inset;
         let bar_rect = egui::Rect::from_min_size(
             egui::pos2(bar_left, rect.center().y - BAR_HEIGHT * 0.5),
             egui::vec2(BAR_WIDTH, BAR_HEIGHT),
@@ -4923,7 +4995,7 @@ impl CombatHistoryPanel {
              scaling); once real damage lands the pool is frozen."
         });
 
-        bar_inset
+        LEFT_PAD + bar_inset
     }
 
     /// Render the participant DPS table for a set of rows.
@@ -4937,7 +5009,7 @@ impl CombatHistoryPanel {
         local_escaped: bool,
         show_guarded: bool,
         player_click: &mut Option<(String, i32, u32, u32)>,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let attributed: i64 = participants.iter().map(|p| p.damage).sum();
         // Shares are taken against the damage we tracked, never against boss HP.
         // Boss HP is not a reliable damage denominator: it rescales with the
@@ -4996,11 +5068,15 @@ impl CombatHistoryPanel {
         // Denominator for the "%" column: the tracked total, always.
         let pct_base = attributed;
         let denom = pct_base.max(1);
+        let show_guarded_pct = show_guarded && self.show_guarded_pct;
 
         let mut col1_x: f32 = ui.min_rect().left();
+        let table_left = ui.available_rect_before_wrap().left();
+        let mut measured_right = table_left;
         egui::Grid::new(salt)
             .num_columns(
                 8 + show_guarded as usize
+                    + show_guarded_pct as usize
                     + self.show_damage_blocked as usize
                     + self.show_hits_taken as usize,
             )
@@ -5057,6 +5133,13 @@ impl CombatHistoryPanel {
                              counter. It is also included in \
                              Raw DMG. \"-\" means the fight predates this tracking.",
                     );
+                }
+                if show_guarded_pct {
+                    ui.label(RichText::new("% of guarded dmg").strong())
+                        .hover_tip(
+                            "This player's share of the party's total guarded damage. \
+                             \"-\" means the fight predates guarded-damage tracking.",
+                        );
                 }
                 ui.label(RichText::new("Gear").strong()).hover_tip(
                     "Only shows the items that contributed the most to the \
@@ -5330,6 +5413,26 @@ impl CombatHistoryPanel {
                             }
                         }
                     }
+                    if show_guarded_pct {
+                        if let Some(pct) = guarded_damage_share(p.guarded_damage, total_guarded) {
+                            track(
+                                ui.label(dimmed(format!("{:.1}%", pct)))
+                                    .hover_tip(
+                                        "Share of the party's total guarded damage \
+                                         dealt by this player.",
+                                    )
+                                    .rect,
+                                &mut row_rect,
+                            );
+                        } else {
+                            track(
+                                ui.label(RichText::new("-").color(Color32::GRAY))
+                                    .hover_tip("This fight predates guarded-damage tracking.")
+                                    .rect,
+                                &mut row_rect,
+                            );
+                        }
+                    }
 
                     // Bare gear icons (no slot frame) with rarity gems +
                     // item/enchant hover. Suppress the "Owned rarity" tooltip
@@ -5452,12 +5555,21 @@ impl CombatHistoryPanel {
                             }
                         }
                     }
+                    if show_guarded_pct {
+                        if let Some(pct) = guarded_damage_share(total_guarded, total_guarded) {
+                            ui.label(RichText::new(format!("{:.1}%", pct)).strong());
+                        } else {
+                            ui.label(RichText::new("-").strong().color(Color32::GRAY));
+                        }
+                    }
                     ui.label("");
                     ui.label("");
                     ui.end_row();
                 }
+                measured_right = table_right;
             });
-        col1_x
+        let table_width = (measured_right - table_left + 4.0).max(1.0);
+        (col1_x, table_width)
     }
 
     /// Render a grouped multi-phase encounter: aggregated roster + Phases.
@@ -5493,6 +5605,19 @@ impl CombatHistoryPanel {
         }
 
         let shadcn = ctx.shadcn;
+        let clip_phase_id = match ctx.clip.as_ref().map(|clip| &clip.target) {
+            Some(crate::image_clip::ClipTarget::CombatEncounterPhase {
+                run_id: clip_run,
+                phase_id,
+            }) if clip_run == run_id => Some(*phase_id),
+            _ => None,
+        };
+        let clip_mode = clip_phase_id.is_some();
+        let has_o3 = self.encounter.as_ref().is_some_and(|enc| {
+            enc.phases
+                .iter()
+                .any(|phase| phase.boss_object_type == O3_BOSS_TYPE)
+        });
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -5519,6 +5644,9 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
+                if has_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
             });
         });
         if go_back {
@@ -5598,6 +5726,17 @@ impl CombatHistoryPanel {
                 .then(b.started_at.cmp(&a.started_at))
                 .then(b.ended_at.cmp(&a.ended_at))
         });
+        let clip_phases: Vec<&FightRecord>;
+        let phases_to_show: &[&FightRecord] = if let Some(phase_id) = clip_phase_id {
+            clip_phases = visible_phases
+                .iter()
+                .copied()
+                .filter(|phase| phase.id == phase_id)
+                .collect();
+            &clip_phases
+        } else {
+            &visible_phases
+        };
 
         // Anchor sprite for the header icon: the main boss above.
         let icon_type = enc
@@ -5630,17 +5769,31 @@ impl CombatHistoryPanel {
             .map(|e| (e.anchor_type, e.display_name.to_string()))
             .unwrap_or((icon_type, header_title));
 
-        let mut area = ScrollArea::vertical()
-            .id_salt("combat_history_run_detail")
-            .auto_shrink([false, false]);
-        if let Some(delta) = self.detail_scroll_delta.take() {
-            area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+        let clip_offset = ctx.clip.as_ref().map(|clip| clip.offset.y).unwrap_or(0.0);
+        let mut area = if clip_mode {
+            ScrollArea::vertical()
+                .id_salt("image_clip_combat_scroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip_offset)
+        } else {
+            ScrollArea::vertical()
+                .id_salt("combat_history_run_detail")
+                .auto_shrink([false, false])
+        };
+        if !clip_mode {
+            if let Some(delta) = self.detail_scroll_delta.take() {
+                area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+            }
         }
 
         // The sub-tab row stays above the scrolling card, the same as a single fight.
         let local = enc.roster.iter().find(|p| p.is_local);
         self.render_performance_subtabs(ui, ctx, local);
 
+        let mut clip_content_width: Option<f32> = None;
         let scroll_out = area.show(ui, |ui| {
             // --- Header: stylized boss HP bar + meta ---
             let portal_map = get_dungeon_portal_map();
@@ -5894,12 +6047,21 @@ impl CombatHistoryPanel {
                 // rows use. A run-wide aggregate mixed the phases into a total
                 // that reconciled with no single roster row.
                 let mut shown = false;
-                for phase in &visible_phases {
-                    if !phase.participants.iter().any(|p| p.is_local) {
+                for phase in phases_to_show {
+                    if !clip_mode && !phase.participants.iter().any(|p| p.is_local) {
                         continue;
                     }
                     shown = true;
-                    self.render_boss_performance(ui, ctx, &enc, phase, anchor_id);
+                    self.render_boss_performance(
+                        ui,
+                        ctx,
+                        &enc,
+                        phase,
+                        anchor_id,
+                        run_id,
+                        clip_mode,
+                        &mut clip_content_width,
+                    );
                 }
                 if !shown {
                     // A phase can be hidden from the roster list while the run
@@ -5914,6 +6076,7 @@ impl CombatHistoryPanel {
                             self.render_my_performance(ui, ctx, &aggregate, width);
                         });
                         paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+                        clip_content_width = Some(card.response.rect.width());
                     } else {
                         ui.label(
                             RichText::new("No local-player row was recorded for this run.")
@@ -5924,8 +6087,8 @@ impl CombatHistoryPanel {
                 return;
             }
 
-            for phase in &visible_phases {
-                let expanded = self.expanded_phases.contains(&phase.id);
+            for phase in phases_to_show {
+                let expanded = clip_mode || self.expanded_phases.contains(&phase.id);
                 let arrow = if expanded { "▼" } else { "▶" };
                 // A killed grouped encounter means every constituent phase was
                 // cleared; transition bosses (e.g. Cult Hideout cultists) lock at
@@ -5953,6 +6116,16 @@ impl CombatHistoryPanel {
                 );
                 let header = format!("{arrow}  {phase_name}   {phase_stats}");
                 ui.horizontal(|ui| {
+                    if !clip_mode {
+                        crate::image_clip::clip_button_labeled(
+                            ui,
+                            crate::image_clip::ClipTarget::CombatEncounterPhase {
+                                run_id: run_id.to_string(),
+                                phase_id: phase.id,
+                            },
+                            ctx.image_clip,
+                        );
+                    }
                     if phase.boss_object_type != 0 {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -6002,7 +6175,7 @@ impl CombatHistoryPanel {
                 });
                 if expanded {
                     ui.add_space(2.0);
-                    let loot_x = self.render_participant_table(
+                    let (loot_x, table_width) = self.render_participant_table(
                         ui,
                         ctx,
                         &phase.participants,
@@ -6016,6 +6189,8 @@ impl CombatHistoryPanel {
                         phase.boss_object_type == O3_BOSS_TYPE,
                         &mut player_click,
                     );
+                    clip_content_width =
+                        Some(clip_content_width.map_or(table_width, |w| w.max(table_width)));
                     self.render_boss_loot(
                         ui,
                         ctx,
@@ -6027,7 +6202,17 @@ impl CombatHistoryPanel {
                 }
             }
         });
-        self.detail_scroll_offset = scroll_out.state.offset.y;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
+        } else {
+            self.detail_scroll_offset = scroll_out.state.offset.y;
+        }
         if let Some((name, icon, tex1, tex2)) = player_click {
             self.apply_player_click(name, icon, tex1, tex2);
         }
@@ -6115,7 +6300,7 @@ mod tests {
     use super::{
         assign_drops_exclusive, boost_source_with, boss_bar_label, boss_row_hp_label,
         boss_row_stats_parts, condensed_boosts, dungeon_display_name, fight_ritual_id,
-        spirit_total_label, BoostIcon, RunModes, SourceOracle,
+        guarded_damage_share, spirit_total_label, BoostIcon, RunModes, SourceOracle,
     };
     use realmhound_core::assets::get_dungeon_portal_map;
     use realmhound_core::combat::BoostWindow;
@@ -6685,6 +6870,15 @@ mod tests {
         let candidates = [(0usize, 5i64, bag_ts), (1usize, 5i64, bag_ts)];
         let chosen = assign_drops_exclusive(&windows, &candidates);
         assert_eq!(chosen.get(&5), Some(&1));
+    }
+
+    #[test]
+    fn guarded_damage_share_is_relative_to_the_party_total() {
+        assert_eq!(guarded_damage_share(Some(25), Some(100)), Some(25.0));
+        assert_eq!(guarded_damage_share(Some(0), Some(100)), Some(0.0));
+        assert_eq!(guarded_damage_share(None, Some(100)), None);
+        assert_eq!(guarded_damage_share(Some(0), Some(0)), None);
+        assert_eq!(guarded_damage_share(Some(5), None), None);
     }
 }
 

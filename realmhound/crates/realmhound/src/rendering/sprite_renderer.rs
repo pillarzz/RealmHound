@@ -588,7 +588,7 @@ pub struct SpriteRenderer {
     /// centered. Keyed by the untrimmed atlas region.
     trim_cache: HashMap<(u8, i32, i32, i32, i32), (i32, i32, i32, i32)>,
     /// Cached dense-trimmed `(w, h)` for allowlisted sprites (e.g. Plagued Nest
-    /// portal) so scale stays stable after CPU atlas idle eviction.
+    /// portal) to avoid recomputing the trim bounds on each draw.
     dense_trim_cache: HashMap<(u8, i32, i32, i32, i32, u32), (i32, i32)>,
     /// Full `CollectionIcon` sprite sheet (streamed from the game as a single
     /// PNG), used to draw forge/tooltip category icons by frame index. Loaded
@@ -901,13 +901,18 @@ impl SpriteRenderer {
         let (tx, rx) = mpsc::channel();
         self.atlas_rx = Some(rx);
         self.load_state = AtlasLoadState::Loading;
-        // Only primary atlases (characters, mapObjects) load at startup;
-        // characters_masks and groundTiles are loaded lazily on first use.
-        self.atlases_pending = 2;
+        // Preload primary atlases (characters, characters_masks, mapObjects) at
+        // startup; groundTiles is loaded lazily on first use.
+        self.atlases_pending = 3;
 
-        // Decode characters.png and mapObjects.png in parallel on 2 threads.
+        // Decode characters.png, characters_masks.png, and mapObjects.png in
+        // parallel.
         thread::spawn(move || {
-            let atlas_names = [(2u8, "characters"), (4u8, "mapObjects")];
+            let atlas_names = [
+                (2u8, "characters"),
+                (3u8, "characters_masks"),
+                (4u8, "mapObjects"),
+            ];
             thread::scope(|s| {
                 for (atlas_id, atlas_name) in atlas_names {
                     let tx = tx.clone();
@@ -1085,9 +1090,9 @@ impl SpriteRenderer {
             self.atlas_rx = None;
             // Mark any primary atlas that failed/was missing during initial
             // load so `touch_or_request_atlas` won't spin-retry it, and
-            // transition to `Ready` so lazy atlases & eviction still function.
+            // transition to `Ready` so lazy atlases still function.
             let mut failed = self.atlas_reload_failed.borrow_mut();
-            for primary_id in [2u8, 4u8] {
+            for primary_id in [2u8, 3u8, 4u8] {
                 if !self.atlas_images.contains_key(&primary_id) {
                     failed.insert(primary_id);
                 }
@@ -1097,10 +1102,11 @@ impl SpriteRenderer {
             return true;
         }
 
-        // Ready once both primary atlases (characters=2, mapObjects=4) are
-        // loaded and the loader thread has finished.
+        // Ready once primary atlases (characters=2, characters_masks=3,
+        // mapObjects=4) are loaded and the loader thread has finished.
         if self.atlases_pending == 0
             && self.atlas_images.contains_key(&2)
+            && self.atlas_images.contains_key(&3)
             && self.atlas_images.contains_key(&4)
         {
             self.load_state = AtlasLoadState::Ready;
@@ -1109,11 +1115,6 @@ impl SpriteRenderer {
         }
 
         false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn evict_all_cpu_atlases_for_bench(&mut self) {
-        self.atlas_images.clear();
     }
 
     /// Get the display name for an item ID.
@@ -1886,8 +1887,8 @@ impl SpriteRenderer {
             return false;
         }
 
-        // Fast path: if already trimmed & cached in `raw_atlas`, draw without
-        // requiring CPU `atlas_images` to be resident (zero flicker after eviction).
+        // Fast path: if already trimmed & cached in `raw_atlas`, draw directly
+        // without touching CPU `atlas_images` (atlases stay resident once loaded).
         let cached_trim = self
             .trim_cache
             .get(&(
@@ -2493,8 +2494,8 @@ impl SpriteRenderer {
     }
 
     /// Opaque bounding box `(x, y, w, h)` of a valid sprite region within the
-    /// atlas, trimmed to its non-transparent pixels. Triggers an async reload
-    /// if the required CPU atlas was idle-evicted.
+    /// atlas, trimmed to its non-transparent pixels. Triggers an async load if
+    /// the required CPU atlas has not been lazily loaded yet.
     fn trimmed_region_or_request(
         &mut self,
         ctx: &egui::Context,
@@ -2571,7 +2572,7 @@ impl SpriteRenderer {
     }
 
     /// Opaque bounding box `(width, height)` ignoring thin protrusions (cached
-    /// so scale stays stable after CPU atlas idle eviction).
+    /// to avoid rescanning resident atlas pixels on each draw).
     fn dense_trim_wh(
         &mut self,
         ctx: Option<&egui::Context>,
@@ -2820,8 +2821,7 @@ impl SpriteRenderer {
         self.ensure_dye_cache(ui.ctx(), item_id);
 
         // Derive native dimensions from dye_cache or sprite metadata first so
-        // cache hits in `outlined_fit_cache` render with zero CPU atlas access
-        // even after idle eviction.
+        // cache hits in `outlined_fit_cache` render without CPU atlas access.
         let (nw, nh, sprite_atlas_id) = if let Some(entry) = self.dye_cache.get(&item_id) {
             (entry.width as f32, entry.height as f32, None)
         } else {
@@ -3320,8 +3320,7 @@ impl SpriteRenderer {
         }
 
         if let Some(image) = self.generate_outlined_image(item_id, scale) {
-            // Populate content_offsets while the CPU atlas is still resident so
-            // later draws after idle eviction center identically.
+            // Populate content_offsets from the resident CPU atlas when baking.
             let _ = self.content_center_offset(item_id);
             let (w, h) = (image.width(), image.height());
             let color_image =
@@ -3662,7 +3661,7 @@ impl SpriteRenderer {
     /// GPU texture packing into `raw_atlas` is deferred until un-outlined
     /// drawing actually needs it, avoiding unused GL textures for outlined
     /// items. Negative caching (`non_dye_ids`) checks `get_item_dye_info`
-    /// directly so an evicted CPU atlas can never poison the negative cache.
+    /// directly so an unloaded CPU atlas can never poison the negative cache.
     fn ensure_dye_cache(&mut self, ctx: &egui::Context, item_id: i32) -> bool {
         if self.dye_cache.contains_key(&item_id) {
             return true;
@@ -6225,8 +6224,8 @@ impl SpriteRenderer {
         sprite_data: &realmhound_core::assets::SpriteData,
         size: f32,
     ) -> bool {
-        // Fast path: if already trimmed & cached in `raw_atlas`, draw without
-        // requiring CPU `atlas_images` to be resident (zero flicker after eviction).
+        // Fast path: if already trimmed & cached in `raw_atlas`, draw directly
+        // without touching CPU `atlas_images` (atlases stay resident once loaded).
         let (tx, ty, tw, th) = if let Some(&cached) = self.trim_cache.get(&(
             sprite_data.atlas_id,
             sprite_data.x,

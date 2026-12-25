@@ -228,9 +228,9 @@ fn issue_146_perf_benchmark() {
     let rss_after_atlas = rss_mib();
 
     // Draw realistic UI mix: 10 embedded icons, 4 modifier icons, 50 dyed items, 40 dyed players.
-    // Because `characters_masks` is lazy-loaded on first dyed-character request,
-    // pump `poll_atlas_loading` and re-draw until all 40 dyed characters actually
-    // render, then count total unique GL textures.
+    // `characters_masks` is preloaded with the primary atlases, so all 40 dyed
+    // characters should render immediately; pump `poll_atlas_loading` in case
+    // any item references a lazily loaded atlas (e.g. `groundTiles`).
     let mut time = 0.1;
     let mut session_new_tex = 0usize;
     let mut drawn_items;
@@ -303,16 +303,15 @@ fn issue_146_perf_benchmark() {
     );
     assert_eq!(drawn_chars, 40, "all 40 dyed characters must render");
 
-    renderer.evict_all_cpu_atlases_for_bench();
-    let rss_after_evict = rss_mib();
+    let rss_after_draw = rss_mib();
 
     println!(
-        "[4] Atlas decode ready: {:.1} ms  RSS before={:.1} MiB -> after={:.1} MiB (+{:.1} MiB) -> idle_evicted={:.1} MiB",
+        "[4] Atlas decode ready: {:.1} ms  RSS before={:.1} MiB -> after_decode={:.1} MiB (+{:.1} MiB) -> after_draw_idle={:.1} MiB",
         atlas_ms,
         rss_before_atlas,
         rss_after_atlas,
         rss_after_atlas - rss_before_atlas,
-        rss_after_evict
+        rss_after_draw
     );
     println!(
         "[5] Active session GL textures: frame1={} + session_draw={} => total={} unique GL textures",

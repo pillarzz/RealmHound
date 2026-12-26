@@ -50,31 +50,43 @@ pub fn ip_to_server_name(ip: Ipv4Addr) -> Option<&'static str> {
     }
 }
 
+const SERVERS: &[(&str, &str)] = &[
+    ("USWest4", "USW4"),
+    ("USWest3", "USW3"),
+    ("USWest", "USW"),
+    ("USSouthWest", "USSW"),
+    ("USSouth3", "USS3"),
+    ("USSouth", "USS"),
+    ("USNorthWest", "USNW"),
+    ("USMidWest2", "USMW2"),
+    ("USMidWest", "USMW"),
+    ("USEast2", "USE2"),
+    ("USEast", "USE"),
+    ("EUWest2", "EUW2"),
+    ("EUWest", "EUW"),
+    ("EUSouthWest", "EUSW"),
+    ("EUSouth", "EUSouth"),
+    ("EUNorth", "EUN"),
+    ("EUEast", "EUE"),
+    ("Australia", "AUS"),
+    ("Asia", "ASIA"),
+];
+
 /// Map a full server name (as returned by [`ip_to_server_name`]) to its short
 /// community abbreviation (e.g. `"USMidWest2"` -> `"USMW2"`), used in clipboard
 /// callouts. Unknown names fall back to the input unchanged.
 pub fn short_server_name(name: &str) -> &str {
-    match name {
-        "USWest" => "USW",
-        "USWest3" => "USW3",
-        "USWest4" => "USW4",
-        "USSouthWest" => "USSW",
-        "USSouth" => "USS",
-        "USSouth3" => "USS3",
-        "USNorthWest" => "USNW",
-        "USMidWest" => "USMW",
-        "USMidWest2" => "USMW2",
-        "USEast" => "USE",
-        "USEast2" => "USE2",
-        "EUWest" => "EUW",
-        "EUWest2" => "EUW2",
-        "EUSouthWest" => "EUSW",
-        "EUNorth" => "EUN",
-        "EUEast" => "EUE",
-        "Australia" => "AUS",
-        "Asia" => "ASIA",
-        other => other,
-    }
+    SERVERS
+        .iter()
+        .find_map(|&(canonical, short)| (canonical == name).then_some(short))
+        .unwrap_or(name)
+}
+
+/// Resolve a server name (case-insensitively) to its canonical spelling.
+pub fn canonical_server_name(name: &str) -> Option<&'static str> {
+    SERVERS
+        .iter()
+        .find_map(|&(canonical, _)| canonical.eq_ignore_ascii_case(name).then_some(canonical))
 }
 
 #[cfg(test)]
@@ -100,6 +112,13 @@ mod tests {
     fn unknown_ip_returns_none() {
         let ip = Ipv4Addr::new(192, 168, 1, 1);
         assert_eq!(ip_to_server_name(ip), None);
+    }
+
+    #[test]
+    fn canonical_server_name_matches_known_servers() {
+        assert_eq!(canonical_server_name("USNorthWest"), Some("USNorthWest"));
+        assert_eq!(canonical_server_name("usnorthwest"), Some("USNorthWest"));
+        assert_eq!(canonical_server_name("NotAServer"), None);
     }
 
     #[test]

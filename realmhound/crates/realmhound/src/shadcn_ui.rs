@@ -26,6 +26,14 @@ use egui_shadcn::Theme;
 /// Custom primary.
 pub const DEFAULT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(124, 131, 255);
 
+/// Shared height for compact action buttons (Done/Edit/x and icon buttons).
+pub const SMALL_BUTTON_HEIGHT: f32 = 22.0;
+/// Horizontal inner padding used by small action buttons.
+pub const SMALL_BUTTON_PADDING_X: f32 = 6.0;
+/// Horizontal text margins reserved around the counted text field.
+pub const COUNTED_TEXT_MARGIN_LEFT: i8 = 4;
+pub const COUNTED_TEXT_MARGIN_RIGHT: i8 = 28;
+
 /// A neutral (slate) shadcn palette for the given mode, before any brand color
 /// is applied. Surfaces for both presets and custom themes start here.
 fn neutral_palette(mode: Mode) -> ColorPalette {
@@ -943,7 +951,13 @@ impl Shadcn {
     ) -> Response {
         let mut edit = egui::TextEdit::singleline(text)
             .char_limit(char_limit)
-            .desired_width(desired_width);
+            .desired_width(desired_width)
+            .margin(egui::Margin {
+                left: COUNTED_TEXT_MARGIN_LEFT,
+                right: COUNTED_TEXT_MARGIN_RIGHT,
+                top: 2,
+                bottom: 2,
+            });
         if let Some(h) = hint {
             edit = edit.hint_text(h);
         }
@@ -974,17 +988,38 @@ impl Shadcn {
     /// (`tgl`): same secondary fill, border, padding and (small) font. Used
     /// where action buttons sit next to toggles and must match their size.
     pub fn btn_small(&self, ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
+        self.btn_small_sized(ui, label, egui::vec2(0.0, SMALL_BUTTON_HEIGHT))
+    }
+
+    /// [`Self::btn_small`] with an explicit minimum width (height stays
+    /// consistent) for aligning action buttons across rows.
+    pub fn btn_small_sized(
+        &self,
+        ui: &mut Ui,
+        label: impl Into<WidgetText>,
+        min_size: egui::Vec2,
+    ) -> Response {
         let palette = &self.theme.palette;
         ui.scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+            ui.spacing_mut().button_padding = egui::vec2(SMALL_BUTTON_PADDING_X, 2.0);
             let label_widget: WidgetText = label.into();
             let btn = egui::Button::new(label_widget.color(palette.secondary_foreground))
                 .fill(palette.secondary)
                 .stroke(egui::Stroke::new(1.0_f32, palette.border))
-                .corner_radius(4.0);
+                .corner_radius(4.0)
+                .min_size(egui::vec2(min_size.x, min_size.y.max(SMALL_BUTTON_HEIGHT)));
             ui.add(btn)
         })
         .inner
+    }
+
+    /// Secondary fill and border used by small action buttons.
+    pub fn small_button_colors(&self) -> (egui::Color32, egui::Stroke) {
+        let palette = &self.theme.palette;
+        (
+            palette.secondary,
+            egui::Stroke::new(1.0_f32, palette.border),
+        )
     }
 
     /// A compact square `x` button sized to the `small` text beside it, for
@@ -1003,7 +1038,7 @@ impl Shadcn {
                 .fill(palette.secondary)
                 .stroke(egui::Stroke::new(1.0_f32, palette.border))
                 .corner_radius(4.0)
-                .min_size(egui::vec2(16.0, 16.0)),
+                .min_size(egui::vec2(16.0, SMALL_BUTTON_HEIGHT)),
             )
         })
         .inner

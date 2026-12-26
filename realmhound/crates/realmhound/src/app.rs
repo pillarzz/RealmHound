@@ -37,7 +37,7 @@ use crate::processing::{
     spawn_worker, AccountOperationScope, AudioCommand, ControlMsg, HealthMonitor, PacketProcessor,
     ViewState, WorkerHandle,
 };
-use crate::rendering::{EmbeddedIcon, SpriteRenderer};
+use crate::rendering::{emotes, EmbeddedIcon, SpriteRenderer};
 use crate::sound::{custom_sounds_dir, SoundType};
 use crate::tab_icons::get_tab_icon;
 use crate::ui_ext::HoverTooltipExt;
@@ -91,6 +91,13 @@ enum PickerIcon {
     None,
     Portal,
     Encounter,
+}
+
+#[derive(Clone, Copy)]
+struct SlangEditorOptions {
+    char_limit: usize,
+    field_width: f32,
+    enable_emotes: bool,
 }
 
 /// Truncate `s` to at most `max` characters, appending an ellipsis when cut.
@@ -954,6 +961,9 @@ pub struct RealmHoundApp {
     sound_sub_tab: SoundSubTab,
     /// Currently selected sub-tab within the Live Feed settings panel.
     live_feed_sub_tab: LiveFeedSubTab,
+    /// Last dungeon selected in the slang editor, used to drive the Live Feed
+    /// callout preview cards.
+    dungeon_preview_name: Option<String>,
     /// Account key of a pending switch confirmation.
     switch_confirm_target: Option<realmhound_core::account::AccountKey>,
     /// Cached registry entries for the profile list, refreshed on settings open.
@@ -1232,6 +1242,7 @@ impl RealmHoundApp {
 
         let mut characters_panel =
             CharactersPanel::with_account_data(Arc::new(account_data.clone()));
+        characters_panel.set_loot_database_path(persistence.loot_database().to_path_buf());
         if let Ok(s) = settings.read() {
             characters_panel.apply_settings(&s.characters);
         }
@@ -1450,6 +1461,7 @@ impl RealmHoundApp {
             widget_widths: std::collections::HashMap::new(),
             sound_sub_tab: SoundSubTab::default(),
             live_feed_sub_tab: LiveFeedSubTab::default(),
+            dungeon_preview_name: None,
             switch_confirm_target: None,
             cached_registry_entries: Vec::new(),
             registry_cache_loaded: false,
@@ -1683,6 +1695,7 @@ impl RealmHoundApp {
             self.combat_panel.drain_background_readers();
             self.loot_panel.drain_background_readers();
             self.chat_panel.drain_background_readers();
+            self.characters_panel.drain_background_readers();
             self.loot_reader.take();
             self.combat_reader.take();
 
@@ -3573,7 +3586,8 @@ impl RealmHoundApp {
     /// and Event callout cards. Presents a search box over all `entries`
     /// (display name, default short) A-Z; picking one reveals a single editable
     /// row with a short-name override field. Existing overrides are listed below
-    /// so they stay visible and removable. Returns true if an override changed.
+    /// so they stay visible, editable, and removable. Returns true if an override
+    /// changed.
     fn render_slang_editor(
         &mut self,
         ui: &mut egui::Ui,
@@ -3584,10 +3598,65 @@ impl RealmHoundApp {
         overrides: &mut std::collections::BTreeMap<String, String>,
         icon: PickerIcon,
         search_hint: &str,
+        options: SlangEditorOptions,
     ) -> bool {
         let mut changed = false;
         let sel_id = egui::Id::new((id_prefix, "slang_selected"));
         let mut selected: String = ui.data_mut(|d| d.get_temp(sel_id).unwrap_or_default());
+        let open_id = egui::Id::new((id_prefix, "emote_open"));
+        let search_id = egui::Id::new((id_prefix, "emote_search"));
+        let mut emote_open: bool = ui.data_mut(|d| d.get_temp(open_id).unwrap_or(false));
+        let mut emote_search: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
+        let action_anchor_id = egui::Id::new((id_prefix, "slang_action_anchor"));
+        // Screen-space Done/clear button anchor from the edit row, reused to
+        // align the saved-name action buttons directly underneath.
+        let (mut action_done_left, mut action_done_width, mut action_x_left): (f32, f32, f32) =
+            ui.data_mut(|d| d.get_temp(action_anchor_id).unwrap_or((0.0, 0.0, 0.0)));
+        if action_done_left <= 0.0 {
+            // Before any row is selected there is no Done button yet. Anchor the
+            // saved-name buttons where Done would be for the first listed name.
+            if let Some(first_disp) = overrides.keys().next() {
+                let spacing = ui.spacing().item_spacing.x;
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        first_disp.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                let done_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Done".to_string(),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + crate::shadcn_ui::SMALL_BUTTON_PADDING_X * 2.0;
+                let field_outer_w = options.field_width
+                    + (crate::shadcn_ui::COUNTED_TEXT_MARGIN_LEFT
+                        + crate::shadcn_ui::COUNTED_TEXT_MARGIN_RIGHT) as f32;
+                let mut left = ui.cursor().left()
+                    + 22.0
+                    + spacing
+                    + label_w
+                    + spacing
+                    + field_outer_w
+                    + spacing;
+                if options.enable_emotes {
+                    left += emotes::EMOTE_TOGGLE_BUTTON_WIDTH + spacing;
+                }
+                action_done_left = left;
+                action_done_width = done_w;
+                action_x_left = left + done_w + spacing;
+            }
+        }
+
+        let catalog = options.enable_emotes.then(emotes::emote_catalog);
+        let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
         // Searchable dropdown to pick the entry to edit. Reuses the scrollable
         // floating picker so clicks/scroll behave like the Sound-tab pickers.
@@ -3604,7 +3673,11 @@ impl RealmHoundApp {
             icon,
             &candidates,
         ) {
-            selected = pick;
+            if selected != pick {
+                selected = pick;
+                emote_open = false;
+                emote_search.clear();
+            }
         }
 
         // Single editable row for the current selection. The edit buffer lives
@@ -3618,6 +3691,9 @@ impl RealmHoundApp {
             {
                 let disp = disp.as_str();
                 let default_short = default_short.as_str();
+                if options.enable_emotes {
+                    self.dungeon_preview_name = Some(disp.to_string());
+                }
                 let buf_id = egui::Id::new((id_prefix, "slang_buffer"));
                 let buf_for_id = egui::Id::new((id_prefix, "slang_buffer_for"));
                 let buf_for: String = ui.data_mut(|d| d.get_temp(buf_for_id).unwrap_or_default());
@@ -3627,6 +3703,9 @@ impl RealmHoundApp {
                     overrides.get(disp).cloned().unwrap_or_default()
                 };
                 ui.add_space(4.0);
+                let mut toggle_emotes = false;
+                let mut close_editor = false;
+                let mut row_text_changed = false;
                 shadcn.field_row(ui, |ui| {
                     self.render_picker_icon(ui, icon, disp, 22.0);
                     ui.label(RichText::new(disp).strong());
@@ -3636,21 +3715,73 @@ impl RealmHoundApp {
                         default_short
                     };
                     if shadcn
-                        .text_edit_counted(ui, &mut text, 24, 120.0, Some(hint))
+                        .text_edit_counted(
+                            ui,
+                            &mut text,
+                            options.char_limit,
+                            options.field_width,
+                            Some(hint),
+                        )
                         .changed()
                     {
-                        let t = text.trim();
-                        if t.is_empty() {
-                            overrides.remove(disp);
-                        } else {
-                            overrides.insert(disp.to_string(), t.to_string());
-                        }
-                        changed = true;
+                        row_text_changed = true;
                     }
-                    if shadcn.btn_small(ui, "Done").clicked() || shadcn.btn_x(ui).clicked() {
-                        selected.clear();
+                    if options.enable_emotes {
+                        let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                        if emotes::render_emote_toggle_button(
+                            ui,
+                            shadcn,
+                            &mut self.sprite_renderer,
+                            catalog_ref,
+                        ) {
+                            toggle_emotes = true;
+                        }
+                    }
+                    let done_resp = shadcn.btn_small(ui, "Done");
+                    let x_resp = shadcn.btn_x(ui);
+                    action_done_left = done_resp.rect.left();
+                    action_done_width = done_resp.rect.width();
+                    action_x_left = x_resp.rect.left();
+                    if done_resp.clicked() || x_resp.clicked() {
+                        close_editor = true;
                     }
                 });
+
+                if toggle_emotes {
+                    emote_open = !emote_open;
+                }
+                if !close_editor && options.enable_emotes && emote_open {
+                    let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(code) = emotes::render_emote_selector(
+                        ui,
+                        shadcn,
+                        id_prefix,
+                        catalog_ref,
+                        &owned_emotes,
+                        &mut self.sprite_renderer,
+                        &mut emote_search,
+                    ) {
+                        if emotes::insert_emote_code_into_text(&mut text, &code, options.char_limit)
+                        {
+                            row_text_changed = true;
+                        }
+                    }
+                }
+
+                if row_text_changed {
+                    let t = text.trim();
+                    if t.is_empty() {
+                        overrides.remove(disp);
+                    } else {
+                        overrides.insert(disp.to_string(), t.to_string());
+                    }
+                    changed = true;
+                }
+                if close_editor {
+                    selected.clear();
+                    emote_open = false;
+                    emote_search.clear();
+                }
                 ui.data_mut(|d| {
                     d.insert_temp(buf_id, text);
                     d.insert_temp(buf_for_id, selected.clone());
@@ -3658,7 +3789,7 @@ impl RealmHoundApp {
             }
         }
 
-        // Existing overrides remain visible and removable.
+        // Existing overrides remain visible, editable, and removable.
         if !overrides.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new("Custom names:").weak().small());
@@ -3667,24 +3798,102 @@ impl RealmHoundApp {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             items.sort();
+            let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
             let mut to_remove: Option<String> = None;
+            let mut to_edit: Option<String> = None;
             for (disp, val) in items {
+                let mut edit_clicked = false;
+                let mut remove_clicked = false;
                 ui.horizontal(|ui| {
+                    // Fix the row height before adding shorter items (icons,
+                    // labels, inline emotes) so they center against the buttons.
+                    ui.set_min_height(crate::shadcn_ui::SMALL_BUTTON_HEIGHT);
                     self.render_picker_icon(ui, icon, &disp, 18.0);
-                    ui.label(RichText::new(format!("{disp}  ->  {val}")).small());
-                    if shadcn.btn_x(ui).clicked() {
-                        to_remove = Some(disp.clone());
+                    ui.label(RichText::new(format!("{disp}  ->")).small());
+                    if options.enable_emotes && emotes::has_emote_codes(&val) {
+                        let color = ui.visuals().text_color();
+                        emotes::render_callout_text_ui(
+                            ui,
+                            &val,
+                            color,
+                            egui::FontId::proportional(12.0),
+                            catalog_ref,
+                            &owned_emotes,
+                            &mut self.sprite_renderer,
+                        );
+                    } else {
+                        ui.label(RichText::new(&val).small());
+                    }
+                    if action_done_left > 0.0 {
+                        let pad = action_done_left - ui.cursor().min.x;
+                        if pad > 0.0 {
+                            ui.add_space(pad);
+                        }
+                        let edit_resp = shadcn.btn_small_sized(
+                            ui,
+                            "Edit",
+                            egui::vec2(action_done_width, crate::shadcn_ui::SMALL_BUTTON_HEIGHT),
+                        );
+                        if edit_resp.clicked() {
+                            edit_clicked = true;
+                        }
+                        if action_x_left > 0.0 {
+                            let pad = action_x_left - ui.cursor().min.x;
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                        }
+                        if shadcn.btn_x(ui).clicked() {
+                            remove_clicked = true;
+                        }
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if shadcn.btn_x(ui).clicked() {
+                                remove_clicked = true;
+                            }
+                            if shadcn.btn_small(ui, "Edit").clicked() {
+                                edit_clicked = true;
+                            }
+                        });
                     }
                 });
+                if edit_clicked {
+                    to_edit = Some(disp.clone());
+                }
+                if remove_clicked {
+                    to_remove = Some(disp);
+                }
             }
             if let Some(k) = to_remove {
                 overrides.remove(&k);
+                if selected == k {
+                    selected.clear();
+                    emote_open = false;
+                    emote_search.clear();
+                }
                 changed = true;
+            }
+            if let Some(k) = to_edit {
+                selected = k;
+                emote_open = false;
+                emote_search.clear();
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new((id_prefix, "slang_buffer_for")),
+                        String::new(),
+                    );
+                });
             }
         }
 
         ui.data_mut(|d| {
             d.insert_temp(sel_id, selected);
+            d.insert_temp(open_id, emote_open);
+            d.insert_temp(search_id, emote_search);
+            d.insert_temp(
+                action_anchor_id,
+                (action_done_left, action_done_width, action_x_left),
+            );
         });
         changed
     }
@@ -3857,7 +4066,10 @@ impl RealmHoundApp {
         ui.label(job);
     }
 
-    fn dungeon_callout_preview(current: &realmhound_core::settings::LiveFeedSettings) -> String {
+    fn dungeon_callout_preview(
+        current: &realmhound_core::settings::LiveFeedSettings,
+        display_name: &str,
+    ) -> String {
         let params = crate::panels::dungeon_callout::DungeonCalloutParams {
             name_style: current.dungeon_name_style,
             name_overrides: &current.dungeon_name_overrides,
@@ -3879,7 +4091,7 @@ impl RealmHoundApp {
             "KEYFAIRY".to_string(),
         ];
         let body =
-            crate::panels::dungeon_callout::dungeon_callout_for("The Shatters", &tokens, &params)
+            crate::panels::dungeon_callout::dungeon_callout_for(display_name, &tokens, &params)
                 .unwrap_or_default();
         Self::preview_with_join(&body, current.dungeon_join_position)
     }
@@ -4186,11 +4398,24 @@ impl RealmHoundApp {
         }
 
         if self.live_feed_sub_tab == LiveFeedSubTab::DungeonCallouts {
+            let preview_dungeon = self
+                .dungeon_preview_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("The Shatters");
             // Green preview at the top of every group in this tab.
-            let dungeon_preview = Self::dungeon_callout_preview(&current);
+            let dungeon_preview = Self::dungeon_callout_preview(&current, preview_dungeon);
+            let emote_catalog = emotes::emote_catalog();
+            let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
             shadcn.card(ui, "lf_callout_structure", "Callout Structure", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
 
                 settings_changed |= shadcn
                     .switch(
@@ -4231,6 +4456,11 @@ impl RealmHoundApp {
                             &mut current.dungeon_name_overrides,
                             PickerIcon::Portal,
                             "Type a dungeon name...",
+                            SlangEditorOptions {
+                                char_limit: 50,
+                                field_width: 360.0,
+                                enable_emotes: true,
+                            },
                         ) {
                             settings_changed = true;
                         }
@@ -4529,7 +4759,13 @@ impl RealmHoundApp {
             ui.add_space(12.0);
 
             shadcn.card(ui, "lf_unique_reward_mods", "Unique & Reward mods", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
                 ui.label(
                     RichText::new(
                         "These mods get a tag in callouts. Toggle one off to stop calling it, or \
@@ -4637,7 +4873,13 @@ impl RealmHoundApp {
             ui.add_space(12.0);
 
             shadcn.card(ui, "lf_dungeon_event_mods", "Dungeon Event Mods", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
                 ui.label(
                     RichText::new(
                         "Unique and reward mods guaranteed by Deca's scheduled dungeon events",
@@ -4793,6 +5035,11 @@ impl RealmHoundApp {
                             &mut current.event_name_overrides,
                             PickerIcon::Encounter,
                             "Type a realm boss name...",
+                            SlangEditorOptions {
+                                char_limit: 24,
+                                field_width: 120.0,
+                                enable_emotes: false,
+                            },
                         ) {
                             settings_changed = true;
                         }

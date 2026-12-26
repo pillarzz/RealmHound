@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, Result as SqlResult, Transaction};
 use std::path::{Path, PathBuf};
 
 use super::bag_types::LootBagType;
+use super::items_found::{ItemClassifier, ItemsFoundCounters};
 use super::player_state::PlayerSnapshot;
 #[cfg(test)]
 use super::tracker::LootTracker;
@@ -340,6 +341,14 @@ impl LootDatabase {
             conn,
             combat_path: None,
         })
+    }
+
+    /// Monotonic change marker for this reader connection. SQLite bumps it
+    /// whenever another connection commits, so UI caches can avoid re-querying
+    /// history every frame.
+    pub fn data_version(&self) -> SqlResult<i64> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
     }
 
     /// Enable WAL journaling + a busy timeout for safe concurrent reader/writer
@@ -2415,6 +2424,33 @@ impl LootDatabase {
         self.load_items_for_drops(drops)
     }
 
+    /// Lifetime ITEMS FOUND counters for a character, aggregated from all
+    /// existing loot history rows.
+    pub fn items_found_for_character(&self, char_id: i32) -> SqlResult<ItemsFoundCounters> {
+        let rows = self.character_item_rarity_counts(char_id)?;
+        let mut counters = ItemsFoundCounters::default();
+        let mut classifier = ItemClassifier::new();
+        for (item_id, rarity, count) in rows {
+            classifier.accumulate(&mut counters, item_id, rarity, count);
+        }
+        Ok(counters)
+    }
+
+    fn character_item_rarity_counts(&self, char_id: i32) -> SqlResult<Vec<(i32, u8, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.item_id, min(i.enchant_count, 4), COUNT(*)
+             FROM loot_items i
+             JOIN loot_drops d ON d.id = i.drop_id
+             WHERE d.char_id = ?1
+             GROUP BY i.item_id, min(i.enchant_count, 4)",
+        )?;
+        let rows = stmt.query_map([char_id], |row| {
+            let rarity: i64 = row.get(1)?;
+            Ok((row.get(0)?, rarity.clamp(0, 4) as u8, row.get(2)?))
+        })?;
+        rows.collect()
+    }
+
     /// Get drops by character ID.
     pub fn get_drops_by_character(
         &self,
@@ -3992,6 +4028,90 @@ mod tests {
         let items_b = &b.get_recent_drops(10).unwrap()[0].items;
         assert_eq!(items_a[0].item_id, 111);
         assert_eq!(items_b[0].item_id, 222);
+    }
+
+    #[test]
+    fn items_found_query_groups_by_character_and_capped_rarity() {
+        let mut db = LootDatabase::open_in_memory().unwrap();
+        let mut drop = NewLootDrop {
+            timestamp: 1700000000000,
+            player: create_test_player(),
+            bag_type: LootBagType::White,
+            mob_type: 100,
+            mob_name: "Boss".to_string(),
+            items: vec![
+                NewLootItem {
+                    slot: 0,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                },
+                NewLootItem {
+                    slot: 2,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                },
+                NewLootItem {
+                    slot: 1,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![1, 2, 3],
+                },
+                NewLootItem {
+                    slot: 3,
+                    item_id: 222,
+                    item_name: "Two".to_string(),
+                    enchant_ids: vec![1, 2, 3, 4, 5],
+                },
+            ],
+        };
+        db.insert_loot_drop(&drop).unwrap();
+
+        let mut other_player = create_test_player();
+        other_player.char_id = 9999;
+        drop.player = other_player;
+        drop.items = vec![NewLootItem {
+            slot: 0,
+            item_id: 333,
+            item_name: "Three".to_string(),
+            enchant_ids: vec![],
+        }];
+        db.insert_loot_drop(&drop).unwrap();
+
+        let counts = db.character_item_rarity_counts(1234).unwrap();
+        assert!(counts.contains(&(111, 0, 2)));
+        assert!(counts.contains(&(111, 3, 1)));
+        assert!(counts.contains(&(222, 4, 1)));
+        assert!(!counts.iter().any(|row| row.0 == 333));
+        assert_eq!(counts.iter().map(|row| row.2).sum::<i64>(), 4);
+    }
+
+    #[test]
+    fn reader_data_version_advances_when_writer_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("loot_history.db");
+        let mut writer = LootDatabase::open_writer(&path, None).unwrap();
+        let reader = LootDatabase::open_reader_at(&path).unwrap();
+
+        let before = reader.data_version().unwrap();
+        writer
+            .insert_loot_drop(&NewLootDrop {
+                timestamp: 1700000000000,
+                player: create_test_player(),
+                bag_type: LootBagType::White,
+                mob_type: 100,
+                mob_name: "Boss".to_string(),
+                items: vec![NewLootItem {
+                    slot: 0,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                }],
+            })
+            .unwrap();
+        let after = reader.data_version().unwrap();
+        assert_ne!(before, after);
     }
 
     #[test]

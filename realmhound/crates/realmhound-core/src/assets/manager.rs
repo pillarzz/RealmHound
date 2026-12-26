@@ -4093,6 +4093,22 @@ impl AssetManager {
         .flatten()
     }
 
+    /// All emote objects as `(object_id, internal_name, display_name)`, sorted
+    /// by internal name. Internal names are used to derive in-game `:code:`
+    /// emote identifiers.
+    pub fn emote_objects(&self) -> Vec<(i32, String, String)> {
+        self.with_objects(|list| {
+            let mut out: Vec<(i32, String, String)> = list
+                .iter()
+                .filter(|asset| asset.class == "Emote")
+                .map(|asset| (asset.id, asset.id_name.clone(), asset.display_name.clone()))
+                .collect();
+            out.sort_by(|a, b| a.1.cmp(&b.1));
+            out
+        })
+        .unwrap_or_default()
+    }
+
     /// Get object ID by id_name (internal name like "Sigma_Werewolf").
     pub fn object_id_for_name(&self, id_name: &str) -> Option<i32> {
         self.with_objects(|list| list.id_for_name(id_name))

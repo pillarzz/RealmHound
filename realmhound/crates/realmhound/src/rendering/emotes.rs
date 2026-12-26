@@ -18,6 +18,22 @@ pub(crate) const UNOWNED_EMOTE_TOOLTIP: &str =
 /// Inline sprite size for emotes in chat text.
 pub(crate) const EMOTE_SPRITE_SIZE: f32 = 16.0;
 
+pub(crate) const EMOTE_TOGGLE_BUTTON_WIDTH: f32 = 30.0;
+
+pub(crate) fn insert_emote_code_into_text(
+    text: &mut String,
+    code: &str,
+    char_limit: usize,
+) -> bool {
+    let addition = format!(":{}:", code);
+    if text.chars().count() + addition.chars().count() <= char_limit {
+        text.push_str(&addition);
+        true
+    } else {
+        false
+    }
+}
+
 /// Horizontal padding around inline emote sprites.
 pub(crate) const EMOTE_PADDING: f32 = 4.0;
 
@@ -558,6 +574,138 @@ pub(crate) fn draw_callout_text_right_aligned(
     )
 }
 
+pub(crate) fn render_emote_toggle_button(
+    ui: &mut egui::Ui,
+    shadcn: &crate::shadcn_ui::Shadcn,
+    sprite_renderer: &mut SpriteRenderer,
+    catalog: &[EmoteCatalogEntry],
+) -> bool {
+    let (fill, stroke) = shadcn.small_button_colors();
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(
+            EMOTE_TOGGLE_BUTTON_WIDTH,
+            crate::shadcn_ui::SMALL_BUTTON_HEIGHT,
+        ),
+        egui::Sense::click(),
+    );
+    ui.painter()
+        .rect(rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+    let goofy_id = goofy_emote_id(catalog);
+    if !sprite_renderer.draw_sprite_in_rect(ui, goofy_id, icon_rect) {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            ":goofy:",
+            egui::FontId::proportional(8.0),
+            ui.visuals().text_color(),
+        );
+    }
+    resp.hover_tip("Insert emote").clicked()
+}
+
+pub(crate) fn render_emote_selector(
+    ui: &mut egui::Ui,
+    shadcn: &crate::shadcn_ui::Shadcn,
+    id_prefix: &str,
+    catalog: &[EmoteCatalogEntry],
+    owned: &[i32],
+    sprite_renderer: &mut SpriteRenderer,
+    search: &mut String,
+) -> Option<String> {
+    let mut chosen = None;
+    ui.vertical(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Search emotes:").small());
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .desired_width(220.0)
+                    .hint_text("Search emote code..."),
+            );
+            if !search.is_empty() && shadcn.btn_x(ui).clicked() {
+                search.clear();
+            }
+        });
+        ui.add_space(4.0);
+        let matches = owned_emote_matches(catalog, owned, search);
+        if matches.is_empty() {
+            ui.label(
+                egui::RichText::new(if owned.is_empty() {
+                    "No owned emotes found. Refresh your account data."
+                } else {
+                    "No matching emotes."
+                })
+                .weak()
+                .small(),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt((id_prefix, "emote_matrix"))
+                .max_height(148.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for entry in matches {
+                            let (rect, resp) = ui
+                                .allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                            let visuals = ui.style().interact(&resp);
+                            ui.painter().rect(
+                                rect,
+                                4.0,
+                                visuals.bg_fill,
+                                visuals.bg_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            let icon_rect = rect.shrink(3.0);
+                            if !sprite_renderer.draw_sprite_in_rect(ui, entry.id, icon_rect) {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!(":{}:", entry.code),
+                                    egui::FontId::proportional(8.0),
+                                    visuals.text_color(),
+                                );
+                            }
+                            if resp.hover_tip(format!(":{}:", entry.code)).clicked() {
+                                chosen = Some(entry.code.clone());
+                            }
+                        }
+                    });
+                });
+        }
+    });
+    chosen
+}
+
+pub(crate) fn render_preview_with_emotes(
+    ui: &mut egui::Ui,
+    lines: &[String],
+    catalog: &[EmoteCatalogEntry],
+    owned: &[i32],
+    sprite_renderer: &mut SpriteRenderer,
+) {
+    let color = egui::Color32::from_rgb(120, 220, 120);
+    ui.label(egui::RichText::new("Preview:").weak().small());
+    for line in lines {
+        if has_emote_codes(line) {
+            render_callout_text_ui(
+                ui,
+                line,
+                color,
+                egui::FontId::monospace(13.0),
+                catalog,
+                owned,
+                sprite_renderer,
+            );
+        } else {
+            ui.label(egui::RichText::new(line).monospace().color(color));
+        }
+    }
+    ui.add_space(6.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,5 +907,18 @@ mod tests {
         assert!(catalog_lookup(&catalog, "cheeky_possessed_pumpkin").is_some());
         assert!(catalog_lookup(&catalog, "disturbed_ivory_wyvern").is_some());
         assert!(catalog_lookup(&catalog, "confused_white_snake").is_some());
+    }
+
+    #[test]
+    fn emote_code_insertion_respects_the_character_limit() {
+        let mut text = "snake ".to_string();
+        assert!(insert_emote_code_into_text(&mut text, "goofy", 50));
+        assert_eq!(text, "snake :goofy:");
+        assert!(!insert_emote_code_into_text(
+            &mut text,
+            "cheeky_possessed_pumpkin",
+            20
+        ));
+        assert_eq!(text, "snake :goofy:");
     }
 }

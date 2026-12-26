@@ -1251,6 +1251,7 @@ impl RealmHoundApp {
 
         let mut characters_panel =
             CharactersPanel::with_account_data(Arc::new(account_data.clone()));
+        characters_panel.set_loot_database_path(persistence.loot_database().to_path_buf());
         if let Ok(s) = settings.read() {
             characters_panel.apply_settings(&s.characters);
         }
@@ -1702,6 +1703,7 @@ impl RealmHoundApp {
             self.combat_panel.drain_background_readers();
             self.loot_panel.drain_background_readers();
             self.chat_panel.drain_background_readers();
+            self.characters_panel.drain_background_readers();
             self.loot_reader.take();
             self.combat_reader.take();
 

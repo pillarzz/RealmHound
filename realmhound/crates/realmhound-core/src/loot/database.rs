@@ -2437,7 +2437,7 @@ impl LootDatabase {
     }
 
     fn character_item_rarity_counts(&self, char_id: i32) -> SqlResult<Vec<(i32, u8, i64)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT i.item_id, min(i.enchant_count, 4), COUNT(*)
              FROM loot_items i
              JOIN loot_drops d ON d.id = i.drop_id

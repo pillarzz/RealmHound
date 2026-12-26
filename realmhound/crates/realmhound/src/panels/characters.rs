@@ -563,6 +563,9 @@ pub struct CharactersPanel {
     /// Cached ITEMS FOUND counters, refreshed when the stats character or the
     /// loot reader's data version changes.
     items_found_cache: Option<ItemsFoundCache>,
+    loot_db_path: std::path::PathBuf,
+    items_found_slot: crate::async_slot::AsyncSlot<(i32, i64, Result<ItemsFoundCounters, String>)>,
+    items_found_requested: Option<(i32, i64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -647,7 +650,21 @@ impl CharactersPanel {
             stats_dragging_block: None,
             stats_show_breakdown: false,
             items_found_cache: None,
+            loot_db_path: std::path::PathBuf::new(),
+            items_found_slot: crate::async_slot::AsyncSlot::new(),
+            items_found_requested: None,
         }
+    }
+
+    /// Bind the loot database path used by background ITEMS FOUND queries.
+    pub fn set_loot_database_path(&mut self, path: std::path::PathBuf) {
+        self.loot_db_path = path;
+    }
+
+    /// Block until any background ITEMS FOUND reader thread exits and releases
+    /// its SQLite handle (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.items_found_slot.drain();
     }
 
     /// Apply persisted toolbar settings after construction.
@@ -2461,8 +2478,7 @@ impl CharactersPanel {
             return;
         };
 
-        let items_found =
-            Self::load_items_found(&mut self.items_found_cache, loot_database, char_id);
+        let items_found = self.load_items_found(ui.ctx(), loot_database, char_id, clip_mode);
 
         // Get custom label
         let custom_label = self
@@ -2835,7 +2851,11 @@ impl CharactersPanel {
                                                     self.render_stats_column(ui, stats, sprite_renderer);
                                                 }
                                                 STATS_BLOCK_ITEMS => {
-                                                    Self::render_items_found(ui, sprite_renderer, &items_found);
+                                                    Self::render_items_found(
+                                                        ui,
+                                                        sprite_renderer,
+                                                        items_found.as_ref(),
+                                                    );
                                                 }
                                                 _ => {}
                                             }
@@ -3395,33 +3415,68 @@ impl CharactersPanel {
     }
 
     fn load_items_found(
-        cache: &mut Option<ItemsFoundCache>,
+        &mut self,
+        egui_ctx: &egui::Context,
         loot_database: Option<&LootDatabase>,
         char_id: i32,
-    ) -> ItemsFoundCounters {
-        let Some(db) = loot_database else {
-            *cache = None;
-            return ItemsFoundCounters::default();
-        };
-        let data_version = db.data_version().unwrap_or(-1);
-        if let Some(cached) = *cache {
-            if cached.char_id == char_id && cached.data_version == data_version {
-                return cached.counters;
+        sync_only: bool,
+    ) -> Option<ItemsFoundCounters> {
+        if let Some((res_char_id, res_version, result)) = self.items_found_slot.poll() {
+            match result {
+                Ok(counters) => {
+                    self.items_found_cache = Some(ItemsFoundCache {
+                        char_id: res_char_id,
+                        data_version: res_version,
+                        counters,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
+                }
             }
         }
-        let counters = match db.items_found_for_character(char_id) {
-            Ok(counters) => counters,
-            Err(e) => {
-                tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
-                ItemsFoundCounters::default()
-            }
+
+        let Some(db) = loot_database else {
+            self.items_found_cache = None;
+            self.items_found_requested = None;
+            self.items_found_slot.cancel();
+            return Some(ItemsFoundCounters::default());
         };
-        *cache = Some(ItemsFoundCache {
-            char_id,
-            data_version,
-            counters,
-        });
-        counters
+        let data_version = db.data_version().unwrap_or(-1);
+        if let Some(cached) = self.items_found_cache {
+            if cached.char_id == char_id && cached.data_version == data_version {
+                return Some(cached.counters);
+            }
+        }
+        if sync_only || self.loot_db_path.as_os_str().is_empty() {
+            let counters = match db.items_found_for_character(char_id) {
+                Ok(counters) => counters,
+                Err(e) => {
+                    tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
+                    ItemsFoundCounters::default()
+                }
+            };
+            self.items_found_cache = Some(ItemsFoundCache {
+                char_id,
+                data_version,
+                counters,
+            });
+            return Some(counters);
+        }
+        if self.items_found_requested != Some((char_id, data_version)) {
+            self.items_found_requested = Some((char_id, data_version));
+            let path = self.loot_db_path.clone();
+            self.items_found_slot
+                .spawn("characters-items-found", egui_ctx.clone(), move || {
+                    let result = LootDatabase::open_reader_at(&path)
+                        .and_then(|reader| reader.items_found_for_character(char_id))
+                        .map_err(|e| e.to_string());
+                    (char_id, data_version, result)
+                });
+        }
+        self.items_found_cache
+            .filter(|cached| cached.char_id == char_id)
+            .map(|cached| cached.counters)
     }
 
     /// Render the ITEMS FOUND section: lifetime rare item counts from Loot
@@ -3429,7 +3484,7 @@ impl CharactersPanel {
     fn render_items_found(
         ui: &mut egui::Ui,
         sprite_renderer: &mut SpriteRenderer,
-        counters: &ItemsFoundCounters,
+        counters: Option<&ItemsFoundCounters>,
     ) {
         if !derived_stats::collapsible_header(ui, "items_found", "ITEMS FOUND", 16.0) {
             return;
@@ -3444,25 +3499,25 @@ impl CharactersPanel {
             (
                 Icon::Bag(LootBagType::White.id()),
                 "White bag items found",
-                counters.white_bag,
+                counters.map(|c| c.white_bag),
                 "How many white bag UT items your character obtained during its lifetime.",
             ),
             (
                 Icon::Shiny,
                 "Shiny items found",
-                counters.shiny,
+                counters.map(|c| c.shiny),
                 "How many shiny UT items your character got during its lifetime.",
             ),
             (
                 Icon::Bag(LootBagType::Orange.id()),
                 "ST items found",
-                counters.st,
+                counters.map(|c| c.st),
                 "How many ST items your character got during its lifetime.",
             ),
             (
                 Icon::Bag(LootBagType::Red.id()),
                 "Top tier items found",
-                counters.top_tier,
+                counters.map(|c| c.top_tier),
                 "How many highest tier items your character got during its lifetime \
                  (Weapons and Armors: T13-T14, Abilities and Rings: T7).",
             ),
@@ -3490,22 +3545,29 @@ impl CharactersPanel {
                         }
                     }
                     let lbl_resp = ui.label(RichText::new(label).size(14.0).color(Color32::WHITE));
-                    let val_color = if group.total > 0 { Color32::WHITE } else { dim };
-                    let val_resp = ui.label(
-                        RichText::new(Self::format_count(group.total))
-                            .size(14.0)
-                            .color(val_color),
-                    );
+                    let (val_text, val_color) = match group {
+                        Some(g) => (
+                            Self::format_count(g.total),
+                            if g.total > 0 { Color32::WHITE } else { dim },
+                        ),
+                        None => ("...".to_string(), dim),
+                    };
+                    let val_resp = ui.label(RichText::new(val_text).size(14.0).color(val_color));
                     ui.end_row();
                     (icon_resp | lbl_resp | val_resp).hover_tip(tooltip);
 
                     let mut child_icons = Vec::with_capacity(2);
                     for (rarity_label, tier_idx, value, hint) in [
-                        ("Divine:", 3, group.divine, "4-enchant (Divine) items."),
+                        (
+                            "Divine:",
+                            3,
+                            group.map(|g| g.divine),
+                            "4-enchant (Divine) items.",
+                        ),
                         (
                             "Legendary:",
                             2,
-                            group.legendary,
+                            group.map(|g| g.legendary),
                             "3-enchant (Legendary) items.",
                         ),
                     ] {
@@ -3527,12 +3589,15 @@ impl CharactersPanel {
                                 )
                             })
                             .inner;
-                        let val_color = if value > 0 { Color32::WHITE } else { dim };
-                        let val_resp = ui.label(
-                            RichText::new(Self::format_count(value))
-                                .size(13.0)
-                                .color(val_color),
-                        );
+                        let (val_text, val_color) = match value {
+                            Some(v) => (
+                                Self::format_count(v),
+                                if v > 0 { Color32::WHITE } else { dim },
+                            ),
+                            None => ("...".to_string(), dim),
+                        };
+                        let val_resp =
+                            ui.label(RichText::new(val_text).size(13.0).color(val_color));
                         ui.end_row();
                         val_resp.hover_tip(hint);
                         lbl_resp.hover_tip(hint);
@@ -5148,5 +5213,15 @@ mod tests {
             panel.category_visible,
             [false, true, true, true, true, false, true]
         );
+    }
+
+    #[test]
+    fn items_found_falls_back_to_sync_when_db_path_unset() {
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+        let db = LootDatabase::open_in_memory().unwrap();
+        let ctx = egui::Context::default();
+        let counters = panel.load_items_found(&ctx, Some(&db), 42, false);
+        assert_eq!(counters, Some(ItemsFoundCounters::default()));
+        assert!(!panel.items_found_slot.is_pending());
     }
 }

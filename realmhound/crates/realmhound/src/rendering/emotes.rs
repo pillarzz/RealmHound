@@ -207,7 +207,7 @@ pub(crate) fn emote_catalog() -> Arc<Vec<EmoteCatalogEntry>> {
     let lock = CATALOG.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap();
     if let Some(catalog) = guard.as_ref() {
-        if !catalog.is_empty() {
+        if !catalog.is_empty() || get_asset_manager().is_loaded() {
             return Arc::clone(catalog);
         }
     }
@@ -236,7 +236,8 @@ pub(crate) fn catalog_lookup<'a>(
     if normalized.is_empty() {
         return None;
     }
-    catalog.iter().find(|entry| entry.code == normalized)
+    let idx = catalog.partition_point(|entry| entry.code.as_str() < normalized.as_str());
+    catalog.get(idx).filter(|entry| entry.code == normalized)
 }
 
 pub(crate) fn goofy_emote_id(catalog: &[EmoteCatalogEntry]) -> i32 {
@@ -448,6 +449,7 @@ enum CalloutDrawKind<'a> {
 pub(crate) fn draw_callout_text_right_aligned(
     ui: &egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
+    id_salt: egui::Id,
     right: f32,
     center_y: f32,
     prefix: &str,
@@ -523,16 +525,7 @@ pub(crate) fn draw_callout_text_right_aligned(
                     10.0,
                     color,
                 );
-                let resp = ui.interact(
-                    rect,
-                    egui::Id::new((
-                        "lf_callout_emote",
-                        rect.min.x.to_bits(),
-                        rect.min.y.to_bits(),
-                        idx,
-                    )),
-                    egui::Sense::hover(),
-                );
+                let resp = ui.interact(rect, id_salt.with(("emote", idx)), egui::Sense::hover());
                 resp.hover_tip(format!(":{}:", code));
             }
             CalloutDrawKind::UnownedEmote { galley, raw_width } => {
@@ -552,16 +545,7 @@ pub(crate) fn draw_callout_text_right_aligned(
                     14.0,
                     color,
                 );
-                let resp = ui.interact(
-                    rect,
-                    egui::Id::new((
-                        "lf_callout_emote_warn",
-                        rect.min.x.to_bits(),
-                        rect.min.y.to_bits(),
-                        idx,
-                    )),
-                    egui::Sense::hover(),
-                );
+                let resp = ui.interact(rect, id_salt.with(("warn", idx)), egui::Sense::hover());
                 resp.hover_tip(UNOWNED_EMOTE_TOOLTIP);
             }
         }
@@ -826,14 +810,14 @@ mod tests {
     fn resolve_callout_segments_checks_catalog_and_ownership() {
         let catalog = vec![
             EmoteCatalogEntry {
-                id: 49681,
-                code: "goofy".to_string(),
-                display_name: "Goofy".to_string(),
-            },
-            EmoteCatalogEntry {
                 id: 64935,
                 code: "confused_white_snake".to_string(),
                 display_name: "Confused White Snake".to_string(),
+            },
+            EmoteCatalogEntry {
+                id: 49681,
+                code: "goofy".to_string(),
+                display_name: "Goofy".to_string(),
             },
         ];
         let owned = [49681];

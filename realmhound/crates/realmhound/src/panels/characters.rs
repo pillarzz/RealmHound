@@ -3500,25 +3500,25 @@ impl CharactersPanel {
                 Icon::Bag(LootBagType::White.id()),
                 "White bag items found",
                 counters.map(|c| c.white_bag),
-                "How many white bag UT items your character obtained during its lifetime.",
+                "How many white bag UT items were tracked by RealmHound for this character.",
             ),
             (
                 Icon::Shiny,
                 "Shiny items found",
                 counters.map(|c| c.shiny),
-                "How many shiny UT items your character got during its lifetime.",
+                "How many shiny UT items were tracked by RealmHound for this character.",
             ),
             (
                 Icon::Bag(LootBagType::Orange.id()),
                 "ST items found",
                 counters.map(|c| c.st),
-                "How many ST items your character got during its lifetime.",
+                "How many ST items were tracked by RealmHound for this character.",
             ),
             (
                 Icon::Bag(LootBagType::Red.id()),
                 "Top tier items found",
                 counters.map(|c| c.top_tier),
-                "How many highest tier items your character got during its lifetime \
+                "How many highest tier items were tracked by RealmHound for this character \
                  (Weapons and Armors: T13-T14, Abilities and Rings: T7).",
             ),
         ];

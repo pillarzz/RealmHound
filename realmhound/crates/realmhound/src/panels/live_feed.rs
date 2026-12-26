@@ -6087,6 +6087,11 @@ impl LiveFeedPanel {
                     emotes::draw_callout_text_right_aligned(
                         ui,
                         sprite_renderer,
+                        egui::Id::new((
+                            "lf_callout",
+                            dungeon.timestamp.timestamp_micros(),
+                            &dungeon.dungeon_name,
+                        )),
                         content_right,
                         rect.center().y,
                         "📋 ",

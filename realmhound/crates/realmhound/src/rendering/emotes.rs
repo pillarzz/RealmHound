@@ -598,8 +598,8 @@ pub(crate) fn render_emote_selector(
     search: &mut String,
 ) -> Option<String> {
     let mut chosen = None;
-    ui.vertical(|ui| {
-        ui.add_space(4.0);
+    ui.add_space(4.0);
+    ui.indent((id_prefix, "emote_selector"), |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Search emotes:").small());
             ui.add(

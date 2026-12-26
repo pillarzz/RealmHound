@@ -3607,6 +3607,53 @@ impl RealmHoundApp {
         let search_id = egui::Id::new((id_prefix, "emote_search"));
         let mut emote_open: bool = ui.data_mut(|d| d.get_temp(open_id).unwrap_or(false));
         let mut emote_search: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
+        let action_anchor_id = egui::Id::new((id_prefix, "slang_action_anchor"));
+        // Screen-space Done/clear button anchor from the edit row, reused to
+        // align the saved-name action buttons directly underneath.
+        let (mut action_done_left, mut action_done_width, mut action_x_left): (f32, f32, f32) =
+            ui.data_mut(|d| d.get_temp(action_anchor_id).unwrap_or((0.0, 0.0, 0.0)));
+        if action_done_left <= 0.0 {
+            // Before any row is selected there is no Done button yet. Anchor the
+            // saved-name buttons where Done would be for the first listed name.
+            if let Some(first_disp) = overrides.keys().next() {
+                let spacing = ui.spacing().item_spacing.x;
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        first_disp.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                let done_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Done".to_string(),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + crate::shadcn_ui::SMALL_BUTTON_PADDING_X * 2.0;
+                let field_outer_w = options.field_width
+                    + (crate::shadcn_ui::COUNTED_TEXT_MARGIN_LEFT
+                        + crate::shadcn_ui::COUNTED_TEXT_MARGIN_RIGHT) as f32;
+                let mut left = ui.cursor().left()
+                    + 22.0
+                    + spacing
+                    + label_w
+                    + spacing
+                    + field_outer_w
+                    + spacing;
+                if options.enable_emotes {
+                    left += emotes::EMOTE_TOGGLE_BUTTON_WIDTH + spacing;
+                }
+                action_done_left = left;
+                action_done_width = done_w;
+                action_x_left = left + done_w + spacing;
+            }
+        }
 
         let catalog = options.enable_emotes.then(emotes::emote_catalog);
         let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
@@ -3633,183 +3680,190 @@ impl RealmHoundApp {
             }
         }
 
-        let selected_entry = if !selected.is_empty() {
-            entries
+        // Single editable row for the current selection. The edit buffer lives
+        // in temp memory (untrimmed) so multi-word overrides like "inf abyss"
+        // keep their interim spaces while typing; only a trimmed value is
+        // committed to the overrides map.
+        if !selected.is_empty() {
+            if let Some((disp, default_short)) = entries
                 .iter()
                 .find(|(d, _)| d.as_str() == selected.as_str())
-                .map(|(d, s)| (d.as_str(), s.as_str()))
-        } else {
-            None
-        };
+            {
+                let disp = disp.as_str();
+                let default_short = default_short.as_str();
+                if options.enable_emotes {
+                    self.dungeon_preview_name = Some(disp.to_string());
+                }
+                let buf_id = egui::Id::new((id_prefix, "slang_buffer"));
+                let buf_for_id = egui::Id::new((id_prefix, "slang_buffer_for"));
+                let buf_for: String = ui.data_mut(|d| d.get_temp(buf_for_id).unwrap_or_default());
+                let mut text: String = if buf_for == selected {
+                    ui.data_mut(|d| d.get_temp(buf_id).unwrap_or_default())
+                } else {
+                    overrides.get(disp).cloned().unwrap_or_default()
+                };
+                ui.add_space(4.0);
+                let mut toggle_emotes = false;
+                let mut close_editor = false;
+                let mut row_text_changed = false;
+                shadcn.field_row(ui, |ui| {
+                    self.render_picker_icon(ui, icon, disp, 22.0);
+                    ui.label(RichText::new(disp).strong());
+                    let hint = if default_short.is_empty() {
+                        "(no short name yet)"
+                    } else {
+                        default_short
+                    };
+                    if shadcn
+                        .text_edit_counted(
+                            ui,
+                            &mut text,
+                            options.char_limit,
+                            options.field_width,
+                            Some(hint),
+                        )
+                        .changed()
+                    {
+                        row_text_changed = true;
+                    }
+                    if options.enable_emotes {
+                        let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                        if emotes::render_emote_toggle_button(
+                            ui,
+                            shadcn,
+                            &mut self.sprite_renderer,
+                            catalog_ref,
+                        ) {
+                            toggle_emotes = true;
+                        }
+                    }
+                    let done_resp = shadcn.btn_small(ui, "Done");
+                    let x_resp = shadcn.btn_x(ui);
+                    action_done_left = done_resp.rect.left();
+                    action_done_width = done_resp.rect.width();
+                    action_x_left = x_resp.rect.left();
+                    if done_resp.clicked() || x_resp.clicked() {
+                        close_editor = true;
+                    }
+                });
 
-        if selected_entry.is_some() || !overrides.is_empty() {
-            let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                if toggle_emotes {
+                    emote_open = !emote_open;
+                }
+                if !close_editor && options.enable_emotes && emote_open {
+                    let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(code) = emotes::render_emote_selector(
+                        ui,
+                        shadcn,
+                        id_prefix,
+                        catalog_ref,
+                        &owned_emotes,
+                        &mut self.sprite_renderer,
+                        &mut emote_search,
+                    ) {
+                        if emotes::insert_emote_code_into_text(&mut text, &code, options.char_limit)
+                        {
+                            row_text_changed = true;
+                        }
+                    }
+                }
+
+                if row_text_changed {
+                    let t = text.trim();
+                    if t.is_empty() {
+                        overrides.remove(disp);
+                    } else {
+                        overrides.insert(disp.to_string(), t.to_string());
+                    }
+                    changed = true;
+                }
+                if close_editor {
+                    selected.clear();
+                    emote_open = false;
+                    emote_search.clear();
+                }
+                ui.data_mut(|d| {
+                    d.insert_temp(buf_id, text);
+                    d.insert_temp(buf_for_id, selected.clone());
+                });
+            }
+        }
+
+        // Existing overrides remain visible, editable, and removable.
+        if !overrides.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Custom names:").weak().small());
             let mut items: Vec<(String, String)> = overrides
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             items.sort();
+            let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
             let mut to_remove: Option<String> = None;
             let mut to_edit: Option<String> = None;
-
-            ui.add_space(4.0);
-            let num_cols = if options.enable_emotes { 5 } else { 4 };
-            egui::Grid::new((id_prefix, "slang_grid"))
-                .num_columns(num_cols)
-                .spacing([6.0, 4.0])
-                .show(ui, |ui| {
-                    // Single editable row for the current selection. The edit buffer lives
-                    // in temp memory (untrimmed) so multi-word overrides like "inf abyss"
-                    // keep their interim spaces while typing; only a trimmed value is
-                    // committed to the overrides map.
-                    if let Some((disp, default_short)) = selected_entry {
-                        if options.enable_emotes {
-                            self.dungeon_preview_name = Some(disp.to_string());
-                        }
-                        let buf_id = egui::Id::new((id_prefix, "slang_buffer"));
-                        let buf_for_id = egui::Id::new((id_prefix, "slang_buffer_for"));
-                        let buf_for: String =
-                            ui.data_mut(|d| d.get_temp(buf_for_id).unwrap_or_default());
-                        let mut text: String = if buf_for == selected {
-                            ui.data_mut(|d| d.get_temp(buf_id).unwrap_or_default())
-                        } else {
-                            overrides.get(disp).cloned().unwrap_or_default()
-                        };
-                        let mut toggle_emotes = false;
-                        let mut close_editor = false;
-                        let mut row_text_changed = false;
-
-                        ui.horizontal(|ui| {
-                            self.render_picker_icon(ui, icon, disp, 22.0);
-                            ui.label(RichText::new(disp).strong());
-                        });
-                        let hint = if default_short.is_empty() {
-                            "(no short name yet)"
-                        } else {
-                            default_short
-                        };
-                        if shadcn
-                            .text_edit_counted(
-                                ui,
-                                &mut text,
-                                options.char_limit,
-                                options.field_width,
-                                Some(hint),
-                            )
-                            .changed()
-                        {
-                            row_text_changed = true;
-                        }
-                        if options.enable_emotes
-                            && emotes::render_emote_toggle_button(
-                                ui,
-                                shadcn,
-                                &mut self.sprite_renderer,
-                                catalog_ref,
-                            )
-                        {
-                            toggle_emotes = true;
-                        }
-                        let done_clicked = shadcn.btn_small(ui, "Done").clicked();
-                        let x_clicked = shadcn.btn_x(ui).clicked();
-                        if done_clicked || x_clicked {
-                            close_editor = true;
-                        }
-                        ui.end_row();
-
-                        if toggle_emotes {
-                            emote_open = !emote_open;
-                        }
-                        if !close_editor && options.enable_emotes && emote_open {
-                            ui.label("");
-                            if let Some(code) = emotes::render_emote_selector(
-                                ui,
-                                shadcn,
-                                id_prefix,
-                                catalog_ref,
-                                &owned_emotes,
-                                &mut self.sprite_renderer,
-                                &mut emote_search,
-                            ) {
-                                if emotes::insert_emote_code_into_text(
-                                    &mut text,
-                                    &code,
-                                    options.char_limit,
-                                ) {
-                                    row_text_changed = true;
-                                }
-                            }
-                            ui.label("");
-                            ui.label("");
-                            ui.label("");
-                            ui.end_row();
-                        }
-
-                        if row_text_changed {
-                            let t = text.trim();
-                            if t.is_empty() {
-                                overrides.remove(disp);
-                            } else {
-                                overrides.insert(disp.to_string(), t.to_string());
-                            }
-                            changed = true;
-                        }
-                        if close_editor {
-                            selected.clear();
-                            emote_open = false;
-                            emote_search.clear();
-                        }
-                        ui.data_mut(|d| {
-                            d.insert_temp(buf_id, text);
-                            d.insert_temp(buf_for_id, selected.clone());
-                        });
+            for (disp, val) in items {
+                let mut edit_clicked = false;
+                let mut remove_clicked = false;
+                ui.horizontal(|ui| {
+                    // Fix the row height before adding shorter items (icons,
+                    // labels, inline emotes) so they center against the buttons.
+                    ui.set_min_height(crate::shadcn_ui::SMALL_BUTTON_HEIGHT);
+                    self.render_picker_icon(ui, icon, &disp, 18.0);
+                    ui.label(RichText::new(format!("{disp}  ->")).small());
+                    if options.enable_emotes && emotes::has_emote_codes(&val) {
+                        let color = ui.visuals().text_color();
+                        emotes::render_callout_text_ui(
+                            ui,
+                            &val,
+                            color,
+                            egui::FontId::proportional(12.0),
+                            catalog_ref,
+                            &owned_emotes,
+                            &mut self.sprite_renderer,
+                        );
+                    } else {
+                        ui.label(RichText::new(&val).small());
                     }
-
-                    // Existing overrides remain visible, editable, and removable.
-                    if !items.is_empty() {
-                        ui.label(RichText::new("Custom names:").weak().small());
-                        for _ in 1..num_cols {
-                            ui.label("");
+                    if action_done_left > 0.0 {
+                        let pad = action_done_left - ui.cursor().min.x;
+                        if pad > 0.0 {
+                            ui.add_space(pad);
                         }
-                        ui.end_row();
-
-                        for (disp, val) in items {
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(crate::shadcn_ui::SMALL_BUTTON_HEIGHT);
-                                self.render_picker_icon(ui, icon, &disp, 18.0);
-                                ui.label(RichText::new(format!("{disp}  ->")).small());
-                            });
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(crate::shadcn_ui::SMALL_BUTTON_HEIGHT);
-                                if options.enable_emotes && emotes::has_emote_codes(&val) {
-                                    let color = ui.visuals().text_color();
-                                    emotes::render_callout_text_ui(
-                                        ui,
-                                        &val,
-                                        color,
-                                        egui::FontId::proportional(12.0),
-                                        catalog_ref,
-                                        &owned_emotes,
-                                        &mut self.sprite_renderer,
-                                    );
-                                } else {
-                                    ui.label(RichText::new(&val).small());
-                                }
-                            });
-                            if options.enable_emotes {
-                                ui.label("");
+                        let edit_resp = shadcn.btn_small_sized(
+                            ui,
+                            "Edit",
+                            egui::vec2(action_done_width, crate::shadcn_ui::SMALL_BUTTON_HEIGHT),
+                        );
+                        if edit_resp.clicked() {
+                            edit_clicked = true;
+                        }
+                        if action_x_left > 0.0 {
+                            let pad = action_x_left - ui.cursor().min.x;
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                        }
+                        if shadcn.btn_x(ui).clicked() {
+                            remove_clicked = true;
+                        }
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if shadcn.btn_x(ui).clicked() {
+                                remove_clicked = true;
                             }
                             if shadcn.btn_small(ui, "Edit").clicked() {
-                                to_edit = Some(disp.clone());
+                                edit_clicked = true;
                             }
-                            if shadcn.btn_x(ui).clicked() {
-                                to_remove = Some(disp);
-                            }
-                            ui.end_row();
-                        }
+                        });
                     }
                 });
-
+                if edit_clicked {
+                    to_edit = Some(disp.clone());
+                }
+                if remove_clicked {
+                    to_remove = Some(disp);
+                }
+            }
             if let Some(k) = to_remove {
                 overrides.remove(&k);
                 if selected == k {
@@ -3836,6 +3890,10 @@ impl RealmHoundApp {
             d.insert_temp(sel_id, selected);
             d.insert_temp(open_id, emote_open);
             d.insert_temp(search_id, emote_search);
+            d.insert_temp(
+                action_anchor_id,
+                (action_done_left, action_done_width, action_x_left),
+            );
         });
         changed
     }

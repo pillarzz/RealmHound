@@ -1457,10 +1457,10 @@ pub struct LiveFeedPanel {
     dungeon_name_overrides: std::collections::BTreeMap<String, String>,
     /// Event short-name overrides. Mirrors `Settings.live_feed.event_name_overrides`.
     event_name_overrides: std::collections::BTreeMap<String, String>,
-    /// Emote object ids owned by the account, refreshed from `AccountData` each
+    /// Emote object ids owned by the account, shared from `AccountData` each
     /// frame. Used to decide whether `:code:` emote tags in callout previews
     /// render as sprites or raw code with a warning.
-    owned_wardrobe_ids: HashSet<i32>,
+    owned_wardrobe_ids: std::sync::Arc<Vec<i32>>,
     /// Alien Invasion callout prefixes / options. Mirror the matching
     /// `Settings.live_feed.alien_*` fields.
     alien_adept_prefix: String,
@@ -1617,7 +1617,7 @@ impl LiveFeedPanel {
             reward_mods: realmhound_core::settings::default_reward_mods(),
             dungeon_name_overrides: std::collections::BTreeMap::new(),
             event_name_overrides: std::collections::BTreeMap::new(),
-            owned_wardrobe_ids: HashSet::new(),
+            owned_wardrobe_ids: std::sync::Arc::new(Vec::new()),
             alien_adept_prefix: "adept wave".to_string(),
             alien_veteran_prefix: "veteran wave".to_string(),
             alien_wave4_boss: true,
@@ -6443,7 +6443,7 @@ impl Panel for LiveFeedPanel {
         self.awaiting_first_map = !self.has_captured_connection;
         let labels = ctx.labels;
         let account_data = ctx.account_data;
-        self.owned_wardrobe_ids = account_data.owned_wardrobe_ids.iter().copied().collect();
+        self.owned_wardrobe_ids = std::sync::Arc::clone(&account_data.owned_wardrobe_ids);
         let get_label = |char_id: i32| -> Option<String> { labels.get(&char_id).cloned() };
         let get_appearance = |char_id: i32| -> Option<(i32, u32, u32)> {
             crate::panels::character_appearance(account_data, char_id)

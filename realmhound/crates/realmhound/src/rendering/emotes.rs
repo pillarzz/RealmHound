@@ -231,14 +231,15 @@ pub(crate) fn goofy_emote_id(catalog: &[EmoteCatalogEntry]) -> i32 {
 
 pub(crate) fn owned_emote_matches<'a>(
     catalog: &'a [EmoteCatalogEntry],
-    owned: &HashSet<i32>,
+    owned: &[i32],
     query: &str,
 ) -> Vec<&'a EmoteCatalogEntry> {
+    let owned_set: HashSet<i32> = owned.iter().copied().collect();
     let raw_query = query.trim().trim_matches(':').trim().to_ascii_lowercase();
     let code_query = normalize_emote_code(query);
     catalog
         .iter()
-        .filter(|entry| owned.contains(&entry.id))
+        .filter(|entry| owned_set.contains(&entry.id))
         .filter(|entry| {
             raw_query.is_empty()
                 || entry.code.contains(&code_query)
@@ -305,7 +306,7 @@ pub(crate) enum ResolvedEmoteSegment<'a> {
 pub(crate) fn resolve_callout_segments<'a>(
     text: &'a str,
     catalog: &[EmoteCatalogEntry],
-    owned: &HashSet<i32>,
+    owned: &[i32],
 ) -> Vec<ResolvedEmoteSegment<'a>> {
     parse_emote_codes(text)
         .into_iter()
@@ -355,7 +356,7 @@ pub(crate) fn render_callout_text_ui(
     color: egui::Color32,
     font: egui::FontId,
     catalog: &[EmoteCatalogEntry],
-    owned: &HashSet<i32>,
+    owned: &[i32],
     sprite_renderer: &mut SpriteRenderer,
 ) {
     let segments = resolve_callout_segments(text, catalog, owned);
@@ -438,7 +439,7 @@ pub(crate) fn draw_callout_text_right_aligned(
     color: egui::Color32,
     font: egui::FontId,
     catalog: &[EmoteCatalogEntry],
-    owned: &HashSet<i32>,
+    owned: &[i32],
 ) -> egui::Rect {
     let mut items: Vec<CalloutDrawItem<'_>> = Vec::new();
     let prefix_galley = ui
@@ -687,7 +688,7 @@ mod tests {
                 display_name: "Confused White Snake".to_string(),
             },
         ];
-        let owned = HashSet::from([49681]);
+        let owned = [49681];
         let segments = resolve_callout_segments(
             "hi :goofy: :confused_white_snake: :unknown_code:",
             &catalog,
@@ -732,7 +733,7 @@ mod tests {
                 display_name: "Confused White Snake".to_string(),
             },
         ];
-        let owned = HashSet::from([1, 2]);
+        let owned = [1, 2];
         let codes = |query: &str| -> Vec<String> {
             owned_emote_matches(&catalog, &owned, query)
                 .into_iter()

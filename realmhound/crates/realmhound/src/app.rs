@@ -3664,15 +3664,7 @@ impl RealmHoundApp {
         }
 
         let catalog = options.enable_emotes.then(emotes::emote_catalog);
-        let owned_emotes: std::collections::HashSet<i32> = if options.enable_emotes {
-            self.account_data
-                .owned_wardrobe_ids
-                .iter()
-                .copied()
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
+        let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
         // Searchable dropdown to pick the entry to edit. Reuses the scrollable
         // floating picker so clicks/scroll behave like the Sound-tab pickers.
@@ -3953,7 +3945,7 @@ impl RealmHoundApp {
         shadcn: &crate::shadcn_ui::Shadcn,
         id_prefix: &str,
         catalog: &[emotes::EmoteCatalogEntry],
-        owned: &std::collections::HashSet<i32>,
+        owned: &[i32],
         sprite_renderer: &mut SpriteRenderer,
         search: &mut String,
     ) -> Option<String> {
@@ -4054,7 +4046,7 @@ impl RealmHoundApp {
         ui: &mut egui::Ui,
         lines: &[String],
         catalog: &[emotes::EmoteCatalogEntry],
-        owned: &std::collections::HashSet<i32>,
+        owned: &[i32],
         sprite_renderer: &mut SpriteRenderer,
     ) {
         let color = Color32::from_rgb(120, 220, 120);
@@ -4571,12 +4563,7 @@ impl RealmHoundApp {
             // Green preview at the top of every group in this tab.
             let dungeon_preview = Self::dungeon_callout_preview(&current, preview_dungeon);
             let emote_catalog = emotes::emote_catalog();
-            let owned_emotes: std::collections::HashSet<i32> = self
-                .account_data
-                .owned_wardrobe_ids
-                .iter()
-                .copied()
-                .collect();
+            let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
             shadcn.card(ui, "lf_callout_structure", "Callout Structure", |ui| {
                 Self::render_preview_with_emotes(

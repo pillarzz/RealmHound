@@ -10,7 +10,7 @@ use crate::ui_ext::HoverTooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText, ScrollArea};
 use realmhound_core::{
     assets::{
@@ -941,9 +941,9 @@ pub struct CombatHistoryPanel {
     /// Whether the last reload filled the whole window, i.e. more rows may exist
     /// past the ones currently loaded. Drives scroll-triggered load-more.
     has_more: bool,
-    /// Query used for the last successful reload, so a filter/search/date change
-    /// resets the paging window while a poll/grow reload preserves it.
-    last_query: Option<FightQuery>,
+    /// Filter state used for the last successful reload, so a filter/search/date
+    /// change resets the paging window while a poll/grow reload preserves it.
+    last_query: Option<CombatFilterKey>,
     /// Whether the last reload attempt failed (throttles retries).
     last_refresh_failed: bool,
     /// Show the Raw DMG column in the detail table.
@@ -1009,7 +1009,7 @@ pub struct CombatHistoryPanel {
     list_slot: crate::async_slot::AsyncSlot<ListLoadResult>,
     selections_slot: crate::async_slot::AsyncSlot<SelectionsLoadResult>,
     list_request_id: u64,
-    in_flight_list_query: Option<FightQuery>,
+    in_flight_list_query: Option<CombatFilterKey>,
     selections_request_id: u64,
     next_cursor: Option<FightCardCursor>,
     use_cursor_paging: bool,
@@ -1023,12 +1023,32 @@ pub struct CombatHistoryPanel {
     pending_combat_mutated: bool,
 }
 
+/// Stable identity for the active Combat History filters. Unlike [`FightQuery`],
+/// this stores the [`DateFilter`] itself rather than resolved millisecond
+/// bounds so relative ranges (`Today`, `ThisWeek`, `ThisMonth`) compare equal
+/// across frames while async queries are in flight or paginating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CombatFilterKey {
+    text: Option<String>,
+    dungeon: Option<String>,
+    boss_object_type: Option<i32>,
+    char_id: Option<i32>,
+    player_name: Option<String>,
+    participant_count: Option<i64>,
+    date: DateFilter,
+    groups: std::collections::HashSet<&'static str>,
+    filter_lone_fighter: bool,
+    filter_last_hero: bool,
+    filter_most_damage_taken: bool,
+    filter_close_calls: bool,
+}
+
 type ListLoadResult = Result<
     (
         u64,
         u64,
         u64,
-        FightQuery,
+        CombatFilterKey,
         bool,
         bool,
         Vec<FightSummary>,
@@ -1037,7 +1057,7 @@ type ListLoadResult = Result<
     ),
     String,
 >;
-type SelectionsLoadResult = Result<(u64, FightQuery, Vec<FightSelection>), String>;
+type SelectionsLoadResult = Result<(u64, CombatFilterKey, Vec<FightSelection>), String>;
 
 impl Default for CombatHistoryPanel {
     fn default() -> Self {
@@ -1268,6 +1288,24 @@ impl CombatHistoryPanel {
         self.needs_refresh = true;
     }
 
+    fn current_filter_key(&self) -> CombatFilterKey {
+        let t = self.search.trim();
+        CombatFilterKey {
+            text: (!t.is_empty()).then(|| t.to_string()),
+            dungeon: self.filter_dungeon.clone(),
+            boss_object_type: self.filter_boss.as_ref().map(|(t, _)| *t),
+            char_id: self.filter_char.as_ref().map(|(id, _)| *id),
+            player_name: self.filter_player.as_ref().map(|(n, ..)| n.clone()),
+            participant_count: self.filter_player_count,
+            date: self.filter_date,
+            groups: self.filter_groups.clone(),
+            filter_lone_fighter: self.filter_lone_fighter,
+            filter_last_hero: self.filter_last_hero,
+            filter_most_damage_taken: self.filter_most_damage_taken,
+            filter_close_calls: self.filter_close_calls,
+        }
+    }
+
     fn current_query(&self) -> FightQuery {
         let (after, before) = match self.filter_date {
             DateFilter::AllTime => (None, None),
@@ -1310,6 +1348,7 @@ impl CombatHistoryPanel {
         loot_db: Option<&LootDatabase>,
         egui_ctx: Option<&egui::Context>,
     ) -> bool {
+        let filter_key = self.current_filter_key();
         let query = self.current_query();
         if query
             .groups
@@ -1321,20 +1360,20 @@ impl CombatHistoryPanel {
             self.has_more = false;
             self.next_cursor = None;
             self.load_more_pending = false;
-            self.last_query = Some(query);
+            self.last_query = Some(filter_key);
             self.rebuild_loot_links(loot_db, egui_ctx);
             return true;
         }
         // A new filter/search/date starts the window fresh at one page; a poll or
         // scroll-triggered grow keeps the (possibly enlarged) window.
-        if self.last_query.as_ref() != Some(&query) {
+        if self.last_query.as_ref() != Some(&filter_key) {
             self.loaded_limit = PAGE_SIZE;
             self.next_cursor = None;
             self.load_more_pending = false;
             self.filtered_selection.clear();
         }
         if db.history_cards_ready().unwrap_or(false) {
-            let append = self.load_more_pending && self.last_query.as_ref() == Some(&query);
+            let append = self.load_more_pending && self.last_query.as_ref() == Some(&filter_key);
             let cursor = if append { self.next_cursor } else { None };
             return match db.list_fights_cursor(&query, cursor, PAGE_SIZE) {
                 Ok((list, next_cursor, has_more)) => {
@@ -1347,7 +1386,7 @@ impl CombatHistoryPanel {
                     self.use_cursor_paging = true;
                     self.has_more = has_more;
                     self.load_more_pending = false;
-                    self.last_query = Some(query);
+                    self.last_query = Some(filter_key);
                     self.rebuild_loot_links(loot_db, egui_ctx);
                     true
                 }
@@ -1366,7 +1405,7 @@ impl CombatHistoryPanel {
                 self.use_cursor_paging = false;
                 self.next_cursor = None;
                 self.load_more_pending = false;
-                self.last_query = Some(query);
+                self.last_query = Some(filter_key);
                 self.rebuild_loot_links(loot_db, egui_ctx);
                 true
             }
@@ -1380,6 +1419,7 @@ impl CombatHistoryPanel {
 
     fn dispatch_list_load(
         &mut self,
+        filter_key: CombatFilterKey,
         query: FightQuery,
         append: bool,
         cursor: Option<FightCardCursor>,
@@ -1390,7 +1430,7 @@ impl CombatHistoryPanel {
     ) {
         self.list_request_id = self.list_request_id.wrapping_add(1);
         let req_id = self.list_request_id;
-        self.in_flight_list_query = Some(query.clone());
+        self.in_flight_list_query = Some(filter_key.clone());
         let path = self.combat_db_path.clone();
         self.list_slot
             .spawn("combat-history-list", egui_ctx.clone(), move || {
@@ -1404,7 +1444,7 @@ impl CombatHistoryPanel {
                         req_id,
                         combat_rev,
                         loot_rev,
-                        query,
+                        filter_key,
                         append,
                         true,
                         rows,
@@ -1417,13 +1457,19 @@ impl CombatHistoryPanel {
                         .map_err(|e| format!("list_fights failed: {e}"))?;
                     let has_more = rows.len() as i64 >= limit;
                     Ok((
-                        req_id, combat_rev, loot_rev, query, false, false, rows, None, has_more,
+                        req_id, combat_rev, loot_rev, filter_key, false, false, rows, None,
+                        has_more,
                     ))
                 }
             });
     }
 
-    fn dispatch_selections_load(&mut self, query: FightQuery, egui_ctx: &egui::Context) {
+    fn dispatch_selections_load(
+        &mut self,
+        filter_key: CombatFilterKey,
+        query: FightQuery,
+        egui_ctx: &egui::Context,
+    ) {
         self.selections_request_id = self.selections_request_id.wrapping_add(1);
         let req_id = self.selections_request_id;
         let path = self.combat_db_path.clone();
@@ -1434,7 +1480,7 @@ impl CombatHistoryPanel {
                 let selections = db
                     .selections_matching(&query)
                     .map_err(|e| format!("selections_matching failed: {e}"))?;
-                Ok((req_id, query, selections))
+                Ok((req_id, filter_key, selections))
             });
     }
 
@@ -1684,14 +1730,14 @@ impl CombatHistoryPanel {
                     req_id,
                     fetched_combat_rev,
                     fetched_loot_rev,
-                    query,
+                    filter_key,
                     append,
                     used_cursor,
                     rows,
                     next_cursor,
                     has_more,
                 )) => {
-                    if req_id == self.list_request_id && query == self.current_query() {
+                    if req_id == self.list_request_id && filter_key == self.current_filter_key() {
                         if append {
                             self.summaries.extend(rows);
                         } else {
@@ -1701,7 +1747,7 @@ impl CombatHistoryPanel {
                         self.next_cursor = next_cursor;
                         self.has_more = has_more;
                         self.load_more_pending = false;
-                        self.last_query = Some(query);
+                        self.last_query = Some(filter_key);
                         self.last_refresh_failed = false;
                         self.last_combat_rev = Some(fetched_combat_rev);
                         self.last_loot_rev = Some(fetched_loot_rev);
@@ -1722,8 +1768,10 @@ impl CombatHistoryPanel {
         }
         if let Some(result) = self.selections_slot.poll() {
             match result {
-                Ok((req_id, query, selections)) => {
-                    if req_id == self.selections_request_id && query == self.current_query() {
+                Ok((req_id, filter_key, selections)) => {
+                    if req_id == self.selections_request_id
+                        && filter_key == self.current_filter_key()
+                    {
                         if self.pending_select_all {
                             self.selected_for_delete.extend(selections.iter().cloned());
                             self.pending_select_all = false;
@@ -1763,6 +1811,7 @@ impl CombatHistoryPanel {
             if self.last_refresh_failed && !poll_due {
                 return;
             }
+            let filter_key = self.current_filter_key();
             let query = self.current_query();
             if query
                 .groups
@@ -1778,7 +1827,7 @@ impl CombatHistoryPanel {
                 self.next_cursor = None;
                 self.load_more_pending = false;
                 self.pending_select_all = false;
-                self.last_query = Some(query);
+                self.last_query = Some(filter_key);
                 self.needs_refresh = false;
                 self.last_refresh_failed = false;
                 self.last_combat_rev = Some(data_revs.combat);
@@ -1787,8 +1836,8 @@ impl CombatHistoryPanel {
                 return;
             }
             if !self.combat_db_path.as_os_str().is_empty() {
-                if self.in_flight_list_query.as_ref() != Some(&query) {
-                    let is_same_query = self.last_query.as_ref() == Some(&query);
+                if self.in_flight_list_query.as_ref() != Some(&filter_key) {
+                    let is_same_query = self.last_query.as_ref() == Some(&filter_key);
                     if !is_same_query {
                         self.loaded_limit = PAGE_SIZE;
                         self.next_cursor = None;
@@ -1799,6 +1848,7 @@ impl CombatHistoryPanel {
                     let append = self.load_more_pending && self.use_cursor_paging && is_same_query;
                     let cursor = if append { self.next_cursor } else { None };
                     self.dispatch_list_load(
+                        filter_key,
                         query,
                         append,
                         cursor,
@@ -2234,8 +2284,9 @@ impl CombatHistoryPanel {
                         self.selected_for_delete.extend(filtered);
                     } else if !self.combat_db_path.as_os_str().is_empty() {
                         self.pending_select_all = true;
+                        let filter_key = self.current_filter_key();
                         let query = self.current_query();
-                        self.dispatch_selections_load(query, ui.ctx());
+                        self.dispatch_selections_load(filter_key, query, ui.ctx());
                     } else if let Some(db) = ctx.combat_database {
                         if let Ok(sels) = db.selections_matching(&self.current_query()) {
                             self.selected_for_delete.extend(sels.iter().cloned());
@@ -2296,7 +2347,7 @@ impl CombatHistoryPanel {
                             if matches!(self.filter_date, DateFilter::Custom { .. }) {
                                 self.filter_date
                             } else {
-                                let today = Utc::now().date_naive();
+                                let today = Local::now().date_naive();
                                 DateFilter::Custom {
                                     start: today - chrono::Duration::days(30),
                                     end: today,
@@ -2664,13 +2715,22 @@ impl CombatHistoryPanel {
                     self.needs_refresh = true;
                 }
 
-                shadcn.band_divider(ui);
-
                 // Batch-delete control. Per-card checkboxes are
                 // always visible; deletion acts on the current selection. The
                 // filtered-delete flow is now: filter -> Select filtered ->
                 // Delete selected.
                 let n = self.selected_for_delete.len();
+                if self
+                    .status_message
+                    .as_ref()
+                    .is_some_and(|(_, time, _)| time.elapsed().as_secs() >= 5)
+                {
+                    self.status_message = None;
+                }
+                if n > 0 || self.status_message.is_some() {
+                    shadcn.band_divider(ui);
+                }
+
                 if n > 0 && shadcn.btn(ui, format!("Delete selected ({n})")).clicked() {
                     let sels: Vec<FightSelection> =
                         self.selected_for_delete.iter().cloned().collect();
@@ -2691,16 +2751,19 @@ impl CombatHistoryPanel {
                     }
                 }
 
-                if let Some((msg, time, is_err)) = &self.status_message {
-                    if time.elapsed().as_secs() < 5 {
-                        let color = if *is_err { Color32::LIGHT_RED } else { Color32::GREEN };
-                        ui.label(RichText::new(msg).color(color));
-                    } else {
-                        self.status_message = None;
-                    }
+                if let Some((msg, _, is_err)) = &self.status_message {
+                    let color = if *is_err { Color32::LIGHT_RED } else { Color32::GREEN };
+                    ui.label(RichText::new(msg).color(color));
                 }
 
-                shadcn.band_divider(ui);
+                let has_filter_chips = self.filter_dungeon.is_some()
+                    || self.filter_boss.is_some()
+                    || self.filter_char.is_some()
+                    || self.filter_player.is_some()
+                    || self.filter_player_count.is_some();
+                if has_filter_chips {
+                    shadcn.band_divider(ui);
+                }
 
                 // Active filter chips (icon + name pills, matching Loot History).
                 let portal_map = get_dungeon_portal_map();
@@ -7394,5 +7457,132 @@ mod my_performance_summons_tests {
         let (names, tooltip) = summon_source_labels(&[]);
         assert!(names.is_empty());
         assert!(tooltip.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod async_date_filter_tests {
+    use super::*;
+    use realmhound_core::combat::CompletedFight;
+
+    fn fight_at(started_at: i64, boss_name: &str) -> CompletedFight {
+        CompletedFight {
+            started_at,
+            ended_at: started_at + 30_000,
+            dungeon: "The Shatters".to_string(),
+            dungeon_entered_at: None,
+            dungeon_modifiers: Vec::new(),
+            map_seed: 1,
+            boss_object_type: 8200,
+            boss_name: boss_name.to_string(),
+            boss_max_hp: 100_000,
+            boss_start_hp: 100_000,
+            local_object_id: 1,
+            local_char_id: 1,
+            killed: true,
+            reached_zero: true,
+            joined_late: false,
+            encounter_id: None,
+            encounter_run_id: None,
+            local_close_calls: 0,
+            aux_member_count: None,
+            spirits: 0,
+            boss_uptime_ms: 30_000,
+            leisurely: false,
+            petless: false,
+            spectral_hm: false,
+            shatters_hm: false,
+            boosts: Vec::new(),
+            abilities: Vec::new(),
+            participants: Vec::new(),
+        }
+    }
+
+    fn settle_list(
+        panel: &mut CombatHistoryPanel,
+        reader: &CombatDatabase,
+        revs: crate::panels::DataRevisions,
+        ctx: &egui::Context,
+    ) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            panel.maybe_refresh(reader, None, revs, ctx);
+            if !panel.needs_refresh && !panel.list_slot.is_pending() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "combat history async list load did not settle"
+            );
+            // Advance wall clock between frames so relative DateFilter bounds change.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn relative_date_filter_settles_and_recovers_after_none_to_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("combat.db");
+        let mut writer = CombatDatabase::open_writer(&path).unwrap();
+        let now_ms = Local::now().timestamp_millis();
+        let three_days_ago_ms = now_ms - chrono::Duration::days(3).num_milliseconds();
+        writer
+            .insert_fight(&fight_at(three_days_ago_ms, "Old Boss"))
+            .unwrap();
+        writer
+            .insert_fight(&fight_at(now_ms, "Today Boss"))
+            .unwrap();
+        let reader = CombatDatabase::open_reader_at(&path).unwrap();
+
+        let mut panel = CombatHistoryPanel::default();
+        panel.combat_db_path = path;
+        let ctx = egui::Context::default();
+        let revs = crate::panels::DataRevisions {
+            combat: 1,
+            ..Default::default()
+        };
+
+        // Baseline: AllTime loads both fights.
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.summaries.len(), 2);
+
+        // Switching to Today must apply asynchronously without dropping or respawning.
+        panel.filter_date = DateFilter::Today;
+        panel.needs_refresh = true;
+        let req_before = panel.list_request_id;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.list_request_id, req_before + 1);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].boss_name, "Today Boss");
+
+        // Selecting None clears the list; returning to All while Today is active
+        // must repopulate with today's fight.
+        panel.filter_groups.clear();
+        panel.filter_groups.insert(NO_GROUPS_KEY);
+        panel.needs_refresh = true;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert!(panel.summaries.is_empty());
+
+        panel.filter_groups.clear();
+        panel.needs_refresh = true;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].boss_name, "Today Boss");
+
+        // Async "Select All" under Today must also accept its result across ticks.
+        panel.pending_select_all = true;
+        let filter_key = panel.current_filter_key();
+        let query = panel.current_query();
+        panel.dispatch_selections_load(filter_key, query, &ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while panel.pending_select_all {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.maybe_refresh(&reader, None, revs, &ctx);
+            assert!(
+                Instant::now() < deadline,
+                "async selections load did not settle"
+            );
+        }
+        assert_eq!(panel.selected_for_delete.len(), 1);
     }
 }

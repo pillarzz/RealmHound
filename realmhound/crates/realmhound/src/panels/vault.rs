@@ -253,6 +253,9 @@ impl VaultPanel {
                 api_char.pet.as_mut().unwrap()
             };
             if let Some(cached_pet) = cached_pet {
+                if cached_pet.inventory_slots > 0 {
+                    pet.inventory_slots = cached_pet.inventory_slots;
+                }
                 if cached_pet.inventory.len() > pet.inventory.len() {
                     pet.inventory
                         .resize(cached_pet.inventory.len(), PetInventoryItem::empty());

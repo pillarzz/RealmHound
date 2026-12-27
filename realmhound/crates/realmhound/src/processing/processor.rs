@@ -18,8 +18,9 @@ use realmhound_core::{
     session::{AccountVerifyResult, HelloAction},
     stats::{
         exalt_proficiency::mastery_dmg_tenths, extract_account_identity, extract_encounter_spawns,
-        extract_inventory_changes, extract_pet_identity, extract_pet_inventory_updates,
-        parse_player_appearance, parse_player_inventory, shot_damage_bonus, ShotDamageBonus,
+        extract_inventory_changes, extract_pet_backpack_slots, extract_pet_identity,
+        extract_pet_inventory_updates, parse_player_appearance, parse_player_inventory,
+        shot_damage_bonus, ShotDamageBonus,
     },
     stream::{parse_tcp_segment, ConnectionKey, TcpReassembler},
     thanks::AreaUnlockKind,
@@ -3105,7 +3106,8 @@ impl PacketProcessor {
     fn apply_pet_object(&mut self, status: &realmhound_core::protocol::data::ObjectStatusData) {
         let updates = extract_pet_inventory_updates(status);
         let identity = extract_pet_identity(status);
-        if updates.is_empty() && identity.is_empty() {
+        let backpack_slots = extract_pet_backpack_slots(status);
+        if updates.is_empty() && identity.is_empty() && backpack_slots.is_none() {
             return;
         }
         let Some(char_id) = self.session.player.char_id else {
@@ -3125,6 +3127,21 @@ impl PacketProcessor {
         ) {
             changed = true;
         }
+        if let Some(slots) = backpack_slots {
+            if self.account_data.characters_mut().set_pet_inventory_slots(
+                pet_instance_id,
+                seasonal,
+                slots,
+            ) {
+                tracing::debug!(
+                    "[PET] Updated pet_instance_id={} (seasonal={}) inventory_slots={}",
+                    pet_instance_id,
+                    seasonal,
+                    slots
+                );
+                changed = true;
+            }
+        }
         for u in &updates {
             if self
                 .account_data
@@ -3143,7 +3160,7 @@ impl PacketProcessor {
         if changed {
             self.account_data.bump_generation();
             self.char_view_gen += 1;
-            if !updates.is_empty() {
+            if !updates.is_empty() || backpack_slots.is_some() {
                 self.inventory_gen += 1;
             }
         }
@@ -3713,6 +3730,16 @@ impl PacketProcessor {
                 self.live_stat_raw.clear();
                 self.account_data.characters_mut().mark_live(char_id);
                 self.char_view_gen += 1;
+
+                // Seed active_pet_instance_id from the character cache when
+                // ActivePetUpdate hasn't been sent on map entry.
+                if self.session.player.active_pet_instance_id.is_none() {
+                    if let Some((pet_instance_id, _seasonal)) =
+                        self.account_data.characters.pet_info(char_id)
+                    {
+                        self.session.player.active_pet_instance_id = Some(pet_instance_id);
+                    }
+                }
 
                 // Update PCStats
                 if !pc_stats.is_empty() {

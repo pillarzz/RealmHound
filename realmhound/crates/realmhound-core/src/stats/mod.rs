@@ -34,7 +34,8 @@ pub use fame_bonus::{
 };
 pub use inventory::{
     extract_account_identity, extract_encounter_spawns, extract_inventory_changes,
-    extract_pet_identity, extract_pet_inventory_updates, has_inventory_stats,
-    parse_player_appearance, parse_player_inventory, AccountIdentity, EncounterSpawn, PetIdentity,
-    PetSlotUpdate, PlayerAppearanceUpdate, PlayerInventoryUpdate, VaultSlotChange,
+    extract_pet_backpack_slots, extract_pet_identity, extract_pet_inventory_updates,
+    has_inventory_stats, parse_player_appearance, parse_player_inventory, AccountIdentity,
+    EncounterSpawn, PetIdentity, PetSlotUpdate, PlayerAppearanceUpdate, PlayerInventoryUpdate,
+    VaultSlotChange,
 };

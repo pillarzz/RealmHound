@@ -2756,7 +2756,9 @@ impl TreasuryPanel {
                         };
                         pets.values()
                             .filter(|p| p.has_inventory())
-                            .flat_map(|p| p.inventory.iter())
+                            .flat_map(|p| {
+                                p.inventory.iter().take(p.inventory_slots.max(0) as usize)
+                            })
                             // Pet items carry no enchant data -> rarity bucket None.
                             .filter(|i| {
                                 am.items_match(i.item_id, filter_id) && self.props.passes_rarity(0)
@@ -2824,6 +2826,7 @@ impl TreasuryPanel {
                             .map(|p| {
                                 p.inventory
                                     .iter()
+                                    .take(p.inventory_slots.max(0) as usize)
                                     .filter(|i| {
                                         // Pet items carry no enchant data -> rarity bucket None.
                                         i.item_id >= 0 && self.item_instance_matches(i.item_id, 0)

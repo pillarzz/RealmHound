@@ -271,6 +271,16 @@ pub fn extract_pet_identity(status: &ObjectStatusData) -> PetIdentity {
     }
 }
 
+/// Extract unlocked pet backpack slot count (`PetBackpackSlots`, stat 148)
+/// from an entity status, if present.
+pub fn extract_pet_backpack_slots(status: &ObjectStatusData) -> Option<i32> {
+    status
+        .stats
+        .iter()
+        .find(|s| s.stat_type == StatType::PetBackpackSlots)
+        .map(|s| s.stat_value)
+}
+
 /// A single pet inventory slot update.
 #[derive(Debug, Clone)]
 pub struct PetSlotUpdate {
@@ -648,5 +658,14 @@ mod tests {
         let status = make_status(vec![stat(StatType::MaxHP, 500)]);
         let id = extract_pet_identity(&status);
         assert!(id.is_empty());
+    }
+
+    #[test]
+    fn extract_pet_backpack_slots_reads_stat_148() {
+        let status = make_status(vec![stat(StatType::PetBackpackSlots, 4)]);
+        assert_eq!(extract_pet_backpack_slots(&status), Some(4));
+
+        let empty = make_status(vec![stat(StatType::MaxHP, 500)]);
+        assert_eq!(extract_pet_backpack_slots(&empty), None);
     }
 }

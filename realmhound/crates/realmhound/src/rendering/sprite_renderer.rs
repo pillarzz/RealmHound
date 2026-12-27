@@ -5484,6 +5484,7 @@ impl SpriteRenderer {
         };
         let label = egui::RichText::new("Shiny").small().color(text_color);
         let shiny = self.ensure_shiny_slot(ui.ctx());
+        let height = shadcn.control_height();
         let resp = ui
             .scope(|ui| {
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
@@ -5497,7 +5498,12 @@ impl SpriteRenderer {
                 } else {
                     egui::Button::new(label)
                 };
-                ui.add(btn.fill(fill).stroke(stroke).corner_radius(4.0))
+                ui.add(
+                    btn.fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(0.0, height)),
+                )
             })
             .inner
             .hover_tip(tooltip);

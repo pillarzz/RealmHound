@@ -566,10 +566,7 @@ pub(crate) fn render_emote_toggle_button(
 ) -> bool {
     let (fill, stroke) = shadcn.small_button_colors();
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(
-            EMOTE_TOGGLE_BUTTON_WIDTH,
-            crate::shadcn_ui::SMALL_BUTTON_HEIGHT,
-        ),
+        egui::vec2(EMOTE_TOGGLE_BUTTON_WIDTH, shadcn.control_height()),
         egui::Sense::click(),
     );
     ui.painter()

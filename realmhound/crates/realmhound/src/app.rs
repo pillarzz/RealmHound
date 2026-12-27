@@ -3807,7 +3807,7 @@ impl RealmHoundApp {
                 ui.horizontal(|ui| {
                     // Fix the row height before adding shorter items (icons,
                     // labels, inline emotes) so they center against the buttons.
-                    ui.set_min_height(crate::shadcn_ui::SMALL_BUTTON_HEIGHT);
+                    ui.set_min_height(shadcn.control_height());
                     self.render_picker_icon(ui, icon, &disp, 18.0);
                     ui.label(RichText::new(format!("{disp}  ->")).small());
                     if options.enable_emotes && emotes::has_emote_codes(&val) {
@@ -3832,7 +3832,7 @@ impl RealmHoundApp {
                         let edit_resp = shadcn.btn_small_sized(
                             ui,
                             "Edit",
-                            egui::vec2(action_done_width, crate::shadcn_ui::SMALL_BUTTON_HEIGHT),
+                            egui::vec2(action_done_width, shadcn.control_height()),
                         );
                         if edit_resp.clicked() {
                             edit_clicked = true;

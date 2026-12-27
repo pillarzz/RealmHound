@@ -24,7 +24,7 @@ pub use history_cards::FightCardCursor;
 pub use maintenance::RepairBatch;
 
 /// Database schema version for migrations.
-pub const SCHEMA_VERSION: i32 = 74;
+pub const SCHEMA_VERSION: i32 = 75;
 
 /// Highest combat-history schema version this build can validate and open. Used
 /// by flat-layout migration to reject databases written by a newer build.
@@ -2011,12 +2011,12 @@ impl CombatDatabase {
             tx.execute_batch("PRAGMA user_version = 73")?;
             tx.commit()?;
         }
-        if from_version < 74 {
-            // v73 -> v74: Jewel Angler (34520) is now a Sunken Treasure add-on
-            // aggregated into its card, not its own fight. Remove historical
-            // standalone Jewel Angler add cards.
-            self.purge_fights_by_type(&[34520])?;
-            self.conn.execute_batch("PRAGMA user_version = 74")?;
+        if from_version < 75 {
+            // v74 -> v75: historical standalone Jewel Angler (34520) rows fold
+            // into their Sunken Treasure (34519) encounter card instead of
+            // being deleted.
+            self.regroup_sunken_treasure_rows()?;
+            self.conn.execute_batch("PRAGMA user_version = 75")?;
         }
         Ok(())
     }
@@ -8196,41 +8196,84 @@ mod tests {
     }
 
     #[test]
-    fn v73_upgrade_purges_historical_jewel_angler_add_cards() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("combat.db");
-        let mut db = CombatDatabase::open_writer(&path).unwrap();
-        let mut treasure = sample_fight();
-        treasure.dungeon = "Realm".into();
-        treasure.boss_object_type = 34519;
-        treasure.boss_name = "Sunken Treasure".into();
-        treasure.local_char_id = 1;
-        treasure.map_seed = 42;
-        let treasure_id = db.insert_fight(&treasure).unwrap();
-        let mut angler = sample_fight();
-        angler.dungeon = "Realm".into();
-        angler.boss_object_type = 34520;
-        angler.boss_name = "Jewel Angler".into();
-        angler.local_char_id = 1;
-        angler.map_seed = 42;
-        let angler_id = db.insert_fight(&angler).unwrap();
-        db.conn
-            .execute_batch("DELETE FROM historical_repairs; PRAGMA user_version = 73")
-            .unwrap();
-        db.close().unwrap();
+    fn v74_upgrade_folds_historical_jewel_anglers_into_sunken_treasure_card() {
+        for old_version in [73, 74] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("combat.db");
+            let mut db = CombatDatabase::open_writer(&path).unwrap();
+            let mut treasure = sample_fight();
+            treasure.dungeon = "Realm".into();
+            treasure.boss_object_type = 34519;
+            treasure.boss_name = "Sunken Treasure".into();
+            treasure.local_char_id = 1;
+            treasure.map_seed = 42;
+            treasure.started_at = 1_000;
+            treasure.ended_at = 5_000;
+            let treasure_id = db.insert_fight(&treasure).unwrap();
+            let mut angler_ids = Vec::new();
+            for (idx, (start, end)) in [(1_100, 2_000), (1_500, 2_300)].into_iter().enumerate() {
+                let mut angler = sample_fight();
+                angler.dungeon = "Realm".into();
+                angler.boss_object_type = 34520;
+                angler.boss_name = "Jewel Angler".into();
+                angler.local_char_id = 1;
+                angler.map_seed = 42;
+                angler.started_at = start;
+                angler.ended_at = end;
+                angler_ids.push((idx, db.insert_fight(&angler).unwrap()));
+            }
+            db.conn
+                .execute_batch(&format!(
+                    "DELETE FROM historical_repairs; PRAGMA user_version = {old_version}"
+                ))
+                .unwrap();
+            db.close().unwrap();
 
-        let mut db = CombatDatabase::open_writer(&path).unwrap();
-        assert!(db.has_legacy_repairs().unwrap());
-        finish_recurring_repairs(&mut db, None);
-        assert!(
-            db.fight_detail(treasure_id).unwrap().is_some(),
-            "Sunken Treasure card must be preserved"
-        );
-        assert!(
-            db.fight_detail(angler_id).unwrap().is_none(),
-            "historical standalone Jewel Angler card must be purged"
-        );
-        assert_eq!(db.fight_count().unwrap(), 1);
+            let mut db = CombatDatabase::open_writer(&path).unwrap();
+            assert!(db.has_legacy_repairs().unwrap());
+            finish_recurring_repairs(&mut db, None);
+
+            let jewel_count: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fights WHERE boss_object_type = 34520",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(jewel_count, 2, "historical Jewel Anglers must be kept");
+            let distinct_runs: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT encounter_run_id) FROM fights
+                     WHERE id IN (SELECT id FROM fights WHERE boss_object_type IN (34519,34520))",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(distinct_runs, 1, "all rows must share one encounter run");
+            let encounter_rows: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fights
+                     WHERE id IN (SELECT id FROM fights WHERE boss_object_type IN (34519,34520))
+                       AND encounter_id = 'sunken_treasure'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(encounter_rows, 3);
+            assert!(db.fight_detail(treasure_id).unwrap().is_some());
+            for (_, id) in angler_ids {
+                let encounter: Option<String> = db
+                    .conn
+                    .query_row("SELECT encounter_id FROM fights WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(encounter.as_deref(), Some("sunken_treasure"));
+            }
+        }
     }
 
     #[test]
@@ -8376,7 +8419,8 @@ mod tests {
                 );
                 let mut current = checkpoints(&db);
                 current.retain(|row| {
-                    row.0 != "legacy-combat-072-classify" && row.0 != "legacy-combat-074-purge"
+                    row.0 != "legacy-combat-072-classify"
+                        && row.0 != "legacy-combat-075-group-sunken"
                 });
                 assert_eq!(current, saved, "v{version} repair checkpoints changed");
                 assert_eq!(

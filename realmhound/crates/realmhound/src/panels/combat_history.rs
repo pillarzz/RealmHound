@@ -5578,8 +5578,37 @@ impl CombatHistoryPanel {
                             RichText::new(name)
                         };
                         ui.label(text);
-                        // Pet sprite display is temporarily excluded: it
-                        // rendered the wrong sprite (health potion).
+                        if let Some(ref pet) = p.pet {
+                            let am = get_asset_manager();
+                            // Legacy fights stored base PetType (class "Pet"), which
+                            // has no sprite and renders as a health pot; only draw
+                            // resolved pet skins.
+                            let is_renderable = pet.pet_type > 0
+                                && am.object_class(pet.pet_type).as_deref() != Some("Pet");
+                            if is_renderable {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ctx.sprite_renderer
+                                    .draw_sprite_in_rect(ui, pet.pet_type, rect);
+                                let pet_name = am
+                                    .object_name(pet.pet_type)
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| "Pet".to_string());
+                                let tip = if pet.abilities.is_empty() {
+                                    pet_name
+                                } else {
+                                    let abilities: Vec<&str> = pet
+                                        .abilities
+                                        .iter()
+                                        .map(|&a| realmhound_core::api::pet_ability_name(a))
+                                        .collect();
+                                    format!("{pet_name}\n{}", abilities.join(" / "))
+                                };
+                                resp.hover_tip(tip);
+                            }
+                        }
                     });
                     track(name_resp.response.rect, &mut row_rect);
 

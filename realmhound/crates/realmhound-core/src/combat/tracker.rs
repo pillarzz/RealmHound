@@ -348,8 +348,12 @@ pub struct DeathBroadcast {
 /// just before a boss dies still shows.
 #[derive(Debug, Clone, Default)]
 struct PetTrack {
-    /// Pet sprite / skin id (StatType::PetType).
+    /// Pet skin id (`StatType::SkinId`, 25); 0 if not reported.
+    pet_skin: i32,
+    /// Pet base type id (`StatType::PetType`, 83); fallback when `pet_skin == 0`.
     pet_type: i32,
+    /// Owner player's `object_id` (`StatType::PetOwnerObjectId`, 114); 0 if absent.
+    owner_id: i32,
     /// Pet ability type ids in slot order (0 = unused).
     pet_abilities: [i32; 3],
     /// player object id -> number of observations this pet was nearest to them.
@@ -499,8 +503,10 @@ struct TrackedObject {
     /// Whether this object is a pet (carries a PetType stat); pets follow their
     /// owner and are associated to a player by proximity.
     is_pet: bool,
-    /// Pet sprite / skin id (StatType::PetType); 0 when not a pet.
+    /// Pet base type id (StatType::PetType); 0 when not a pet.
     pet_type: i32,
+    /// Owner player's `object_id` (StatType::PetOwnerObjectId); 0 when unknown.
+    pet_owner_id: i32,
     /// Pet ability type ids (StatType::Pet{First,Second,Third}AbilityType);
     /// 0 in unused slots.
     pet_abilities: [i32; 3],
@@ -546,6 +552,7 @@ impl Default for TrackedObject {
             last_y: 0.0,
             is_pet: false,
             pet_type: 0,
+            pet_owner_id: 0,
             pet_abilities: [0; 3],
             is_boss_cache: None,
         }
@@ -2285,6 +2292,7 @@ impl CombatTracker {
         // Reset pet state: a recycled object ID must not inherit a prior pet.
         entry.is_pet = false;
         entry.pet_type = 0;
+        entry.pet_owner_id = 0;
         entry.pet_abilities = [0; 3];
         self.pet_tracks.remove(&object_id);
         apply_stats(entry, status, time_ms);
@@ -3910,6 +3918,9 @@ impl CombatTracker {
         if !o.is_pet || o.pet_type == 0 {
             return false;
         }
+        if o.pet_owner_id > 0 {
+            return o.pet_owner_id == self.local_object_id;
+        }
         let mine = self.local_snapshot.pet_type;
         if mine != 0 {
             return o.pet_type == mine;
@@ -5047,7 +5058,11 @@ impl CombatTracker {
                     let is_pet = o.is_pet && o.pet_type != 0;
                     (
                         if is_pet {
-                            self.local_pet_identity(o.pet_type)
+                            if o.skin_id > 0 {
+                                o.skin_id
+                            } else {
+                                self.local_pet_identity(o.pet_type)
+                            }
                         } else {
                             0
                         },
@@ -6242,52 +6257,107 @@ impl CombatTracker {
         }
     }
 
-    /// Record a proximity observation for a pet: upsert its identity and add a
-    /// vote to the nearest player object within `PET_ASSOC_MAX_DIST`. Called on every pet spawn / status tick.
     fn record_pet_observation(&mut self, pet_id: i32) {
-        let (px, py, pet_type, pet_abilities) = match self.objects.get(&pet_id) {
-            Some(o) => (o.last_x, o.last_y, o.pet_type, o.pet_abilities),
+        let (px, py, skin_id, pet_type, owner_id, pet_abilities) = match self.objects.get(&pet_id) {
+            Some(o) => (
+                o.last_x,
+                o.last_y,
+                o.skin_id,
+                o.pet_type,
+                o.pet_owner_id,
+                o.pet_abilities,
+            ),
             None => return,
         };
-        // Nearest active player object (excluding the pet itself).
-        let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
-        let mut best: Option<(i32, f32)> = None;
-        for (&oid, &(ox, oy)) in &self.active_player_pos {
-            if oid == pet_id {
-                continue;
-            }
-            let dx = ox - px;
-            let dy = oy - py;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= max_dist_sq && best.map_or(true, |(_, bd)| dist_sq < bd) {
-                best = Some((oid, dist_sq));
-            }
-        }
         let track = self.pet_tracks.entry(pet_id).or_default();
+        if skin_id > 0 {
+            track.pet_skin = skin_id;
+        }
         if pet_type != 0 {
             track.pet_type = pet_type;
+        }
+        if owner_id > 0 {
+            track.owner_id = owner_id;
         }
         if pet_abilities.iter().any(|&a| a != 0) {
             track.pet_abilities = pet_abilities;
         }
-        if let Some((player_id, _)) = best {
-            *track.votes.entry(player_id).or_insert(0) += 1;
+        // Proximity voting is only needed when the server didn't report PetOwnerObjectId (114).
+        if track.owner_id == 0 {
+            let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
+            let mut best: Option<(i32, f32)> = None;
+            for (&oid, &(ox, oy)) in &self.active_player_pos {
+                if oid == pet_id {
+                    continue;
+                }
+                let dx = ox - px;
+                let dy = oy - py;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= max_dist_sq && best.map_or(true, |(_, bd)| dist_sq < bd) {
+                    best = Some((oid, dist_sq));
+                }
+            }
+            if let Some((player_id, _)) = best {
+                *track.votes.entry(player_id).or_insert(0) += 1;
+            }
         }
     }
 
-    /// Attach each tracked pet to the participant it most often followed. Greedy by vote count with deterministic tie-breaks; each pet and
-    /// each player is matched at most once.
+    /// Attach each tracked pet to its owner: deterministically via
+    /// `PetOwnerObjectId` (114) first, falling back to proximity votes for
+    /// legacy captures without stat 114.
     fn assign_pets(&self, participants: &mut [FightParticipant]) {
         if self.pet_tracks.is_empty() {
             return;
         }
-        // Candidate (votes, pet_id, player_id) for each pet's top-voted player.
-        let mut candidates: Vec<(u32, i32, i32)> = Vec::new();
-        for (&pet_id, track) in &self.pet_tracks {
-            if track.pet_type == 0 {
+        let mut used_pets: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        let mut used_players: std::collections::HashSet<i32> = std::collections::HashSet::new();
+
+        let make_pet_info = |track: &PetTrack, is_local: bool| -> PetInfo {
+            let sprite_id = if track.pet_skin > 0 {
+                track.pet_skin
+            } else if is_local {
+                self.local_pet_identity(track.pet_type)
+            } else {
+                track.pet_type
+            };
+            PetInfo {
+                pet_type: sprite_id,
+                abilities: track
+                    .pet_abilities
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != 0)
+                    .collect(),
+            }
+        };
+
+        // Pass 1: deterministic owner id (StatType::PetOwnerObjectId = 114).
+        let mut direct: Vec<(i32, i32)> = self
+            .pet_tracks
+            .iter()
+            .filter(|(_, t)| t.owner_id > 0 && (t.pet_skin > 0 || t.pet_type != 0))
+            .map(|(&pet_id, t)| (pet_id, t.owner_id))
+            .collect();
+        direct.sort_unstable();
+        for (pet_id, player_id) in direct {
+            if used_players.contains(&player_id) {
                 continue;
             }
-            // Highest votes; tie-break on lowest player id for determinism.
+            let Some(p) = participants.iter_mut().find(|p| p.object_id == player_id) else {
+                continue;
+            };
+            p.pet = Some(make_pet_info(&self.pet_tracks[&pet_id], p.is_local));
+            used_pets.insert(pet_id);
+            used_players.insert(player_id);
+        }
+
+        // Pass 2: proximity-vote fallback for legacy captures without stat 114.
+        let mut candidates: Vec<(u32, i32, i32)> = Vec::new();
+        for (&pet_id, track) in &self.pet_tracks {
+            if used_pets.contains(&pet_id) || (track.pet_skin == 0 && track.pet_type == 0) {
+                continue;
+            }
             let best = track
                 .votes
                 .iter()
@@ -6298,11 +6368,8 @@ impl CombatTracker {
                 }
             }
         }
-        // Strongest evidence first; deterministic tie-break on ids.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        let mut used_pets: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        let mut used_players: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for (_, pet_id, player_id) in candidates {
             if used_pets.contains(&pet_id) || used_players.contains(&player_id) {
                 continue;
@@ -6310,23 +6377,7 @@ impl CombatTracker {
             let Some(p) = participants.iter_mut().find(|p| p.object_id == player_id) else {
                 continue;
             };
-            let track = &self.pet_tracks[&pet_id];
-            // The local player's pet carries its identity from the character cache
-            // instead of the type id the wire sent (see `local_pet_identity`).
-            let pet_type = if p.is_local {
-                self.local_pet_identity(track.pet_type)
-            } else {
-                track.pet_type
-            };
-            p.pet = Some(PetInfo {
-                pet_type,
-                abilities: track
-                    .pet_abilities
-                    .iter()
-                    .copied()
-                    .filter(|&a| a != 0)
-                    .collect(),
-            });
+            p.pet = Some(make_pet_info(&self.pet_tracks[&pet_id], p.is_local));
             used_pets.insert(pet_id);
             used_players.insert(player_id);
         }
@@ -6411,6 +6462,9 @@ impl CombatTracker {
         let Some(track) = self.pet_tracks.get(&pet_id) else {
             return true;
         };
+        if track.owner_id > 0 {
+            return track.owner_id == self.local_object_id;
+        }
         match track
             .votes
             .iter()
@@ -6558,7 +6612,14 @@ impl CombatTracker {
                     let (pet_type, object_type) = self
                         .objects
                         .get(&pet_id)
-                        .map(|o| (self.local_pet_identity(o.pet_type), o.object_type))
+                        .map(|o| {
+                            let sprite = if o.skin_id > 0 {
+                                o.skin_id
+                            } else {
+                                self.local_pet_identity(o.pet_type)
+                            };
+                            (sprite, o.object_type)
+                        })
                         .unwrap_or((0, 0));
                     (pet_id, true, pet_type, object_type)
                 }
@@ -6905,6 +6966,10 @@ fn apply_stats(obj: &mut TrackedObject, status: &ObjectStatusData, time_ms: i64)
             x if x == StatType::PetType as u8 => {
                 obj.is_pet = true;
                 obj.pet_type = stat.stat_value;
+            }
+            x if x == StatType::PetOwnerObjectId as u8 => {
+                obj.is_pet = true;
+                obj.pet_owner_id = stat.stat_value;
             }
             x if x == StatType::PetName as u8 => obj.is_pet = true,
             x if x == StatType::PetFirstAbilityType as u8 => obj.pet_abilities[0] = stat.stat_value,
@@ -8654,6 +8719,73 @@ mod tests {
         assert_eq!(alice_pet.pet_type, 1234);
         assert_eq!(alice_pet.abilities, vec![404, 407]);
         assert_eq!(bob.pet.as_ref().expect("Bob pet matched").pet_type, 5678);
+    }
+
+    #[test]
+    fn pet_uses_skin_id_and_owner_object_id_over_proximity() {
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![stat(StatType::MaxHP, 300_000), stat(StatType::HP, 300_000)],
+            ),
+            100,
+        );
+        t.on_object_spawn(
+            600,
+            0x0321,
+            &status_at(600, 10.0, 10.0, vec![name_stat("Alice")]),
+            100,
+        );
+        t.on_object_spawn(
+            700,
+            0x0321,
+            &status_at(700, 50.0, 50.0, vec![name_stat("Bob")]),
+            100,
+        );
+
+        // Bob's pet is standing right next to Alice, but PetOwnerObjectId (114)
+        // names Bob (700) and SkinId (25) carries the renderable skin (32885).
+        t.on_object_spawn(
+            800,
+            32633,
+            &status_at(
+                800,
+                10.1,
+                10.1,
+                vec![
+                    stat(StatType::PetType, 32633),
+                    stat(StatType::SkinId, 32885),
+                    stat(StatType::PetOwnerObjectId, 700),
+                    stat(StatType::PetFirstAbilityType, 407),
+                ],
+            ),
+            100,
+        );
+        t.on_damage(500, 600, 5000, 200);
+        t.on_damage(500, 700, 5000, 200);
+        t.on_local_hit(500, 7, 1000, 1000, 250);
+        t.on_object_status(500, &status(500, vec![stat(StatType::HP, 0)]), 500);
+
+        let done = t.on_tick(500);
+        let alice = done[0]
+            .participants
+            .iter()
+            .find(|p| p.name == "Alice")
+            .expect("Alice");
+        let bob = done[0]
+            .participants
+            .iter()
+            .find(|p| p.name == "Bob")
+            .expect("Bob");
+        assert!(alice.pet.is_none());
+        let bob_pet = bob.pet.as_ref().expect("Bob pet matched via stat 114");
+        assert_eq!(bob_pet.pet_type, 32885);
+        assert_eq!(bob_pet.abilities, vec![407]);
     }
 
     #[test]

@@ -4923,7 +4923,11 @@ impl CombatHistoryPanel {
                                     egui::Vec2::splat(16.0),
                                     egui::Sense::hover(),
                                 );
-                                if skin != 0 {
+                                if skin != 0
+                                    && !ctx
+                                        .sprite_renderer
+                                        .draw_outlined_sprite_in_rect(ui, skin, rect)
+                                {
                                     ctx.sprite_renderer.draw_sprite_in_rect(ui, skin, rect);
                                 }
                                 let name = manager
@@ -5448,6 +5452,13 @@ impl CombatHistoryPanel {
                 // instead of at their own (narrower) last cell.
                 let mut table_right = accuracy_header.rect.right();
                 let mut local_bands: Vec<(egui::layers::ShapeIdx, egui::Rect)> = Vec::new();
+                let am = get_asset_manager();
+                let is_renderable_pet = |pet: &realmhound_core::combat::PetInfo| {
+                    pet.pet_type > 0 && am.object_class(pet.pet_type).as_deref() != Some("Pet")
+                };
+                let any_renderable_pet = participants
+                    .iter()
+                    .any(|p| p.pet.as_ref().is_some_and(is_renderable_pet));
 
                 for (i, p) in participants.iter().enumerate() {
                     // Reserve a background shape up front so the local-player
@@ -5524,6 +5535,40 @@ impl CombatHistoryPanel {
                             }
                             ParticipantEndStatus::Present => {}
                         }
+                        if any_renderable_pet {
+                            let (pet_rect, pet_resp) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            if let Some(ref pet) =
+                                p.pet.as_ref().filter(|pet| is_renderable_pet(pet))
+                            {
+                                if !ctx.sprite_renderer.draw_outlined_sprite_in_rect(
+                                    ui,
+                                    pet.pet_type,
+                                    pet_rect,
+                                ) {
+                                    ctx.sprite_renderer.draw_sprite_in_rect(
+                                        ui,
+                                        pet.pet_type,
+                                        pet_rect,
+                                    );
+                                }
+                                let pet_name = am
+                                    .object_name(pet.pet_type)
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| "Pet".to_string());
+                                let tip = if pet.abilities.is_empty() {
+                                    pet_name
+                                } else {
+                                    let abilities: Vec<&str> = pet
+                                        .abilities
+                                        .iter()
+                                        .map(|&a| realmhound_core::api::pet_ability_name(a))
+                                        .collect();
+                                    format!("{pet_name}\n{}", abilities.join(" / "))
+                                };
+                                pet_resp.hover_tip(tip);
+                            }
+                        }
                     });
                     track(numstat.response.rect, &mut row_rect);
 
@@ -5578,8 +5623,6 @@ impl CombatHistoryPanel {
                             RichText::new(name)
                         };
                         ui.label(text);
-                        // Pet sprite display is temporarily excluded: it
-                        // rendered the wrong sprite (health potion).
                     });
                     track(name_resp.response.rect, &mut row_rect);
 

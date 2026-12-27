@@ -1880,6 +1880,26 @@ impl CharacterCache {
         }
     }
 
+    /// Set a pet's authoritative unlocked inventory slot count (e.g. from
+    /// `StatType::PetBackpackSlots`, stat 148). Returns true if changed.
+    pub fn set_pet_inventory_slots(
+        &mut self,
+        pet_instance_id: i32,
+        seasonal: bool,
+        slots: i32,
+    ) -> bool {
+        if slots < 0 {
+            return false;
+        }
+        if let Some(pet) = self.get_pet_mut(pet_instance_id, seasonal) {
+            if pet.inventory_slots != slots {
+                pet.inventory_slots = slots;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Set the active pet for a character, learned live from `ActivePetUpdate`.
     ///
     /// Updates the character's `pet_instance_id` and, if the pet is not yet in
@@ -2253,6 +2273,25 @@ mod tests {
         let pet = cache.get_pet(300, false).unwrap();
         assert_eq!(pet.inventory_slots, 3);
         assert_eq!(pet.inventory[2].item_id, 9001);
+    }
+
+    #[test]
+    fn set_pet_inventory_slots_updates_authoritatively() {
+        let mut cache = CharacterCache::new();
+        cache.seasonal_pets.insert(
+            71,
+            CachedPet {
+                instance_id: 71,
+                inventory_slots: 4,
+                ..Default::default()
+            },
+        );
+
+        assert!(cache.set_pet_inventory_slots(71, true, 1));
+        assert_eq!(cache.get_pet(71, true).unwrap().inventory_slots, 1);
+        assert!(!cache.set_pet_inventory_slots(71, true, 1));
+        assert!(!cache.set_pet_inventory_slots(71, true, -1));
+        assert!(!cache.set_pet_inventory_slots(999, true, 2));
     }
 
     #[test]

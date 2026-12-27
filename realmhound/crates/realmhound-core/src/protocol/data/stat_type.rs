@@ -94,7 +94,7 @@ pub enum StatType {
     Unknown78 = 78,
     BackPack6 = 79,
     UniqueDataString = 80,
-    BackPack7 = 81,
+    PetInstanceId = 81,
     PetName = 82,
     PetType = 83,
     PetRarity = 84,
@@ -125,7 +125,8 @@ pub enum StatType {
     ExaltedHP = 111,
     ExaltedMP = 112,
     ExaltationBonusDamage = 113,
-    ExaltationIcReduction = 114,
+    /// On a pet entity, holds the owner player's world `object_id`.
+    PetOwnerObjectId = 114,
     GraveAccountId = 115,
     PotionOneType = 116,
     PotionTwoType = 117,
@@ -161,6 +162,7 @@ pub enum StatType {
     BackpackExt6 = 145,
     BackpackExt7 = 146,
     DustAmount = 147,
+    PetBackpackSlots = 148,
     BloodRitual = 155,
     /// Unknown stat type
     Unknown = 255,
@@ -251,7 +253,7 @@ impl StatType {
             78 => StatType::Unknown78,
             79 => StatType::BackPack6,
             80 => StatType::UniqueDataString,
-            81 => StatType::BackPack7,
+            81 => StatType::PetInstanceId,
             82 => StatType::PetName,
             83 => StatType::PetType,
             84 => StatType::PetRarity,
@@ -282,7 +284,7 @@ impl StatType {
             111 => StatType::ExaltedHP,
             112 => StatType::ExaltedMP,
             113 => StatType::ExaltationBonusDamage,
-            114 => StatType::ExaltationIcReduction,
+            114 => StatType::PetOwnerObjectId,
             115 => StatType::GraveAccountId,
             116 => StatType::PotionOneType,
             117 => StatType::PotionTwoType,
@@ -316,6 +318,7 @@ impl StatType {
             145 => StatType::BackpackExt6,
             146 => StatType::BackpackExt7,
             147 => StatType::DustAmount,
+            148 => StatType::PetBackpackSlots,
             155 => StatType::BloodRitual,
             _ => StatType::Unknown,
         }
@@ -356,5 +359,15 @@ mod tests {
         assert_eq!(StatType::ConditionNew as u8, 69);
         assert_eq!(StatType::from_id(69), StatType::ConditionNew);
         assert_eq!(StatType::from_id(96), StatType::Unknown);
+    }
+
+    #[test]
+    fn pet_stat_ids_match_protocol() {
+        assert_eq!(StatType::PetInstanceId as u8, 81);
+        assert_eq!(StatType::from_id(81), StatType::PetInstanceId);
+        assert_eq!(StatType::PetOwnerObjectId as u8, 114);
+        assert_eq!(StatType::from_id(114), StatType::PetOwnerObjectId);
+        assert_eq!(StatType::PetBackpackSlots as u8, 148);
+        assert_eq!(StatType::from_id(148), StatType::PetBackpackSlots);
     }
 }

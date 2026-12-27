@@ -91,9 +91,9 @@ pub struct PlayerState {
     /// Pet's object ID (detected from Update packet when pet spawns)
     pub pet_object_id: Option<i32>,
     /// Object IDs confirmed to be pets (any owner) from Update packets, i.e.
-    /// objects carrying a `PetType`/`PetName` stat. Used by the processor to
-    /// buffer each pet's spawn status (its full inventory + identity ride only
-    /// in the spawn Update) for replay. Cleared on map change.
+    /// objects carrying `PetOwnerObjectId`/`PetInstanceId`/`PetType`/`PetName`.
+    /// Used by the processor to buffer each pet's spawn status for replay.
+    /// Cleared on map change.
     pub known_pet_object_ids: std::collections::HashSet<i32>,
     /// Instance id of the currently active pet, learned live from the
     /// `ActivePetUpdate` packet. Buffered here so that a packet arriving before

@@ -144,6 +144,11 @@ impl PetCardWidget {
         click_sink: &std::cell::Cell<Option<i32>>,
         sprite_renderer: &mut SpriteRenderer,
     ) {
+        let available_slots = pet.inventory_slots.max(0) as usize;
+        if slot_index >= available_slots {
+            sprite_renderer.render_unavailable_slot(ui, SLOT_SIZE);
+            return;
+        }
         if let Some(item) = pet.inventory.get(slot_index) {
             if item.item_id < 0 {
                 // Empty slot

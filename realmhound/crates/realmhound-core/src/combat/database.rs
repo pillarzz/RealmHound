@@ -24,7 +24,7 @@ pub use history_cards::FightCardCursor;
 pub use maintenance::RepairBatch;
 
 /// Database schema version for migrations.
-pub const SCHEMA_VERSION: i32 = 73;
+pub const SCHEMA_VERSION: i32 = 74;
 
 /// Highest combat-history schema version this build can validate and open. Used
 /// by flat-layout migration to reject databases written by a newer build.
@@ -2010,6 +2010,13 @@ impl CombatDatabase {
             tx.execute_batch(history_cards::SCHEMA)?;
             tx.execute_batch("PRAGMA user_version = 73")?;
             tx.commit()?;
+        }
+        if from_version < 74 {
+            // v73 -> v74: Jewel Angler (34520) is now a Sunken Treasure add-on
+            // aggregated into its card, not its own fight. Remove historical
+            // standalone Jewel Angler add cards.
+            self.purge_fights_by_type(&[34520])?;
+            self.conn.execute_batch("PRAGMA user_version = 74")?;
         }
         Ok(())
     }
@@ -8189,6 +8196,44 @@ mod tests {
     }
 
     #[test]
+    fn v73_upgrade_purges_historical_jewel_angler_add_cards() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("combat.db");
+        let mut db = CombatDatabase::open_writer(&path).unwrap();
+        let mut treasure = sample_fight();
+        treasure.dungeon = "Realm".into();
+        treasure.boss_object_type = 34519;
+        treasure.boss_name = "Sunken Treasure".into();
+        treasure.local_char_id = 1;
+        treasure.map_seed = 42;
+        let treasure_id = db.insert_fight(&treasure).unwrap();
+        let mut angler = sample_fight();
+        angler.dungeon = "Realm".into();
+        angler.boss_object_type = 34520;
+        angler.boss_name = "Jewel Angler".into();
+        angler.local_char_id = 1;
+        angler.map_seed = 42;
+        let angler_id = db.insert_fight(&angler).unwrap();
+        db.conn
+            .execute_batch("DELETE FROM historical_repairs; PRAGMA user_version = 73")
+            .unwrap();
+        db.close().unwrap();
+
+        let mut db = CombatDatabase::open_writer(&path).unwrap();
+        assert!(db.has_legacy_repairs().unwrap());
+        finish_recurring_repairs(&mut db, None);
+        assert!(
+            db.fight_detail(treasure_id).unwrap().is_some(),
+            "Sunken Treasure card must be preserved"
+        );
+        assert!(
+            db.fight_detail(angler_id).unwrap().is_none(),
+            "historical standalone Jewel Angler card must be purged"
+        );
+        assert_eq!(db.fight_count().unwrap(), 1);
+    }
+
+    #[test]
     fn v67_database_gains_the_mods_column() {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         // Simulate a database written before mods were stored.
@@ -8330,7 +8375,9 @@ mod tests {
                     },
                 );
                 let mut current = checkpoints(&db);
-                current.retain(|row| row.0 != "legacy-combat-072-classify");
+                current.retain(|row| {
+                    row.0 != "legacy-combat-072-classify" && row.0 != "legacy-combat-074-purge"
+                });
                 assert_eq!(current, saved, "v{version} repair checkpoints changed");
                 assert_eq!(
                     db.conn

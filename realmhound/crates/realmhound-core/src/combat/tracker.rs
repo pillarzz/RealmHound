@@ -10493,6 +10493,59 @@ mod tests {
     }
 
     #[test]
+    fn sunken_treasure_groups_jewel_angler_adds_as_one_aux_row() {
+        let mut t = CombatTracker::new();
+        t.on_map_change("Realm", 1, 0, &[]);
+        t.on_player_loaded(1000, 1);
+        t.on_object_spawn(
+            500,
+            34519,
+            &status(
+                500,
+                vec![stat(StatType::MaxHP, 250_000), stat(StatType::HP, 250_000)],
+            ),
+            0,
+        );
+        t.on_damage(500, 600, 1000, 10);
+        t.on_local_hit(500, 7, 1000, 1000, 12);
+        // Two Jewel Angler add-on instances fought alongside the Treasure.
+        for (id, at) in [(700, 15), (701, 20)] {
+            t.on_object_spawn(
+                id,
+                34520,
+                &status(
+                    id,
+                    vec![stat(StatType::MaxHP, 15_000), stat(StatType::HP, 15_000)],
+                ),
+                at,
+            );
+            t.on_damage(id, 600, 5000, at + 1);
+            t.on_local_hit(id, 8, 1000, 1000, at + 2);
+        }
+        assert_eq!(
+            t.fights.len(),
+            1,
+            "Jewel Anglers must not create standalone fights"
+        );
+        t.on_object_status(500, &status(500, vec![stat(StatType::HP, 0)]), 30);
+        let treasure = t.on_object_removed(500, 35).expect("treasure finalized");
+        assert_eq!(treasure.boss_object_type, 34519);
+        assert!(treasure.killed);
+        assert_eq!(treasure.encounter_id.as_deref(), Some("sunken_treasure"));
+        let done = t.on_tick(45);
+        let anglers: Vec<_> = done
+            .iter()
+            .filter(|cf| cf.boss_name == "Jewel Angler")
+            .collect();
+        assert_eq!(anglers.len(), 1, "Jewel Anglers aggregate into one row");
+        let angler = anglers[0];
+        assert_eq!(angler.boss_object_type, 34520);
+        assert_eq!(angler.aux_member_count, Some(2));
+        assert_eq!(angler.encounter_id.as_deref(), Some("sunken_treasure"));
+        assert_eq!(angler.encounter_run_id, treasure.encounter_run_id);
+    }
+
+    #[test]
     fn phase_reset_boss_dipping_low_then_full_counts_as_kill() {
         // Lair of Draconis dragons drop to ~0, then a phase transition resets HP
         // to full under the same object id before the object is removed, leaving

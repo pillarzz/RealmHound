@@ -94,6 +94,7 @@ const JOBS: &[(i32, &str, Kind)] = &[
     (59, "legacy-combat-059-reset", Kind::Reset),
     (60, "legacy-combat-060-label", Kind::Label(60)),
     (72, "legacy-combat-072-classify", Kind::Classify),
+    (74, "legacy-combat-074-purge", Kind::Purge(&[34520])),
 ];
 
 struct Header {

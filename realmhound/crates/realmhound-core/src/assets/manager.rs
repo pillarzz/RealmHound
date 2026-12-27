@@ -294,6 +294,7 @@ const CURATED_NON_BOSS_TYPES: &[i32] = &[
     34504, // Lethal Cure A (Effect) -- The Plague Doctor add, routed to the cure row
     34505, // Lethal Cure B (Effect) -- The Plague Doctor add, routed to the cure row
     34506, // Lethal Cure C (Effect) -- The Plague Doctor add, routed to the cure row
+    34520, // Jewel Angler -- Sunken Treasure add, routed to the aggregated Jewel Angler row
     34546, // World's Pearl -- World's Oyster add, routed to the pearl row
     34547, // World's Oyster Coral (Spawner) -- World's Oyster add, no labels
     34552, // Goblin Patriarch Villager ("Goblin Villager") -- Goblin Patriarch Adept Encounter minion, event-scaled HP, no labels
@@ -1810,6 +1811,18 @@ const ENCOUNTERS: &[Encounter] = &[
             34599, // Dragon's Treasure
         ],
     },
+    // Sunken Treasure (Adept/Veteran Hero of Oryx realm mini-boss): the Treasure
+    // is the real boss; its Jewel Anglers are add-ons aggregated into one summary
+    // row inside its card and never form standalone cards.
+    Encounter {
+        id: "sunken_treasure",
+        display_name: "Sunken Treasure",
+        anchor_type: 34519, // Shipwreck Sunken Treasure
+        member_types: &[
+            34519, // Shipwreck Sunken Treasure (anchor)
+            34520, // Jewel Angler (summary representative)
+        ],
+    },
     // Assembled Giant: its Head, Body and Arm parts are shown as separate phase
     // rows in one card. The Body is the anchor -> the card is killed if the Body
     // was killed.
@@ -2359,6 +2372,16 @@ const AUX_TARGETS: &[(&[i32], AuxTarget)] = &[
             repr_type: 23961,
         },
     ),
+    // Sunken Treasure: every Jewel Angler is an add-on summed into one row
+    // inside the Sunken Treasure card.
+    (
+        &[34520],
+        AuxTarget {
+            category: "jewel_angler",
+            display_name: "Jewel Angler",
+            repr_type: 34520,
+        },
+    ),
 ];
 
 /// Classify a damaged object type as an aggregated summary target, if any.
@@ -2477,6 +2500,7 @@ const REALM_ENCOUNTERS: &[&str] = &[
     "pentaract",
     "assembled_giant",
     "slumbering_dragon",
+    "sunken_treasure",
     "animal_merchant",
     "hornets_nest",
     "legion_missionary",
@@ -5579,6 +5603,28 @@ mod tests {
         }
         // The Missionary folds even in the Realm (Beacon Guardian set-piece).
         assert!(encounter_realm_grouped("legion_missionary"));
+    }
+
+    #[test]
+    fn sunken_treasure_encounter_and_jewel_angler_aux() {
+        let enc = encounter_by_id("sunken_treasure").expect("sunken_treasure encounter");
+        assert_eq!(enc.display_name, "Sunken Treasure");
+        assert_eq!(enc.anchor_type, 34519);
+        assert!(enc.member_types.contains(&34519));
+        assert!(enc.member_types.contains(&34520));
+        assert!(encounter_realm_grouped("sunken_treasure"));
+        assert_eq!(encounter_completion_any("sunken_treasure"), None);
+        assert!(aux_target_for_type(34519).is_none());
+
+        assert!(is_curated_non_boss_type(34520));
+        let aux = aux_target_for_type(34520).expect("jewel angler aux");
+        assert_eq!(aux.category, "jewel_angler");
+        assert_eq!(aux.display_name, "Jewel Angler");
+        assert_eq!(aux.repr_type, 34520);
+        assert_eq!(
+            encounter_for_boss_type(34520).map(|e| e.id),
+            Some("sunken_treasure")
+        );
     }
 
     #[test]

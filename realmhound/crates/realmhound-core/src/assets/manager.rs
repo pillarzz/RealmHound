@@ -4846,6 +4846,41 @@ pub fn find_assets_dir() -> Option<PathBuf> {
     dir.join("ObjectID.list").exists().then_some(dir)
 }
 
+/// Ensure the process-wide `AssetManager` is loaded for unit tests without
+/// swapping or unloading it across concurrent tests.
+///
+/// Prefers real locally extracted game assets when present; otherwise falls
+/// back to a single process-lived minimal `ObjectID.list` fixture so repair
+/// and sweep tests can run in asset-less CI environments without racing with
+/// real-asset tests.
+#[cfg(test)]
+pub(crate) fn ensure_test_assets_loaded() {
+    static TEST_ASSETS_FIXTURE: std::sync::OnceLock<Option<tempfile::TempDir>> =
+        std::sync::OnceLock::new();
+    let _ = TEST_ASSETS_FIXTURE.get_or_init(|| {
+        let manager = get_asset_manager();
+        if let Some(dir) = find_assets_dir() {
+            manager.set_assets_dir(&dir);
+            if manager.try_load() {
+                return None;
+            }
+        }
+        let dir = tempfile::tempdir().expect("create test assets fixture dir");
+        std::fs::write(
+            dir.path().join("ObjectID.list"),
+            concat!(
+                "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
+                "45712;Crystal Worm Mother;Character;;;;ENEMY,BOSS;Crystal Worm Mother\n",
+                "20789;MV Fishing Loot 1;Character;;;;ENEMY;MV Fishing Loot 1\n",
+            ),
+        )
+        .expect("write minimal test ObjectID.list");
+        manager.set_assets_dir(dir.path());
+        assert!(manager.try_load(), "{:?}", manager.last_error());
+        Some(dir)
+    });
+}
+
 /// Get the modified-time stamp of the game's `resources.assets` file.
 ///
 /// Returns the last modified time as seconds since Unix epoch,

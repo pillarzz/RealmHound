@@ -3489,10 +3489,12 @@ mod tests {
     use super::*;
 
     fn load_loot_test_assets() -> bool {
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping asset-dependent deferred migration comparison");
+            return false;
+        };
         let assets = get_asset_manager();
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            assets.set_assets_dir(&dir);
-        }
+        assets.set_assets_dir(&dir);
         if !assets.try_load() {
             eprintln!("skipping asset-dependent deferred migration comparison");
             return false;

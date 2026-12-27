@@ -569,43 +569,6 @@ mod tests {
     use chrono::Utc;
     use tempfile::TempDir;
 
-    struct TestAssetsGuard {
-        _dir: TempDir,
-        previous_dir: Option<std::path::PathBuf>,
-    }
-
-    impl TestAssetsGuard {
-        fn load_if_needed() -> Option<Self> {
-            let manager = crate::assets::get_asset_manager();
-            if manager.is_loaded() {
-                return None;
-            }
-            let dir = TempDir::new().unwrap();
-            let previous_dir = manager.assets_dir();
-            std::fs::write(
-                dir.path().join("ObjectID.list"),
-                "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
-            )
-            .unwrap();
-            manager.set_assets_dir(dir.path());
-            assert!(manager.try_load());
-            Some(Self {
-                _dir: dir,
-                previous_dir,
-            })
-        }
-    }
-
-    impl Drop for TestAssetsGuard {
-        fn drop(&mut self) {
-            crate::assets::get_asset_manager().set_assets_dir(
-                self.previous_dir
-                    .clone()
-                    .unwrap_or_else(|| self._dir.path().join("unloaded")),
-            );
-        }
-    }
-
     #[test]
     fn layer2_rejects_unstamped_db_and_accepts_stamped_db() {
         let dir = TempDir::new().unwrap();
@@ -651,7 +614,7 @@ mod tests {
 
     #[test]
     fn poison_row_is_abandoned_after_retry_cap_and_sweep_stamps_all_accounts() {
-        let _assets = TestAssetsGuard::load_if_needed();
+        crate::assets::ensure_test_assets_loaded();
         let dir = TempDir::new().unwrap();
         let local = StorageRoot::from_path(dir.path()).unwrap();
         let creds = Arc::new(InMemoryCredentialStore::default());
@@ -728,7 +691,7 @@ mod tests {
 
     #[test]
     fn multi_batch_clean_rows_advance_cursor_without_false_stall() {
-        let _assets = TestAssetsGuard::load_if_needed();
+        crate::assets::ensure_test_assets_loaded();
         let dir = TempDir::new().unwrap();
         let local = StorageRoot::from_path(dir.path()).unwrap();
         let creds = Arc::new(InMemoryCredentialStore::default());

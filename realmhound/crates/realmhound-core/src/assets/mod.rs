@@ -73,6 +73,8 @@ pub use enchantments::{
     EnchantmentList, EnchantmentTier,
 };
 pub use item_category::{slot_type_from_name, ItemCategorizer, ItemCategory, ItemSubCategory};
+#[cfg(test)]
+pub(crate) use manager::ensure_test_assets_loaded;
 pub use manager::{
     aux_category_hides_count, aux_target_for_type, bag_proves_boss_killed,
     bag_proves_kill_boss_types, boss_for_loot_emitter, boss_loot_family,

@@ -12127,10 +12127,12 @@ mod tests {
         // itself. Their hits still belong to the star's activation, otherwise
         // only the main projectile lands on the ability row.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;
@@ -12193,10 +12195,12 @@ mod tests {
         // The same child-item mapping applies when the client itself fires the
         // afterimage projectile via PlayerShoot.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;
@@ -12462,10 +12466,12 @@ mod tests {
         // Rolling the bare projectile range values every shot at about half its
         // damage, which is what made a quiver-only solo read 49% of a boss's HP.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;
@@ -13981,10 +13987,12 @@ mod tests {
         // damage pool past anything dealt, so the overkill trim let the card read
         // 24,225 for an 18,500 boss.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;

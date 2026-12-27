@@ -166,6 +166,16 @@ fn parse_id_list(text: &str) -> Vec<i32> {
         .collect()
 }
 
+fn parse_item_data_type(e: &quick_xml::events::BytesStart<'_>) -> Option<i32> {
+    e.attributes().flatten().find_map(|attr| {
+        if attr.key.as_ref() == b"type" {
+            std::str::from_utf8(&attr.value).ok()?.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
 /// Parse the char/list XML response into a list of characters.
 /// This is a simplified parser that only returns character data.
 /// Use `parse_account_data` for full account data including vault/storage.
@@ -181,6 +191,7 @@ pub fn parse_char_list(xml: &str) -> Result<Vec<RealmCharacter>, ParseError> {
     let mut element_path: Vec<String> = Vec::new();
     let mut in_pet = false;
     let mut current_item_data_type: Option<i32> = None;
+    let mut current_item_data_text = String::new();
     let mut buf = Vec::new();
 
     loop {
@@ -210,14 +221,8 @@ pub fn parse_char_list(xml: &str) -> Result<Vec<RealmCharacter>, ParseError> {
                         pet.abilities.push(parse_ability_attributes(&e));
                     }
                 } else if name == "ItemData" {
-                    // Parse ItemData type attribute for enchantment data
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"type" {
-                            if let Ok(type_str) = std::str::from_utf8(&attr.value) {
-                                current_item_data_type = type_str.parse().ok();
-                            }
-                        }
-                    }
+                    current_item_data_type = parse_item_data_type(&e);
+                    current_item_data_text.clear();
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -226,6 +231,16 @@ pub fn parse_char_list(xml: &str) -> Result<Vec<RealmCharacter>, ParseError> {
                 if name == "Ability" && in_pet {
                     if let Some(ref mut pet) = current_pet {
                         pet.abilities.push(parse_ability_attributes(&e));
+                    }
+                } else if name == "ItemData" && element_path.iter().any(|el| el == "UniqueItemInfo")
+                {
+                    if let (Some(ref mut char), Some(item_id)) =
+                        (&mut current_char, parse_item_data_type(&e))
+                    {
+                        char.unique_item_info
+                            .entry(item_id)
+                            .or_default()
+                            .push(String::new());
                     }
                 }
             }
@@ -248,7 +263,19 @@ pub fn parse_char_list(xml: &str) -> Result<Vec<RealmCharacter>, ParseError> {
                     }
                     in_pet = false;
                 } else if name == "ItemData" {
+                    // Push on close so empty <ItemData type="..."/> placeholders stay aligned with Equipment slots.
+                    if element_path.iter().any(|el| el == "UniqueItemInfo") {
+                        if let (Some(ref mut char), Some(item_id)) =
+                            (&mut current_char, current_item_data_type)
+                        {
+                            char.unique_item_info
+                                .entry(item_id)
+                                .or_default()
+                                .push(std::mem::take(&mut current_item_data_text));
+                        }
+                    }
                     current_item_data_type = None;
+                    current_item_data_text.clear();
                 }
                 current_element.clear();
             }
@@ -268,14 +295,7 @@ pub fn parse_char_list(xml: &str) -> Result<Vec<RealmCharacter>, ParseError> {
                     let in_unique_item_info = element_path.iter().any(|e| e == "UniqueItemInfo");
 
                     if in_unique_item_info && current_element == "ItemData" {
-                        // Store unique item data for character's equipment enchantments.
-                        // Multiple entries for the same item type are preserved in order.
-                        if let Some(item_id) = current_item_data_type {
-                            char.unique_item_info
-                                .entry(item_id)
-                                .or_default()
-                                .push(text.clone());
-                        }
+                        current_item_data_text.push_str(&text);
                     } else {
                         match current_element.as_str() {
                             "ObjectType" => {
@@ -371,6 +391,7 @@ pub fn parse_account_data(xml: &str) -> Result<AccountData, ParseError> {
 
     // Track current ItemData attributes for UniqueItemInfo parsing
     let mut current_item_data_id: Option<String> = None;
+    let mut current_item_data_text = String::new();
     // Track ClassStats class attribute for exaltation parsing
     let mut current_class_stats_class: Option<i32> = None;
     // Root-scope (`<Chars>`) account-wide accelerator state. `<Accelerators>`
@@ -405,6 +426,8 @@ pub fn parse_account_data(xml: &str) -> Result<AccountData, ParseError> {
                         pet.abilities.push(parse_ability_attributes(&e));
                     }
                 } else if name == "ItemData" {
+                    current_item_data_id = None;
+                    current_item_data_text.clear();
                     // Parse ItemData attributes for UniqueItemInfo (can be "type" or "id" attribute)
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"type" || attr.key.as_ref() == b"id" {
@@ -431,6 +454,16 @@ pub fn parse_account_data(xml: &str) -> Result<AccountData, ParseError> {
                     if let Some(ref mut pet) = current_pet {
                         pet.abilities.push(parse_ability_attributes(&e));
                     }
+                } else if name == "ItemData" && element_path.iter().any(|el| el == "UniqueItemInfo")
+                {
+                    if let (Some(ref mut char), Some(item_id)) =
+                        (&mut current_char, parse_item_data_type(&e))
+                    {
+                        char.unique_item_info
+                            .entry(item_id)
+                            .or_default()
+                            .push(String::new());
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -451,7 +484,21 @@ pub fn parse_account_data(xml: &str) -> Result<AccountData, ParseError> {
                     }
                     in_pet = false;
                 } else if name == "ItemData" {
+                    // Push on close so empty <ItemData type="..."/> placeholders stay aligned with Equipment slots.
+                    if element_path.iter().any(|el| el == "UniqueItemInfo") {
+                        if let (Some(ref mut char), Some(ref type_id)) =
+                            (&mut current_char, &current_item_data_id)
+                        {
+                            if let Ok(item_id) = type_id.parse::<i32>() {
+                                char.unique_item_info
+                                    .entry(item_id)
+                                    .or_default()
+                                    .push(std::mem::take(&mut current_item_data_text));
+                            }
+                        }
+                    }
                     current_item_data_id = None;
+                    current_item_data_text.clear();
                 } else if name == "ClassStats" {
                     current_class_stats_class = None;
                 }
@@ -496,16 +543,7 @@ pub fn parse_account_data(xml: &str) -> Result<AccountData, ParseError> {
                     let char_unique_item_info = element_path.iter().any(|e| e == "UniqueItemInfo");
 
                     if char_unique_item_info && current_element == "ItemData" {
-                        // Store unique item data for character's equipment.
-                        // Multiple entries for the same item type are preserved in order.
-                        if let Some(ref type_id) = current_item_data_id {
-                            if let Ok(item_id) = type_id.parse::<i32>() {
-                                char.unique_item_info
-                                    .entry(item_id)
-                                    .or_default()
-                                    .push(text.clone());
-                            }
-                        }
+                        current_item_data_text.push_str(&text);
                     } else {
                         match current_element.as_str() {
                             "ObjectType" => {
@@ -816,6 +854,57 @@ mod tests {
 
         let chars = parse_char_list(xml).unwrap();
         assert_eq!(chars[0].equipment, vec![3000, 3001, 3002, 3003]);
+    }
+
+    #[test]
+    fn test_parse_char_unique_item_info_preserves_empty_placeholders() {
+        let xml = r#"
+            <Chars>
+                <Char id="651">
+                    <ObjectType>782</ObjectType>
+                    <Equipment>2824,2735,2821,2757,2821,-1,-1,-1,-1,-1,-1,-1,2821</Equipment>
+                    <UniqueItemInfo>
+                        <ItemData type="2824">AAIE_f_9__3__f8FAA==</ItemData>
+                        <ItemData type="2735"></ItemData>
+                        <ItemData type="2821"></ItemData>
+                        <ItemData type="2757"/>
+                        <ItemData type="2821">AAIEhQH9__3__f8EAQ==</ItemData>
+                        <ItemData type="2821"/>
+                    </UniqueItemInfo>
+                </Char>
+            </Chars>
+        "#;
+
+        let expected = vec![
+            "".to_string(),
+            "AAIEhQH9__3__f8EAQ==".to_string(),
+            "".to_string(),
+        ];
+
+        let account = parse_account_data(xml).unwrap();
+        assert_eq!(
+            account.characters[0].unique_item_info.get(&2821),
+            Some(&expected)
+        );
+        assert_eq!(
+            account.characters[0].unique_item_info.get(&2735),
+            Some(&vec![String::new()])
+        );
+        assert_eq!(
+            account.characters[0].unique_item_info.get(&2757),
+            Some(&vec![String::new()])
+        );
+
+        let chars = parse_char_list(xml).unwrap();
+        assert_eq!(chars[0].unique_item_info.get(&2821), Some(&expected));
+        assert_eq!(
+            chars[0].unique_item_info.get(&2735),
+            Some(&vec![String::new()])
+        );
+        assert_eq!(
+            chars[0].unique_item_info.get(&2757),
+            Some(&vec![String::new()])
+        );
     }
 
     #[test]

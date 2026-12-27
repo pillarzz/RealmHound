@@ -2603,6 +2603,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_item_data_placeholder_does_not_shift_later_duplicate_enchants() {
+        use crate::api::character::parse_account_data;
+
+        let xml = r#"
+            <Chars>
+                <Char id="651">
+                    <ObjectType>782</ObjectType>
+                    <Equipment>2824,2735,2821,2757,2821,-1,-1,-1,-1,-1,-1,-1,2821</Equipment>
+                    <UniqueItemInfo>
+                        <ItemData type="2824">AAIE_f_9__3__f8FAA==</ItemData>
+                        <ItemData type="2735"></ItemData>
+                        <ItemData type="2821"></ItemData>
+                        <ItemData type="2757"></ItemData>
+                        <ItemData type="2821">AAIEhQH9__3__f8EAQ==</ItemData>
+                        <ItemData type="2821"/>
+                    </UniqueItemInfo>
+                </Char>
+            </Chars>
+        "#;
+
+        let account = parse_account_data(xml).unwrap();
+        let cached = CachedCharacter::from_realm_character(&account.characters[0]);
+
+        // Equipped slot 2 had an empty <ItemData> and must stay unslotted.
+        assert_eq!(cached.equipment[2].item_id, 2821);
+        assert_eq!(cached.equipment[2].total_enchant_slots(), 0);
+        assert!(cached.equipment[2].enchant_ids.is_empty());
+
+        // Inventory slot 0 keeps its own enchant (id 389 in AAIEhQH9__3__f8EAQ==).
+        assert_eq!(cached.inventory[0].item_id, 2821);
+        assert_eq!(cached.inventory[0].enchant_ids, vec![389]);
+
+        // Backpack slot 0 had a self-closing <ItemData/> and stays unslotted.
+        assert_eq!(cached.backpack[0].item_id, 2821);
+        assert_eq!(cached.backpack[0].total_enchant_slots(), 0);
+    }
+
     /// Build a minimal living character for graveyard tests.
     fn make_char(char_id: i32, seasonal: bool) -> CachedCharacter {
         CachedCharacter {

@@ -52,7 +52,7 @@ rodio = "0.19"
 # Native file dialogs for custom sound selection, and message boxes off Windows
 rfd = "0.15"
 
-# Clipboard text/images on non-Windows and image clipboard on Windows.
+# System clipboard text and image writes.
 arboard = { version = "3", features = ["wayland-data-control"] }
 
 # Profiling (opt-in via the `profiling` feature)

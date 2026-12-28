@@ -192,6 +192,7 @@ impl Drop for AccountDataSaver {
 
 /// Automatic dungeon callout currently on the clipboard.
 struct AutoCallout {
+    map_seed: i32,
     text: String,
     expires_at: Instant,
 }
@@ -1342,30 +1343,26 @@ impl Worker {
         grade: &Option<String>,
         origin: Option<&super::contract::DungeonOrigin>,
     ) {
-        self.release_auto_callout();
-        let Some(origin) = origin else {
-            return;
-        };
-        let settings = match self.settings.read() {
-            Ok(settings) => settings.clone(),
-            Err(_) => return,
-        };
-        let learned = self.processor.learned_event_mods(
-            &crate::panels::live_feed::format_dungeon_name(display_name),
-            settings.live_feed.learn_event_mods,
-            settings.live_feed.learn_event_mods_runs.clamp(
-                *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
-                *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
-            ) as usize,
+        let next = origin.and_then(|origin| {
+            let settings = self.settings.read().ok()?.clone();
+            let learned = self.processor.learned_event_mods(
+                &crate::panels::live_feed::format_dungeon_name(display_name),
+                settings.live_feed.learn_event_mods,
+                settings.live_feed.learn_event_mods_runs.clamp(
+                    *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+                    *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+                ) as usize,
+            );
+            let (text, expires_at) =
+                build_auto_callout(&settings, display_name, modifiers, grade, &learned, origin)?;
+            Some((origin.map_seed, text, expires_at))
+        });
+        apply_auto_callout_update(
+            &mut self.auto_callout,
+            next,
+            crate::clipboard::set_text,
+            crate::clipboard::clear_if_ours,
         );
-        let Some((text, expires_at)) =
-            build_auto_callout(&settings, display_name, modifiers, grade, &learned, origin)
-        else {
-            return;
-        };
-        if crate::clipboard::set_text(&text) {
-            self.auto_callout = Some(AutoCallout { text, expires_at });
-        }
     }
 
     /// Fetch exalt stats once per worker session, off the UI drain path.
@@ -1564,6 +1561,37 @@ impl Worker {
         self.pub_live_loot_rev = live_loot_rev;
         self.pub_view = Some(view);
         view_changed || live_combat_changed
+    }
+}
+
+/// Apply an automatic callout transition without clearing the clipboard before
+/// overwriting it with a new callout.
+fn apply_auto_callout_update(
+    active: &mut Option<AutoCallout>,
+    next: Option<(i32, String, Instant)>,
+    set_text: impl FnOnce(&str) -> bool,
+    clear_if_ours: impl FnOnce(&str) -> bool,
+) {
+    let Some((map_seed, text, expires_at)) = next else {
+        if let Some(prev) = active.take() {
+            clear_if_ours(&prev.text);
+        }
+        return;
+    };
+    if let Some(prev) = active.as_mut() {
+        if prev.map_seed == map_seed && prev.text == text {
+            prev.expires_at = expires_at;
+            return;
+        }
+    }
+    if set_text(&text) {
+        *active = Some(AutoCallout {
+            map_seed,
+            text,
+            expires_at,
+        });
+    } else if let Some(prev) = active.take() {
+        clear_if_ours(&prev.text);
     }
 }
 
@@ -1902,6 +1930,120 @@ mod tests {
         assert_eq!(deadline, entered_at + Duration::from_secs(25));
         origin.entered_at = Some(entered_at - Duration::from_secs(60));
         assert!(build_auto_callout(&settings, "Snake Pit", &[], &None, &[], &origin).is_none());
+    }
+
+    #[test]
+    fn apply_auto_callout_update_handles_transitions_without_clear_before_set() {
+        let t1 = Instant::now() + Duration::from_secs(20);
+        let t2 = t1 + Duration::from_secs(10);
+        let mut active = None;
+        let ops: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+
+        // Initial copy.
+        apply_auto_callout_update(
+            &mut active,
+            Some((101, "/p sulf".to_string(), t1)),
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                true
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert_eq!(*ops.borrow(), vec!["set:/p sulf"]);
+        assert_eq!(active.as_ref().unwrap().expires_at, t1);
+
+        // Same instance + same text skips clipboard write and refreshes expiry.
+        ops.borrow_mut().clear();
+        apply_auto_callout_update(
+            &mut active,
+            Some((101, "/p sulf".to_string(), t2)),
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                true
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert!(ops.borrow().is_empty());
+        assert_eq!(active.as_ref().unwrap().expires_at, t2);
+
+        // Same instance + updated text (e.g. server resolved) overwrites without clearing first.
+        ops.borrow_mut().clear();
+        apply_auto_callout_update(
+            &mut active,
+            Some((101, "/p euw sulf".to_string(), t2)),
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                true
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert_eq!(*ops.borrow(), vec!["set:/p euw sulf"]);
+        assert_eq!(active.as_ref().unwrap().text, "/p euw sulf");
+
+        // Different instance with identical text still writes directly without clearing first.
+        ops.borrow_mut().clear();
+        apply_auto_callout_update(
+            &mut active,
+            Some((202, "/p euw sulf".to_string(), t2)),
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                true
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert_eq!(*ops.borrow(), vec!["set:/p euw sulf"]);
+        assert_eq!(active.as_ref().unwrap().map_seed, 202);
+
+        // Failed write releases stale callout so previous dungeon text is not left behind.
+        ops.borrow_mut().clear();
+        apply_auto_callout_update(
+            &mut active,
+            Some((303, "/p pnest".to_string(), t2)),
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                false
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert_eq!(*ops.borrow(), vec!["set:/p pnest", "clear:/p euw sulf"]);
+        assert!(active.is_none());
+
+        // Leaving to a non-dungeon (`None`) releases active callout.
+        active = Some(AutoCallout {
+            map_seed: 404,
+            text: "/p snake".to_string(),
+            expires_at: t2,
+        });
+        ops.borrow_mut().clear();
+        apply_auto_callout_update(
+            &mut active,
+            None,
+            |text| {
+                ops.borrow_mut().push(format!("set:{text}"));
+                true
+            },
+            |text| {
+                ops.borrow_mut().push(format!("clear:{text}"));
+                true
+            },
+        );
+        assert_eq!(*ops.borrow(), vec!["clear:/p snake"]);
+        assert!(active.is_none());
     }
 
     #[test]

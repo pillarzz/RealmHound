@@ -1,0 +1,133 @@
+name: Windows Test Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      official_sounds:
+        description: Bundle private official sounds (requires BUILD_ASSETS_TOKEN)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows test artifact
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            realmhound/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Download official sounds
+        if: ${{ inputs.official_sounds }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_ASSETS_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            Write-Host "BUILD_ASSETS_TOKEN not set; building without private official sounds."
+            exit 0
+          }
+
+          $archive = "${{ runner.temp }}\realmhound-sounds-v1.zip"
+          gh release download sounds-v1 `
+            --repo pillarzz/realmhound-build-assets `
+            --pattern realmhound-sounds-v1.zip `
+            --output $archive
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not download the private official sound bundle"
+          }
+
+          $expectedHash = "1765d31b1c2d79cfef7f274eb480ab6e3fd1b3d0ed73718d2c80fece2dd7dd8e"
+          $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Official sound bundle SHA-256 mismatch"
+          }
+
+          $extracted = "${{ runner.temp }}\realmhound-sounds-v1"
+          Expand-Archive -Path $archive -DestinationPath $extracted
+
+          $expectedPaths = @(
+            "bad_mod_warning.mp3",
+            "dimitus.mp3",
+            "enchants/money.mp3",
+            "events/adept.mp3",
+            "events/alien_wave.mp3",
+            "events/calbrik.mp3",
+            "events/seasonal.mp3",
+            "events/ufo_.mp3",
+            "events/veteran.mp3"
+          ) | Sort-Object
+          $actualPaths = Get-ChildItem -Path $extracted -File -Recurse |
+            ForEach-Object {
+              $_.FullName.Substring($extracted.Length + 1).Replace('\', '/')
+            } |
+            Sort-Object
+          $difference = Compare-Object $expectedPaths $actualPaths
+          if ($difference) {
+            throw "Official sound bundle contains an unexpected file set: $($difference | Out-String)"
+          }
+
+          $destination = "${{ github.workspace }}\realmhound\crates\realmhound\assets\sounds"
+          $installedPaths = "${{ runner.temp }}\realmhound-installed-sounds.txt"
+          $expectedPaths | Set-Content $installedPaths
+          foreach ($relativePath in $expectedPaths) {
+            $target = Join-Path $destination $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $target) -Force | Out-Null
+            Copy-Item (Join-Path $extracted $relativePath) $target
+          }
+          "REALMHOUND_OFFICIAL_SOUNDS=1" >> $env:GITHUB_ENV
+
+      - name: Build Windows release binary
+        working-directory: realmhound
+        run: cargo build --release --locked --package RealmHound
+
+      - name: Remove private sound files
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item "${{ runner.temp }}\realmhound-sounds-v1.zip" -Force -ErrorAction SilentlyContinue
+          Remove-Item "${{ runner.temp }}\realmhound-sounds-v1" -Recurse -Force -ErrorAction SilentlyContinue
+          $sounds = "${{ github.workspace }}\realmhound\crates\realmhound\assets\sounds"
+          $installedPaths = "${{ runner.temp }}\realmhound-installed-sounds.txt"
+          if (Test-Path $installedPaths) {
+            Get-Content $installedPaths | ForEach-Object {
+              Remove-Item (Join-Path $sounds $_) -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item $installedPaths -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Compute artifact name
+        id: artifact
+        shell: pwsh
+        run: |
+          $safeRef = ("${{ github.ref_name }}" -replace '[^A-Za-z0-9._-]', '-')
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          "NAME=RealmHound-windows-$safeRef-$shortSha" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Windows test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.NAME }}
+          path: realmhound/target/release/RealmHound.exe
+          if-no-files-found: error
+          retention-days: 7

@@ -913,19 +913,21 @@ const BOSS_LOOT_CORRELATION_GROUPS: &[&[i32]] = &[
 /// history. The UI then labels the encounter by whatever was actually detected
 /// most recently, and matches history under any variant name.
 const ENCOUNTER_RESKIN_GROUPS: &[&[i32]] = &[
-    &[3412, 22000],        // Grand Sphinx / Withered Sphinx
-    &[3417, 22009],        // Cube God / Calcium God
-    &[3414, 22003, 22006], // Skull Shrine / Pumpkin Shrine (+ "New Skull Shrine")
-    &[3639, 22042],        // Ghost Ship / The Flying Dutchman
-    &[3425, 22023],        // Hermit God / Reanimated Hermit God
-    &[3428, 22026],        // Hermit God Tentacle / Reanimated Hermit God Tentacle
-    &[28619, 22149],       // Jade Statue / Blue Oni
-    &[28618, 22150],       // Garnet Statue / Red Oni
-    &[3448, 46390],        // Stone Guardian (right) / Infested
-    &[3449, 46391],        // Stone Guardian (left) / Infested
-    &[8200, 46385],        // Janus the Doorwarden / Infested
-    &[5952, 45973],        // Oryx the Mad God 1 / Infested
-    &[2354, 28989],        // Oryx the Mad God 2 / Infested
+    &[3412, 22000],        // Grand Sphinx / Withered Sphinx / Jolly Sphinx
+    &[3417, 22009, 48027], // Cube God / Calcium God / Ice Cube God (+ Cube God Rework)
+    &[3414, 22003, 22006], // Skull Shrine / Pumpkin Shrine / Snow Shrine (+ "New Skull Shrine")
+    &[3639, 22042],        // Ghost Ship / The Flying Dutchman / Frozen Ship
+    &[3425, 22023],        // Hermit God / Reanimated Hermit God / Hat God
+    &[3428, 22026], // Hermit God Tentacle / Reanimated Hermit God Tentacle / Hat God Tentacle
+    &[3423, 22019], // Pentaract / Frostaract
+    &[45521, 21983], // Rock Dragon / Wrapped Dragon
+    &[28619, 22149], // Jade Statue / Blue Oni
+    &[28618, 22150], // Garnet Statue / Red Oni
+    &[3448, 46390], // Stone Guardian (right) / Infested
+    &[3449, 46391], // Stone Guardian (left) / Infested
+    &[8200, 46385], // Janus the Doorwarden / Infested
+    &[5952, 45973], // Oryx the Mad God 1 / Infested
+    &[2354, 28989], // Oryx the Mad God 2 / Infested
 ];
 
 /// Stable, season-independent names for the encounters in
@@ -939,12 +941,18 @@ const ENCOUNTER_RESKIN_GROUPS: &[&[i32]] = &[
 /// baked in for search only — they never change what is displayed (see
 /// [`encounter_display_variant`]).
 const ENCOUNTER_RESKIN_NAMES: &[&[&str]] = &[
-    &["Grand Sphinx", "Withered Sphinx"],
-    &["Cube God", "Calcium God"],
-    &["Skull Shrine", "Pumpkin Shrine"],
-    &["Ghost Ship", "The Flying Dutchman"],
-    &["Hermit God", "Reanimated Hermit God"],
-    &["Hermit God Tentacle", "Reanimated Hermit God Tentacle"],
+    &["Grand Sphinx", "Withered Sphinx", "Jolly Sphinx"],
+    &["Cube God", "Calcium God", "Ice Cube God"],
+    &["Skull Shrine", "Pumpkin Shrine", "Snow Shrine"],
+    &["Ghost Ship", "The Flying Dutchman", "Frozen Ship"],
+    &["Hermit God", "Reanimated Hermit God", "Hat God"],
+    &[
+        "Hermit God Tentacle",
+        "Reanimated Hermit God Tentacle",
+        "Hat God Tentacle",
+    ],
+    &["Pentaract", "Frostaract"],
+    &["Rock Dragon", "Wrapped Dragon"],
     &["Jade Statue", "Blue Oni"],
     &["Garnet Statue", "Red Oni"],
     &[
@@ -1006,6 +1014,34 @@ pub fn encounter_display_variant(observed: impl IntoIterator<Item = (i32, i64)>)
         .into_iter()
         .max_by_key(|(_, recency)| *recency)
         .map(|(object_type, _)| object_type)
+}
+
+/// All known display names (classic, seasonal, and live asset names) for
+/// `object_type`'s reskin group. Returns just the live asset name if
+/// `object_type` is not part of a known reskin group.
+pub fn encounter_alias_names(object_type: i32) -> Vec<String> {
+    let manager = get_asset_manager();
+    let mut names: Vec<String> = Vec::new();
+    if let Some((group, stable)) = ENCOUNTER_RESKIN_GROUPS
+        .iter()
+        .copied()
+        .zip(ENCOUNTER_RESKIN_NAMES.iter().copied())
+        .find(|(group, _)| group.contains(&object_type))
+    {
+        for n in stable {
+            names.push((*n).to_string());
+        }
+        for id in group {
+            if let Some(name) = manager.object_name(*id) {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+        }
+    } else if let Some(name) = manager.object_name(object_type) {
+        names.push(name);
+    }
+    names
 }
 
 /// Display names of every reskin encounter one of whose variant names contains
@@ -4099,6 +4135,18 @@ impl AssetManager {
             .flatten()
     }
 
+    /// Resolve a realm encounter `id_name` to its active object ID, preferring
+    /// the Realm Rework `"New <id_name>"` variant (which carries live seasonal
+    /// reskin names and sprites) before falling back to an exact `id_name` match.
+    pub fn encounter_id_for_name(&self, id_name: &str) -> Option<i32> {
+        if !id_name.starts_with("New ") {
+            if let Some(id) = self.object_id_for_name(&format!("New {id_name}")) {
+                return Some(id);
+            }
+        }
+        self.object_id_for_name(id_name)
+    }
+
     /// Get object ID by display name (the in-game item name, e.g. "Crown").
     pub fn object_id_for_display_name(&self, display_name: &str) -> Option<i32> {
         self.with_objects(|list| list.id_for_display_name(display_name))
@@ -6521,14 +6569,29 @@ mod tests {
     #[test]
     fn every_reskin_group_has_a_stable_name_row() {
         // The baked-in names are paired with the id groups by position, so the
-        // two tables must stay the same length as encounters are added.
+        // two tables must stay the same length as encounters are added. A single
+        // reskin id can carry multiple seasonal names across events (e.g.
+        // Halloween + Winter).
         assert_eq!(ENCOUNTER_RESKIN_GROUPS.len(), ENCOUNTER_RESKIN_NAMES.len());
         for (group, names) in ENCOUNTER_RESKIN_GROUPS.iter().zip(ENCOUNTER_RESKIN_NAMES) {
             assert!(
-                !names.is_empty() && names.len() <= group.len(),
-                "group {group:?} needs one stable name per variant (at least the base)"
+                !names.is_empty(),
+                "group {group:?} needs at least one stable name"
             );
         }
+    }
+
+    #[test]
+    fn encounter_alias_names_include_classic_and_seasonal_names() {
+        let shrine = encounter_alias_names(22003);
+        assert!(shrine.iter().any(|n| n == "Skull Shrine"));
+        assert!(shrine.iter().any(|n| n == "Snow Shrine"));
+        assert!(shrine.iter().any(|n| n == "Pumpkin Shrine"));
+
+        let cube = encounter_alias_names(22009);
+        assert!(cube.iter().any(|n| n == "Cube God"));
+        assert!(cube.iter().any(|n| n == "Ice Cube God"));
+        assert!(cube.iter().any(|n| n == "Calcium God"));
     }
 
     #[test]

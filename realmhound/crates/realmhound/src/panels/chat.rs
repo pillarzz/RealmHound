@@ -346,8 +346,7 @@ impl ChatMessage {
             if is_crystal && boss_id.is_none() {
                 let asset_manager = get_asset_manager();
                 boss_id = asset_manager
-                    .object_id_for_name("New Mysterious Crystal")
-                    .or_else(|| asset_manager.object_id_for_name("Mysterious Crystal"))
+                    .encounter_id_for_name("Mysterious Crystal")
                     .or_else(|| asset_manager.killer_sprite_id("Mysterious Crystal"));
                 if boss_id.is_some() {
                     text = "Mysterious Crystal".to_string();
@@ -550,7 +549,7 @@ impl ChatMessage {
                         Self::encounter_name_override(boss_id_name_raw)
                     {
                         let boss_id = asset_manager
-                            .object_id_for_name(sprite_id_name)
+                            .encounter_id_for_name(sprite_id_name)
                             .or_else(|| asset_manager.killer_sprite_id(sprite_id_name));
                         return (override_name.to_string(), boss_id);
                     }
@@ -563,8 +562,7 @@ impl ChatMessage {
                         .replace("APOSs", "'s")
                         .replace("APOS", "'");
 
-                    // Look up the boss ID in asset manager
-                    let boss_id = asset_manager.object_id_for_name(&boss_id_name);
+                    let boss_id = asset_manager.encounter_id_for_name(&boss_id_name);
 
                     // Get display name - use text before JSON if available, otherwise use asset name
                     let display_name = if json_start > 0 {
@@ -2969,5 +2967,33 @@ mod tests {
         // UFO spawn. The actual callout comes from Commander Calbrik.
         assert!(ChatMessage::is_suppressed_encounter("AI_Alien_Taunt"));
         assert!(!ChatMessage::is_suppressed_encounter("The_Plague_Doctor"));
+    }
+
+    #[test]
+    fn boss_spawn_prefers_new_realm_rework_variant() {
+        let _guard = crate::test_support::asset_manager_guard();
+        let mgr = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            mgr.set_assets_dir(&dir);
+        }
+        if !mgr.try_load() {
+            return;
+        }
+        let cases = [
+            (r#"{"k":"stringlist.Cube_God.new.0"}"#, 22009),
+            (r#"{"k":"stringlist.Skull_Shrine.new.0"}"#, 22003),
+            (r#"{"k":"stringlist.Grand_Sphinx.new.0"}"#, 22000),
+            (r#"{"k":"stringlist.Pentaract.new.0"}"#, 22019),
+            (r#"{"k":"stringlist.Hermit_God.new.0"}"#, 22023),
+            (r#"{"k":"stringlist.Ghost_Ship.new.0"}"#, 22042),
+            (r#"{"k":"stringlist.LOD_Rock_Dragon_Head.new.0"}"#, 21983),
+        ];
+        for (raw, expected_id) in cases {
+            if let Some(expected_name) = mgr.object_name(expected_id) {
+                let (name, boss_id) = ChatMessage::parse_boss_spawn_text(raw);
+                assert_eq!(boss_id, Some(expected_id), "{raw}");
+                assert_eq!(name, expected_name, "{raw}");
+            }
+        }
     }
 }

@@ -3353,7 +3353,7 @@ impl RealmHoundApp {
         }
         let id = {
             let mgr = realmhound_core::assets::get_asset_manager();
-            mgr.object_id_for_name(name)
+            mgr.encounter_id_for_name(name)
                 .or_else(|| mgr.object_id_for_display_name(name))
         };
         if let Some(id) = id {
@@ -3421,9 +3421,18 @@ impl RealmHoundApp {
             .get(picker_id)
             .map(|s| s.text.trim().to_lowercase())
             .unwrap_or_default();
+        let alias_matches: Vec<String> = if icon == PickerIcon::Encounter && !query.is_empty() {
+            realmhound_core::assets::encounter_alias_names_matching(&query)
+        } else {
+            Vec::new()
+        };
         let results: Vec<(String, String)> = candidates
             .iter()
-            .filter(|(_, disp)| query.is_empty() || disp.to_lowercase().contains(&query))
+            .filter(|(_, disp)| {
+                query.is_empty()
+                    || disp.to_lowercase().contains(&query)
+                    || alias_matches.iter().any(|a| a.eq_ignore_ascii_case(disp))
+            })
             .cloned()
             .collect();
         let total = results.len();
@@ -7581,14 +7590,25 @@ impl RealmHoundApp {
         }
 
         // Build suggestions: (boss_id, name) not already added. An empty query
-        // lists the whole category; otherwise filter by substring match.
+        // lists the whole category; otherwise filter by substring match against
+        // both the current name and any classic/seasonal alias names.
         let query = state.text.trim().to_lowercase();
         let results: Vec<(i32, String)> = catalog
             .iter()
             .filter_map(|entry| entry.sprite_ids.last().copied().map(|id| (id, entry)))
             .filter(|(id, entry)| {
-                !already.contains(id)
-                    && (query.is_empty() || entry.name.to_lowercase().contains(&query))
+                let is_added = realmhound_core::assets::encounter_variant_types(*id)
+                    .into_iter()
+                    .any(|vid| already.contains(&vid));
+                if is_added {
+                    return false;
+                }
+                if query.is_empty() || entry.name.to_lowercase().contains(&query) {
+                    return true;
+                }
+                realmhound_core::assets::encounter_alias_names(*id)
+                    .iter()
+                    .any(|alias| alias.to_lowercase().contains(&query))
             })
             .map(|(id, entry)| (id, entry.name.clone()))
             .collect();
@@ -7856,7 +7876,11 @@ impl RealmHoundApp {
                             );
                             self.sprite_renderer.draw_sprite_in_rect(ui, ov.boss_id, r);
                             ui.add_space(6.0);
-                            ui.label(RichText::new(&ov.name).strong());
+                            let live_name = realmhound_core::assets::get_asset_manager()
+                                .object_name(ov.boss_id)
+                                .filter(|n| !n.is_empty());
+                            let display_name = live_name.as_deref().unwrap_or(&ov.name);
+                            ui.label(RichText::new(display_name).strong());
                         });
                         if shadcn
                             .slider_value(

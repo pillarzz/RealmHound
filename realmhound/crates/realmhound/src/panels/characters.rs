@@ -52,6 +52,12 @@ const FAME_PLUS_GUTTER: f32 = 11.0;
 /// [`CARD_PADDING`], so the card's height does not change with it.
 const CARD_FRAME_PADDING_X: i8 = (CARD_PADDING as i8) + 4;
 
+/// Initial outer width of a full character card before the first rendered
+/// frame measures the actual card rect (4-slot rows inherit `CARD_SPACING` on
+/// top of `SLOT_SPACING`, adding `3 * CARD_SPACING` to `CARD_CONTENT_WIDTH`).
+const DEFAULT_CARD_OUTER_WIDTH: f32 =
+    CARD_CONTENT_WIDTH + 3.0 * CARD_SPACING + (CARD_FRAME_PADDING_X as f32) * 2.0;
+
 /// Top-right `...` menu button geometry on full character cards.
 const CARD_MENU_BUTTON_SIZE: egui::Vec2 = egui::vec2(22.0, 20.0);
 const CARD_MENU_BUTTON_INSET: f32 = 3.0;
@@ -496,6 +502,8 @@ pub struct CharactersPanel {
     drop_target_index: Option<usize>,
     /// Measured row height for clip-rect virtualized character card rows.
     last_card_row_height: f32,
+    /// Measured outer card width for clip-rect virtualized column calculation.
+    last_card_width: f32,
     /// Where the open context menu is anchored (cursor or `...` button).
     context_menu_anchor: Option<CharacterContextMenuAnchor>,
     /// Character ID whose context menu is open (None = no menu)
@@ -618,6 +626,7 @@ impl CharactersPanel {
             dragging_char_id: None,
             drop_target_index: None,
             last_card_row_height: 260.0,
+            last_card_width: DEFAULT_CARD_OUTER_WIDTH,
             context_menu_anchor: None,
             context_menu_char_id: None,
             pending_action: None,
@@ -1902,8 +1911,7 @@ impl CharactersPanel {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    let card_outer_w =
-                        CARD_CONTENT_WIDTH + (CARD_FRAME_PADDING_X as f32) * 2.0 + 4.0;
+                    let card_outer_w = self.last_card_width.max(DEFAULT_CARD_OUTER_WIDTH);
                     let avail_w = ui.available_width().max(card_outer_w);
                     let cols = ((avail_w + CARD_SPACING) / (card_outer_w + CARD_SPACING))
                         .floor()
@@ -1932,6 +1940,7 @@ impl CharactersPanel {
                     }
 
                     let mut measured_row_h: Option<f32> = None;
+                    let mut measured_card_w: Option<f32> = None;
                     for row in first_row..last_row {
                         let row_start = row * cols;
                         let row_end = (row_start + cols).min(characters.len());
@@ -1952,6 +1961,10 @@ impl CharactersPanel {
                                     shadcn,
                                 );
                                 row_max_h = row_max_h.max(card_rect.height());
+                                measured_card_w = Some(
+                                    measured_card_w
+                                        .map_or(card_rect.width(), |w| w.max(card_rect.width())),
+                                );
                             }
                         });
                         if row_max_h > 0.0 {
@@ -1964,6 +1977,12 @@ impl CharactersPanel {
                     }
                     if let Some(h) = measured_row_h {
                         self.last_card_row_height = h;
+                    }
+                    if let Some(w) = measured_card_w {
+                        if (w - self.last_card_width).abs() > 0.5 {
+                            self.last_card_width = w;
+                            ui.ctx().request_repaint();
+                        }
                     }
 
                     let trailing_rows = total_rows.saturating_sub(last_row);
@@ -5223,5 +5242,59 @@ mod tests {
         let counters = panel.load_items_found(&ctx, Some(&db), 42, false);
         assert_eq!(counters, Some(ItemsFoundCounters::default()));
         assert!(!panel.items_found_slot.is_pending());
+    }
+
+    #[test]
+    fn character_grid_rows_fit_within_available_width() {
+        let mut cache = CharacterCache::default();
+        for id in 1..=8 {
+            let mut c = CachedCharacter::default();
+            c.char_id = id;
+            c.class_id = 0x030e;
+            c.seasonal = true;
+            c.level = 20;
+            cache.characters.push(c);
+        }
+
+        let mut panel = CharactersPanel::with_cache(cache);
+        let mut sprite_renderer = SpriteRenderer::new();
+        let shadcn = Shadcn::default();
+
+        // Test viewport widths where the old 192px estimate picked 1 too many columns.
+        for viewport_w in [600.0_f32, 800.0, 990.0, 1000.0, 1200.0] {
+            let ctx = egui::Context::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(viewport_w, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut avail_w = 0.0_f32;
+            // Run two passes so any measured-width adjustment settles.
+            for _ in 0..2 {
+                let _ = ctx.run(raw_input.clone(), |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            avail_w = ui.available_width();
+                            panel.render_character_grid(ui, &mut sprite_renderer, &shadcn);
+                        });
+                });
+            }
+            let card_w = panel.last_card_width;
+            let cols = ((avail_w.max(card_w) + CARD_SPACING) / (card_w + CARD_SPACING))
+                .floor()
+                .max(1.0) as usize;
+            let row_w = cols as f32 * card_w + cols.saturating_sub(1) as f32 * CARD_SPACING;
+            assert!(
+                card_w >= DEFAULT_CARD_OUTER_WIDTH,
+                "measured card width ({card_w:.1}) should be at least default ({DEFAULT_CARD_OUTER_WIDTH})"
+            );
+            assert!(
+                row_w <= avail_w + 0.5,
+                "viewport {viewport_w}px: {cols} cards at {card_w:.1}px ({row_w:.1}px) exceeded avail_w ({avail_w:.1}px)"
+            );
+        }
     }
 }

@@ -1696,16 +1696,6 @@ impl PacketProcessor {
             _ => None,
         };
         if let Some((boss_id, name, instance_id)) = trigger {
-            tracing::info!(
-                "[BOSS_CALL] discovery: boss_id={} name={:?} instance_id={:?} scope={} server={:?} realm={:?} event={:?}",
-                boss_id,
-                name,
-                instance_id,
-                self.realm_discovery.scope(),
-                self.feed.current.server_name,
-                self.feed.current.realm_name,
-                update
-            );
             self.play_realm_event_sound(boss_id, name, instance_id);
         }
         self.record_feed_event(FeedContextEvent::Discovery {
@@ -1750,28 +1740,12 @@ impl PacketProcessor {
         }
         let sets = crate::realm_event_sound::EventSets::from_assets();
         if let Some(trigger) = crate::realm_event_sound::resolve(&events, boss_id, text, &sets) {
-            tracing::info!(
-                "[BOSS_CALL] sound matched: boss_id={} text={:?} instance_id={:?} sound={:?} custom_key={:?} volume={}",
-                boss_id,
-                text,
-                instance_id,
-                trigger.sound,
-                trigger.custom_key,
-                trigger.volume
-            );
             self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
                 sound: trigger.sound,
                 custom_key: trigger.custom_key,
                 instance_id,
                 volume: trigger.volume,
             }));
-        } else {
-            tracing::info!(
-                "[BOSS_CALL] sound skipped: boss_id={} text={:?} instance_id={:?} (no matching section/override)",
-                boss_id,
-                text,
-                instance_id
-            );
         }
     }
 
@@ -4082,22 +4056,6 @@ impl PacketProcessor {
                         .realm_entered_at
                         .map(|t| t.elapsed() < REALM_JOIN_SETTLE)
                         .unwrap_or(false);
-                    tracing::info!(
-                        "[BOSS_CALL] keyper packet: cue={:?} in_join_settle={} server={:?} realm={:?} packet_name={:?} packet_object_id={} recipient={:?} num_stars={} bubble_time={} is_supporter={} star_background={} text={:?} clean_text={:?}",
-                        cue,
-                        in_join_settle,
-                        self.feed.current.server_name,
-                        self.feed.current.realm_name,
-                        text.name,
-                        text.object_id,
-                        text.recipient,
-                        text.num_stars,
-                        text.bubble_time,
-                        text.is_supporter,
-                        text.star_background,
-                        text.text,
-                        text.clean_text
-                    );
                     if !in_join_settle {
                         self.on_keyper_cue(cue);
                     }
@@ -4132,24 +4090,6 @@ impl PacketProcessor {
                             .realm_entered_at
                             .map(|t| t.elapsed() < REALM_JOIN_SETTLE)
                             .unwrap_or(false);
-                        tracing::info!(
-                            "[BOSS_CALL] text packet: boss_id={} resolved_name={:?} in_join_settle={} is_crystal={} server={:?} realm={:?} packet_name={:?} packet_object_id={} recipient={:?} num_stars={} bubble_time={} is_supporter={} star_background={} text={:?} clean_text={:?}",
-                            boss_id,
-                            chat_msg.text,
-                            in_join_settle,
-                            is_crystal,
-                            self.feed.current.server_name,
-                            self.feed.current.realm_name,
-                            text.name,
-                            text.object_id,
-                            text.recipient,
-                            text.num_stars,
-                            text.bubble_time,
-                            text.is_supporter,
-                            text.star_background,
-                            text.text,
-                            text.clean_text
-                        );
                         if !in_join_settle && !is_crystal {
                             if self.should_play_boss_call(boss_id, &chat_msg.text) {
                                 self.play_realm_event_sound(boss_id, &chat_msg.text, None);

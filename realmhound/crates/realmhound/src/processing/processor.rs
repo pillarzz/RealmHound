@@ -5948,6 +5948,29 @@ mod keyper_tests {
     }
 
     #[test]
+    fn server_command_updates_feed_header_from_text_packet() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        p.dispatch_event(GameEvent::TextReceived(TextPacket {
+            name: String::new(),
+            object_id: -1,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: r#"EUWest {"k":"NexusPortal.Horizon"}"#.to_string(),
+            clean_text: String::new(),
+            is_supporter: false,
+            star_background: 0,
+        }));
+        assert_eq!(p.feed.current.server_name.as_deref(), Some("EUWest"));
+        assert_eq!(p.feed.current.realm_name.as_deref(), Some("Horizon"));
+        assert!(matches!(
+            p.feed.events.last().map(|entry| &entry.event),
+            Some(FeedContextEvent::ServerCommand { server, realm })
+                if server == "EUWest" && realm.as_deref() == Some("Horizon")
+        ));
+    }
+
+    #[test]
     fn feed_current_survives_eviction_and_preserves_server_overrides() {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.dispatch_event(map_changed_realm(100, "NexusPortal.Mesa"));

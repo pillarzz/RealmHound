@@ -53,22 +53,28 @@ pub fn ip_to_server_name(ip: Ipv4Addr) -> Option<&'static str> {
 const SERVERS: &[(&str, &str)] = &[
     ("USWest4", "USW4"),
     ("USWest3", "USW3"),
+    ("USWest2", "USW2"),
     ("USWest", "USW"),
     ("USSouthWest", "USSW"),
     ("USSouth3", "USS3"),
+    ("USSouth2", "USS2"),
     ("USSouth", "USS"),
     ("USNorthWest", "USNW"),
     ("USMidWest2", "USMW2"),
     ("USMidWest", "USMW"),
+    ("USEast3", "USE3"),
     ("USEast2", "USE2"),
     ("USEast", "USE"),
     ("EUWest2", "EUW2"),
     ("EUWest", "EUW"),
     ("EUSouthWest", "EUSW"),
     ("EUSouth", "EUSouth"),
+    ("EUNorth2", "EUN2"),
     ("EUNorth", "EUN"),
     ("EUEast", "EUE"),
     ("Australia", "AUS"),
+    ("AsiaSouthEast", "ASIA_SE"),
+    ("AsiaEast", "ASIA_E"),
     ("Asia", "ASIA"),
 ];
 
@@ -118,6 +124,8 @@ mod tests {
     fn canonical_server_name_matches_known_servers() {
         assert_eq!(canonical_server_name("USNorthWest"), Some("USNorthWest"));
         assert_eq!(canonical_server_name("usnorthwest"), Some("USNorthWest"));
+        assert_eq!(canonical_server_name("EUNorth2"), Some("EUNorth2"));
+        assert_eq!(canonical_server_name("AsiaEast"), Some("AsiaEast"));
         assert_eq!(canonical_server_name("NotAServer"), None);
     }
 

@@ -602,10 +602,10 @@ pub(crate) fn parse_who_roster(text: &str) -> Option<Vec<String>> {
 /// Parse a `/server` reply into `(server_name, optional_realm_name)`.
 ///
 /// The in-game `/server` command prints one line identifying the current server
-/// and location: legacy replies use `EUWest NexusPortal.Meridian` inside a realm
-/// and `EUWest Nexus` in the Nexus / Vault / hub; newer replies drop the
-/// `NexusPortal.` prefix and print `USNorthWest Reverie` directly. Returns `None`
-/// for any line that is not a recognizable `/server` reply.
+/// and location, e.g. `EUWest {"k":"NexusPortal.Horizon"}` in a realm or
+/// `EUWest {"k":"Nexus"}` in the Nexus / Vault / hub. Legacy/plain replies use
+/// `EUWest NexusPortal.Meridian`, `EUWest Nexus`, or `USNorthWest Reverie`.
+/// Returns `None` for any line that is not a recognizable `/server` reply.
 fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     let trimmed = text.trim();
     // Exactly a "<Server> <Location>" pair split on the first whitespace.
@@ -618,6 +618,15 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     if server.is_empty() || !server.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
+    // Current client replies wrap the location in a localized JSON key:
+    // `{"k":"NexusPortal.Horizon"}`. Use the key value as the location.
+    let location: String = if location.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(location).ok()?;
+        value.get("k")?.as_str()?.trim().to_string()
+    } else {
+        location.to_string()
+    };
+    let location = location.trim();
     if location == "Nexus" {
         Some((server.to_string(), None))
     } else if let Some(realm) = location.strip_prefix("NexusPortal.") {
@@ -630,7 +639,7 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     } else if let Some(canonical_server) =
         realmhound_core::protocol::servers::canonical_server_name(server)
     {
-        // New plain "<Server> <Realm>" form: require a single capitalized
+        // Plain "<Server> <Realm>" form: require a single capitalized
         // alphanumeric realm token and a known server so ordinary lines such as
         // "EUWest is popping right now" or "Hello there" are still ignored.
         let plain_realm = location
@@ -653,11 +662,14 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
 pub(crate) fn parse_server_command_packet(
     packet: &realmhound_core::protocol::TextPacket,
 ) -> Option<(String, Option<String>)> {
-    let is_system = packet.recipient.is_empty() && (packet.object_id < 0 || packet.name.is_empty());
-    if !is_system {
-        return None;
-    }
-    parse_server_command(&packet.text)
+    let parsed =
+        parse_server_command(&packet.text).or_else(|| parse_server_command(&packet.clean_text))?;
+    let system_sender = packet.object_id < 0
+        || packet.name.is_empty()
+        || packet.name.eq_ignore_ascii_case("Server")
+        || packet.name.eq_ignore_ascii_case("#Server");
+    let is_system = packet.recipient.is_empty() && system_sender;
+    is_system.then_some(parsed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9492,6 +9504,21 @@ mod tests {
         let (server, realm) = parse_server_command("USNorthWest Reverie").unwrap();
         assert_eq!(server, "USNorthWest");
         assert_eq!(realm.as_deref(), Some("Reverie"));
+        let (server, realm) = parse_server_command("EUWest Meridian").unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn parse_server_command_localized_json_location() {
+        let (server, realm) =
+            parse_server_command(r#"EUWest {"k":"NexusPortal.Horizon"}"#).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Horizon"));
+
+        let (server, realm) = parse_server_command(r#"EUWest {"k":"Nexus"}"#).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm, None);
     }
 
     #[test]
@@ -9600,6 +9627,23 @@ mod tests {
         let (server, realm) = parse_server_command_packet(&p).unwrap();
         assert_eq!(server, "USNorthWest");
         assert_eq!(realm.as_deref(), Some("Reverie"));
+    }
+
+    #[test]
+    fn server_command_packet_uses_clean_text_when_display_text_differs() {
+        let mut p = text_packet("", -1, "", "");
+        p.clean_text = "EUWest Meridian".into();
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn server_command_packet_accepts_localized_realm_reply() {
+        let p = text_packet("", -1, "", r#"EUWest {"k":"NexusPortal.Horizon"}"#);
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Horizon"));
     }
 
     #[test]

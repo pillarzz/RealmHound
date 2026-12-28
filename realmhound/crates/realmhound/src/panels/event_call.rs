@@ -44,14 +44,21 @@ const EVENT_SHORT_NAMES: &[(&str, &str)] = &[
     ("Mysterious Crystal",             "cry"),
     ("Spectral Jailer",                "jailer"),
     ("Grand Sphinx",                   "sphinx"),
+    ("Jolly Sphinx",                   "sphinx"),
+    ("Withered Sphinx",                "sphinx"),
     ("Jade and Garnet Statues",        "statues"),
     ("Legion General",                 "general"),
     ("Maze Minotaur",                  "minotaur"),
     ("Goblin Patriarch",               "goblin"),
     ("Rock Dragon",                    "rock dragon"),
+    ("Wrapped Dragon",                 "rock dragon"),
     ("World's Oyster",                 "oyster"),
     ("Hermit God",                     "herm"),
+    ("Hat God",                        "herm"),
+    ("Reanimated Hermit God",          "herm"),
     ("Ghost Ship",                     "gship"),
+    ("Frozen Ship",                    "gship"),
+    ("The Flying Dutchman",            "gship"),
     ("Bilgewater's Galleon",           "galleon"),
     ("Eye of the Storm",               "eye of the storm"),
     ("Beer God",                       "beer"),
@@ -60,12 +67,17 @@ const EVENT_SHORT_NAMES: &[(&str, &str)] = &[
     ("Sigma Werewolf",                 "sigma"),
     ("Possessed Pumpkin",              "pumpkin"),
     ("Skull Shrine",                   "skull shrine"),
+    ("Snow Shrine",                    "skull shrine"),
+    ("Pumpkin Shrine",                 "skull shrine"),
     ("Well of Souls",                  "well"),
     ("The Plague Doctor",              "doctor"),
     ("The Lich King",                  "lich king"),
     ("Pentaract",                      "pent"),
+    ("Frostaract",                     "pent"),
     ("Daughter of Limon",              "limon"),
     ("Cube God",                       "cube"),
+    ("Ice Cube God",                   "cube"),
+    ("Calcium God",                    "cube"),
     ("Astral Rift",                    "rift"),
     ("The Gardener",                   "gardener"),
     ("The Keyper",                     "keyper"),
@@ -113,13 +125,20 @@ const EVENT_UPCOMING: &[(&str, &str)] = &[
     ("Bramblethorn",                   "nest soon"),
     ("Lord of the Lost Lands",         "citadel soon"),
     ("Grand Sphinx",                   "tomb soon"),
+    ("Jolly Sphinx",                   "tomb soon"),
+    ("Withered Sphinx",                "tomb soon"),
     ("Jade and Garnet Statues",        "MT soon"),
     ("Legion General",                 "tomb soon"),
     ("Maze Minotaur",                  "encore soon"),
     ("Rock Dragon",                    "LOD soon"),
+    ("Wrapped Dragon",                 "LOD soon"),
     ("World's Oyster",                 "reef soon"),
     ("Hermit God",                     "OT soon"),
+    ("Hat God",                        "OT soon"),
+    ("Reanimated Hermit God",          "OT soon"),
     ("Ghost Ship",                     "davy soon"),
+    ("Frozen Ship",                    "davy soon"),
+    ("The Flying Dutchman",            "davy soon"),
     ("Bilgewater's Galleon",           "ddocks soon"),
     ("Eye of the Storm",               "OT soon"),
     ("Beer God",                       "tavern soon"),
@@ -132,6 +151,8 @@ const EVENT_UPCOMING: &[(&str, &str)] = &[
     ("The Lich King",                  "tomb soon"),
     ("Daughter of Limon",              "encore soon"),
     ("Cube God",                       "3D soon"),
+    ("Ice Cube God",                   "3D soon"),
+    ("Calcium God",                    "3D soon"),
     ("Astral Rift",                    "3D soon"),
     ("The Gardener",                   "bella soon"),
     ("Biff the Buffed Bunny",          "QBC soon"),
@@ -183,9 +204,21 @@ fn resolve_event_name(
     overrides: &BTreeMap<String, String>,
 ) -> String {
     if matches!(name_style, DungeonNameStyle::Short) {
-        if let Some(custom) = overrides.get(display_name.trim()) {
+        let trimmed = display_name.trim();
+        if let Some(custom) = overrides.get(trimmed) {
             if !custom.trim().is_empty() {
                 return custom.trim().to_string();
+            }
+        }
+        // Honor overrides saved under another seasonal alias of the same boss.
+        let aliases = realmhound_core::assets::encounter_alias_names_matching(trimmed);
+        if aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+            for alias in &aliases {
+                if let Some(custom) = overrides.get(alias.as_str()) {
+                    if !custom.trim().is_empty() {
+                        return custom.trim().to_string();
+                    }
+                }
             }
         }
     }
@@ -474,6 +507,79 @@ mod tests {
                 &no_overrides()
             ),
             "Some Unknown Boss"
+        );
+    }
+
+    #[test]
+    fn seasonal_reskins_keep_short_names_and_upcoming_hints() {
+        assert_eq!(
+            event_call_body(
+                "Ice Cube God",
+                DungeonNameStyle::Short,
+                true,
+                &no_overrides()
+            ),
+            "cube, 3D soon"
+        );
+        assert_eq!(
+            event_call_body(
+                "Snow Shrine",
+                DungeonNameStyle::Short,
+                true,
+                &no_overrides()
+            ),
+            "skull shrine"
+        );
+        assert_eq!(
+            event_call_body("Hat God", DungeonNameStyle::Short, true, &no_overrides()),
+            "herm, OT soon"
+        );
+        assert_eq!(
+            event_call_body(
+                "Wrapped Dragon",
+                DungeonNameStyle::Short,
+                true,
+                &no_overrides()
+            ),
+            "rock dragon, LOD soon"
+        );
+        assert_eq!(
+            event_call_body(
+                "Jolly Sphinx",
+                DungeonNameStyle::Short,
+                true,
+                &no_overrides()
+            ),
+            "sphinx, tomb soon"
+        );
+        assert_eq!(
+            event_call_body(
+                "Frozen Ship",
+                DungeonNameStyle::Short,
+                true,
+                &no_overrides()
+            ),
+            "gship, davy soon"
+        );
+        assert_eq!(
+            event_call_body("Frostaract", DungeonNameStyle::Short, true, &no_overrides()),
+            "pent"
+        );
+    }
+
+    #[test]
+    fn override_matches_across_seasonal_aliases() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("Skull Shrine".to_string(), "ss".to_string());
+        assert_eq!(
+            event_call_body("Snow Shrine", DungeonNameStyle::Short, false, &overrides),
+            "ss"
+        );
+        let mut winter_overrides = BTreeMap::new();
+        winter_overrides.insert("Ice Cube God".to_string(), "icube".to_string());
+        assert_eq!(
+            event_call_body("Cube God", DungeonNameStyle::Short, true, &winter_overrides),
+            "icube, 3D soon"
         );
     }
 }

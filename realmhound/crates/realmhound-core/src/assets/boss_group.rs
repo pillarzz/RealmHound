@@ -324,12 +324,17 @@ fn curate_adept_encounters(raw: Vec<(i32, String)>) -> Vec<CatalogEntry> {
     const TEMPLE_ENCOUNTER: i32 = 22148;
     const JADE_STATUE: i32 = 22149;
     const GARNET_STATUE: i32 = 22150;
+    // Unused rework duplicate of Cube God (22009); off-season it dedupes away
+    // by name, but during reskins it would leak in as a second Cube God entry.
+    const CUBE_GOD_REWORK: i32 = 48027;
 
     let mut entries: Vec<CatalogEntry> = raw
         .into_iter()
         // Beach Bum is a biome miniboss, not an encounter; the statues are
         // surfaced via the merged Temple Encounter row below.
-        .filter(|(id, _)| *id != BEACH_BUM && *id != JADE_STATUE && *id != GARNET_STATUE)
+        .filter(|(id, _)| {
+            *id != BEACH_BUM && *id != JADE_STATUE && *id != GARNET_STATUE && *id != CUBE_GOD_REWORK
+        })
         .map(|(id, name)| match id {
             TEMPLE_ENCOUNTER => CatalogEntry {
                 sprite_ids: vec![JADE_STATUE, GARNET_STATUE],
@@ -354,12 +359,17 @@ fn curate_adept_encounters(raw: Vec<(i32, String)>) -> Vec<CatalogEntry> {
         // Encounter selector. Carries the ADEPT label (not ADEPT_ENCOUNTER).
         (2471, "Mysterious Crystal"),
     ];
-    for &(id, name) in ADDITIONS {
+    let am = get_asset_manager();
+    for &(id, fallback_name) in ADDITIONS {
+        let display_name = am
+            .object_name(id)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| fallback_name.to_string());
         if !entries
             .iter()
-            .any(|e| e.sprite_ids.contains(&id) || e.name.eq_ignore_ascii_case(name))
+            .any(|e| e.sprite_ids.contains(&id) || e.name.eq_ignore_ascii_case(&display_name))
         {
-            entries.push(CatalogEntry::single(id, name.to_string()));
+            entries.push(CatalogEntry::single(id, display_name));
         }
     }
     // Re-sort by the (possibly overridden) display name.

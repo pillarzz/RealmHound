@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use realmhound_core::assets::{
-    get_asset_manager, BossGroup, CatalogEntry, SEASONAL_NOTIFY_EXCLUDED_IDS,
+    encounter_variant_types, get_asset_manager, BossGroup, CatalogEntry,
+    SEASONAL_NOTIFY_EXCLUDED_IDS,
 };
 use realmhound_core::settings::RealmEventSounds;
 
@@ -162,6 +163,9 @@ fn section_id_map(kind: SectionKind) -> HashMap<i32, i32> {
             for vid in am.ids_sharing_display_name(sid) {
                 map.entry(vid).or_insert(rep);
             }
+            for vid in encounter_variant_types(sid) {
+                map.entry(vid).or_insert(rep);
+            }
         }
     }
     map
@@ -261,9 +265,9 @@ pub fn resolve(
         (SectionKind::Adept, &events.adept, &sets.adept),
         (SectionKind::Seasonal, &events.seasonal, &sets.seasonal),
     ];
-    let Some((kind, section, rep)) = sections
+    let Some((kind, section, map, rep)) = sections
         .into_iter()
-        .find_map(|(kind, section, map)| map.get(&boss_id).map(|&rep| (kind, section, rep)))
+        .find_map(|(kind, section, map)| map.get(&boss_id).map(|&rep| (kind, section, map, rep)))
     else {
         return None;
     };
@@ -272,12 +276,15 @@ pub fn resolve(
         return None;
     }
 
-    // Match the override against the representative id (what the picker stores)
-    // so biome variants of the same encounter still resolve.
-    let over = section.overrides.iter().find(|o| o.boss_id == rep);
+    // Match the override against the representative id (or any variant that
+    // maps to it) so biome/seasonal variants of the same encounter still resolve.
+    let over = section
+        .overrides
+        .iter()
+        .find(|o| o.boss_id == rep || map.get(&o.boss_id) == Some(&rep));
     let (volume, custom_key) = match (section.mode, over) {
         // Listed boss (custom sound/volume): honored in both All and Selected.
-        (_, Some(o)) => (o.volume, override_key(kind, rep)),
+        (_, Some(o)) => (o.volume, override_key(kind, o.boss_id)),
         // All: unlisted bosses play the section default.
         (EventMode::All, None) => (
             section.default_volume,
@@ -385,6 +392,20 @@ mod tests {
         assert_eq!(t.sound, EventSound::Adept);
         assert_eq!(t.volume, 0.8);
         assert_eq!(t.custom_key, "event:adept:200");
+
+        // An override stored under a variant id (e.g. Cube God Rework 48027)
+        // must also match when the representative id (200) spawns.
+        let mut e2 = events();
+        e2.adept.mode = EventMode::Selected;
+        e2.adept.overrides.push(EventOverride {
+            boss_id: 999,
+            name: "Cube God".into(),
+            volume: 0.6,
+        });
+        let t2 = resolve(&e2, 200, "Ice Cube God", &s).unwrap();
+        assert_eq!(t2.sound, EventSound::Adept);
+        assert_eq!(t2.volume, 0.6);
+        assert_eq!(t2.custom_key, "event:adept:999");
     }
 
     #[test]

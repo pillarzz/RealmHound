@@ -17,6 +17,7 @@ enum Kind {
     TimeRuns,
     TimeSingles,
     Classify,
+    GroupSunkenTreasure,
 }
 
 const JOBS: &[(i32, &str, Kind)] = &[
@@ -94,6 +95,11 @@ const JOBS: &[(i32, &str, Kind)] = &[
     (59, "legacy-combat-059-reset", Kind::Reset),
     (60, "legacy-combat-060-label", Kind::Label(60)),
     (72, "legacy-combat-072-classify", Kind::Classify),
+    (
+        75,
+        "legacy-combat-075-group-sunken",
+        Kind::GroupSunkenTreasure,
+    ),
 ];
 
 struct Header {
@@ -239,8 +245,17 @@ impl CombatDatabase {
                     !runs.is_empty(),
                 )
             } else {
-                let ordered = matches!(kind, Kind::GenericScan | Kind::Group(_));
-                let sql = if ordered {
+                let ordered = matches!(
+                    kind,
+                    Kind::GenericScan | Kind::Group(_) | Kind::GroupSunkenTreasure
+                );
+                let sql = if matches!(kind, Kind::GroupSunkenTreasure) {
+                    "SELECT id,boss_object_type,dungeon,local_char_id,map_seed,started_at,ended_at,killed,
+                            encounter_id,encounter_run_id,boss_name,boss_group FROM fights
+                     WHERE id<=?1 AND (started_at,id)>(?3,?2)
+                       AND boss_object_type IN (34519, 34520)
+                     ORDER BY started_at,id LIMIT ?4"
+                } else if ordered {
                     "SELECT id,boss_object_type,dungeon,local_char_id,map_seed,started_at,ended_at,killed,
                             encounter_id,encounter_run_id,boss_name,boss_group FROM fights
                      WHERE id<=?1 AND (started_at,id)>(?3,?2) ORDER BY started_at,id LIMIT ?4"
@@ -301,6 +316,9 @@ impl CombatDatabase {
                                     params![row.id, group],
                                 )?;
                             }
+                        }
+                        Kind::GroupSunkenTreasure => {
+                            self.group_sunken_treasure_row(row)?;
                         }
                         Kind::TimeSingles if row.encounter.is_none() => {
                             self.add_legacy_time(&row.dungeon, row.started, row.ended, row.killed)?;
@@ -442,6 +460,80 @@ impl CombatDatabase {
              killed=MAX(killed,excluded.killed)",
             params![run,dungeon,row.started,row.ended,killed],
         )?;
+        Ok(())
+    }
+
+    fn group_sunken_treasure_row(&self, row: &Header) -> SqlResult<()> {
+        if row.run.is_some()
+            || row.char_id == 0
+            || row.seed == 0
+            || !matches!(row.boss, 34519 | 34520)
+            || super::super::tracker::is_groupable_dungeon(&row.dungeon)
+        {
+            return Ok(());
+        }
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT r.run_id FROM encounter_runs r
+                 WHERE r.encounter_id='sunken_treasure'
+                   AND EXISTS(SELECT 1 FROM fights f
+                       WHERE f.encounter_run_id=r.run_id
+                         AND f.local_char_id=?1 AND f.map_seed=?2)
+                   AND ?3 <= r.ended_at + ?5 AND ?4 >= r.started_at - ?5
+                 ORDER BY r.ended_at DESC LIMIT 1",
+                params![row.char_id, row.seed, row.started, row.ended, GAP],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let run = existing
+            .unwrap_or_else(|| format!("st-{}-{:x}-{}", row.char_id, row.seed as u32, row.id));
+        self.conn.execute(
+            "UPDATE fights SET encounter_id='sunken_treasure', encounter_run_id=?2 WHERE id=?1",
+            params![row.id, run],
+        )?;
+        self.conn.execute(
+            "INSERT INTO encounter_runs(run_id, encounter_id, dungeon, started_at, ended_at, killed)
+             VALUES (?1, 'sunken_treasure', ?2, ?3, ?4, ?5)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 started_at=MIN(started_at, excluded.started_at),
+                 ended_at=MAX(ended_at, excluded.ended_at),
+                 killed=MAX(killed, excluded.killed)",
+            params![run, row.dungeon, row.started, row.ended, row.killed],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn regroup_sunken_treasure_rows(&self) -> SqlResult<()> {
+        let rows: Vec<Header> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,boss_object_type,dungeon,local_char_id,map_seed,started_at,ended_at,killed,
+                        encounter_id,encounter_run_id,boss_name,boss_group FROM fights
+                 WHERE boss_object_type IN (34519, 34520) AND encounter_run_id IS NULL
+                 ORDER BY started_at,id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Header {
+                    id: r.get(0)?,
+                    boss: r.get(1)?,
+                    dungeon: r.get(2)?,
+                    char_id: r.get(3)?,
+                    seed: r.get(4)?,
+                    started: r.get(5)?,
+                    ended: r.get(6)?,
+                    killed: r.get::<_, i32>(7)? != 0,
+                    encounter: r.get(8)?,
+                    run: r.get(9)?,
+                    name: r.get(10)?,
+                    group: r.get(11)?,
+                })
+            })?;
+            rows.collect::<SqlResult<_>>()?
+        };
+        for row in &rows {
+            self.group_sunken_treasure_row(row)?;
+        }
         Ok(())
     }
 

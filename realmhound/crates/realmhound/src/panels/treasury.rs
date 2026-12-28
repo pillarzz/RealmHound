@@ -1405,7 +1405,7 @@ impl TreasuryPanel {
                                 .fill(fill)
                                 .stroke(egui::Stroke::NONE)
                                 .corner_radius(3.0)
-                                .min_size(egui::vec2(0.0, 20.0));
+                                .min_size(egui::vec2(0.0, shadcn.control_height()));
                             if ui
                                 .add(btn)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2102,8 +2102,9 @@ impl TreasuryPanel {
         let palette = shadcn.colors();
 
         // Primary category row
+        let control_h = shadcn.control_height();
         ui.horizontal_wrapped(|ui| {
-            ui.set_min_height(28.0);
+            ui.set_min_height(control_h + 4.0);
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 
             // "All" button (clears category filter) -- not draggable
@@ -2119,8 +2120,11 @@ impl TreasuryPanel {
                 egui::Button::new(all_text)
                     .fill(palette.accent)
                     .stroke(egui::Stroke::new(1.0_f32, palette.accent))
+                    .min_size(egui::vec2(0.0, control_h))
             } else {
-                egui::Button::new(all_text).fill(palette.secondary)
+                egui::Button::new(all_text)
+                    .fill(palette.secondary)
+                    .min_size(egui::vec2(0.0, control_h))
             };
 
             if ui.add(all_btn).clicked() {
@@ -2170,7 +2174,8 @@ impl TreasuryPanel {
                 let btn = egui::Button::new(label)
                     .fill(btn_fill)
                     .stroke(btn_stroke)
-                    .sense(sense);
+                    .sense(sense)
+                    .min_size(egui::vec2(0.0, control_h));
                 let response = ui.add(btn);
 
                 if is_custom {
@@ -2359,8 +2364,11 @@ impl TreasuryPanel {
                         egui::Button::new(all_sub_text)
                             .fill(Color32::from_rgb(50, 50, 60))
                             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(100, 120, 220)))
+                            .min_size(egui::vec2(0.0, control_h))
                     } else {
-                        egui::Button::new(all_sub_text).fill(Color32::from_rgb(35, 35, 40))
+                        egui::Button::new(all_sub_text)
+                            .fill(Color32::from_rgb(35, 35, 40))
+                            .min_size(egui::vec2(0.0, control_h))
                     };
 
                     if ui.add(all_sub_btn).clicked() {
@@ -2384,8 +2392,11 @@ impl TreasuryPanel {
                                     1.0_f32,
                                     Color32::from_rgb(100, 120, 220),
                                 ))
+                                .min_size(egui::vec2(0.0, control_h))
                         } else {
-                            egui::Button::new(label).fill(Color32::from_rgb(35, 35, 40))
+                            egui::Button::new(label)
+                                .fill(Color32::from_rgb(35, 35, 40))
+                                .min_size(egui::vec2(0.0, control_h))
                         };
 
                         if ui.add(btn).clicked() {

@@ -2261,8 +2261,9 @@ pub struct CharactersSettings {
     #[serde(default)]
     pub last_live_char_id: Option<i32>,
 
-    /// Stats-page block flow order (indices into the 7 stats blocks). Restored
-    /// only when the length matches the current block count.
+    /// Stats-page block flow order (indices into the 8 stats blocks). Restored
+    /// when the length matches the current block count; legacy 7-block layouts
+    /// are upgraded by inserting ITEMS FOUND below STATISTICS.
     #[serde(default)]
     pub stats_block_order: Option<Vec<usize>>,
 
@@ -2272,7 +2273,8 @@ pub struct CharactersSettings {
     pub stats_block_column: Option<Vec<usize>>,
 
     /// Stats-page per-category visibility (the "Show categories" dropdown).
-    /// Restored only when the length matches the current category count.
+    /// Restored when the length matches the current category count; legacy
+    /// 6-category layouts default the new ITEMS FOUND category to visible.
     #[serde(default)]
     pub stats_category_visible: Option<Vec<bool>>,
 

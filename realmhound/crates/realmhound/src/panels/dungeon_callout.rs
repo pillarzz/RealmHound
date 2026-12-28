@@ -1183,6 +1183,19 @@ mod tests {
     }
 
     #[test]
+    fn emote_codes_in_name_overrides_stay_raw_in_clipboard_callout() {
+        let _assets = crate::test_support::modifier_assets();
+        let mods = default_reward_mods();
+        let mut ov = BTreeMap::new();
+        ov.insert("Lost Halls".to_string(), ":goofy: halls".to_string());
+        let p = params(&mods, &ov, true);
+        assert_eq!(
+            dungeon_callout_for("Lost Halls", &tokens(&["MYSTERYEFFUSION"]), &p).as_deref(),
+            Some(":goofy: halls 20% lb")
+        );
+    }
+
+    #[test]
     fn words_label_style_uses_loot_and_dust() {
         let _assets = crate::test_support::modifier_assets();
         let mods = default_reward_mods();

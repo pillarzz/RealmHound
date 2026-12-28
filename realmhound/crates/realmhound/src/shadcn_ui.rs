@@ -17,14 +17,22 @@ use egui_shadcn::icons::icon_calendar;
 use egui_shadcn::popover::{popover, PopoverAlign, PopoverProps, PopoverSide};
 use egui_shadcn::select::{SelectItem, SelectPortalContainer, SelectProps, SelectSide, SelectSize};
 use egui_shadcn::separator::SeparatorProps;
-use egui_shadcn::tokens::{
-    ColorPalette, ControlSize, ControlVariant, ShadcnBaseColor, ToggleVariant,
-};
+use egui_shadcn::tokens::{ColorPalette, ControlSize, ControlVariant, ShadcnBaseColor};
 use egui_shadcn::Theme;
 
 /// Default brand color (indigo) used by the Default presets and as the initial
 /// Custom primary.
 pub const DEFAULT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(124, 131, 255);
+
+/// Shared height for compact toolbar controls (buttons, toggles, inputs).
+pub const COMPACT_CONTROL_HEIGHT: f32 = 24.0;
+/// Shared height for non-compact toolbar controls.
+pub const STANDARD_CONTROL_HEIGHT: f32 = 32.0;
+/// Horizontal inner padding used by small action buttons.
+pub const SMALL_BUTTON_PADDING_X: f32 = 6.0;
+/// Horizontal text margins reserved around the counted text field.
+pub const COUNTED_TEXT_MARGIN_LEFT: i8 = 4;
+pub const COUNTED_TEXT_MARGIN_RIGHT: i8 = 28;
 
 /// A neutral (slate) shadcn palette for the given mode, before any brand color
 /// is applied. Surfaces for both presets and custom themes start here.
@@ -437,6 +445,15 @@ impl Shadcn {
         self.compact
     }
 
+    /// Shared height for toolbar buttons/toggles under the current density.
+    pub fn control_height(&self) -> f32 {
+        if self.compact {
+            COMPACT_CONTROL_HEIGHT
+        } else {
+            STANDARD_CONTROL_HEIGHT
+        }
+    }
+
     pub fn selection(&self) -> ThemeSelection {
         self.selection
     }
@@ -816,7 +833,7 @@ impl Shadcn {
     /// the button past its target height, misaligning toolbar rows.
     pub fn button_compact(&self, ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
         let palette = &self.theme.palette;
-        let height = 24.0;
+        let height = COMPACT_CONTROL_HEIGHT;
         let padding = egui::vec2(6.0, 2.0);
 
         let galley = label.into().into_galley(
@@ -865,9 +882,9 @@ impl Shadcn {
     pub fn icon_button(&self, ui: &mut Ui, label: impl Into<WidgetText>) -> (Response, egui::Rect) {
         let palette = &self.theme.palette;
         let (height, padding_x, radius) = if self.compact {
-            (24.0_f32, 6.0_f32, 4.0_f32)
+            (COMPACT_CONTROL_HEIGHT, 6.0_f32, 4.0_f32)
         } else {
-            (32.0_f32, 12.0_f32, 8.0_f32)
+            (STANDARD_CONTROL_HEIGHT, 12.0_f32, 8.0_f32)
         };
         let icon_size = height - 8.0;
         let gap = 4.0;
@@ -943,7 +960,13 @@ impl Shadcn {
     ) -> Response {
         let mut edit = egui::TextEdit::singleline(text)
             .char_limit(char_limit)
-            .desired_width(desired_width);
+            .desired_width(desired_width)
+            .margin(egui::Margin {
+                left: COUNTED_TEXT_MARGIN_LEFT,
+                right: COUNTED_TEXT_MARGIN_RIGHT,
+                top: 2,
+                bottom: 2,
+            });
         if let Some(h) = hint {
             edit = edit.hint_text(h);
         }
@@ -974,22 +997,45 @@ impl Shadcn {
     /// (`tgl`): same secondary fill, border, padding and (small) font. Used
     /// where action buttons sit next to toggles and must match their size.
     pub fn btn_small(&self, ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
+        self.btn_small_sized(ui, label, egui::vec2(0.0, self.control_height()))
+    }
+
+    /// [`Self::btn_small`] with an explicit minimum width (height stays
+    /// consistent) for aligning action buttons across rows.
+    pub fn btn_small_sized(
+        &self,
+        ui: &mut Ui,
+        label: impl Into<WidgetText>,
+        min_size: egui::Vec2,
+    ) -> Response {
         let palette = &self.theme.palette;
         ui.scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+            ui.spacing_mut().button_padding = egui::vec2(SMALL_BUTTON_PADDING_X, 2.0);
             let label_widget: WidgetText = label.into();
             let btn = egui::Button::new(label_widget.color(palette.secondary_foreground))
                 .fill(palette.secondary)
                 .stroke(egui::Stroke::new(1.0_f32, palette.border))
-                .corner_radius(4.0);
+                .corner_radius(4.0)
+                .min_size(egui::vec2(
+                    min_size.x,
+                    min_size.y.max(self.control_height()),
+                ));
             ui.add(btn)
         })
         .inner
     }
 
-    /// A compact square `x` button sized to the `small` text beside it, for
-    /// inline remove/cancel actions in list rows. Its height matches the small
-    /// font so it does not inflate the row or sit below the text.
+    /// Secondary fill and border used by small action buttons.
+    pub fn small_button_colors(&self) -> (egui::Color32, egui::Stroke) {
+        let palette = &self.theme.palette;
+        (
+            palette.secondary,
+            egui::Stroke::new(1.0_f32, palette.border),
+        )
+    }
+
+    /// A compact square `x` button for inline remove/cancel actions in list
+    /// rows, matching the toolbar control height.
     pub fn btn_x(&self, ui: &mut Ui) -> Response {
         let palette = &self.theme.palette;
         ui.scope(|ui| {
@@ -1003,7 +1049,7 @@ impl Shadcn {
                 .fill(palette.secondary)
                 .stroke(egui::Stroke::new(1.0_f32, palette.border))
                 .corner_radius(4.0)
-                .min_size(egui::vec2(16.0, 16.0)),
+                .min_size(egui::vec2(16.0, self.control_height())),
             )
         })
         .inner
@@ -1066,24 +1112,26 @@ impl Shadcn {
     /// A small themed toggle button (on/off state). Uses the `Outline` variant
     /// so the off-state has a visible border and the on-state uses the accent.
     pub fn toggle_sm(&self, ui: &mut Ui, on: &mut bool, label: impl Into<WidgetText>) -> Response {
-        egui_shadcn::toggle::toggle(
-            ui,
-            &self.theme,
-            on,
-            label,
-            ToggleVariant::Outline,
-            ControlSize::Sm,
-            true,
-        )
+        self.toggle_button(ui, on, label, STANDARD_CONTROL_HEIGHT)
     }
 
-    /// A compact themed toggle button with minimal padding (~22px height).
+    /// A compact themed toggle button with minimal padding.
     /// On-state uses the accent color; off-state uses a subtle border.
     pub fn toggle_compact(
         &self,
         ui: &mut Ui,
         on: &mut bool,
         label: impl Into<WidgetText>,
+    ) -> Response {
+        self.toggle_button(ui, on, label, COMPACT_CONTROL_HEIGHT)
+    }
+
+    fn toggle_button(
+        &self,
+        ui: &mut Ui,
+        on: &mut bool,
+        label: impl Into<WidgetText>,
+        height: f32,
     ) -> Response {
         let palette = &self.theme.palette;
         let (fill, stroke, text_color) = if *on {
@@ -1101,12 +1149,13 @@ impl Shadcn {
         };
         let resp = ui
             .scope(|ui| {
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                ui.spacing_mut().button_padding = egui::vec2(SMALL_BUTTON_PADDING_X, 2.0);
                 let label_widget: WidgetText = label.into();
                 let btn = egui::Button::new(label_widget.color(text_color))
                     .fill(fill)
                     .stroke(stroke)
-                    .corner_radius(4.0);
+                    .corner_radius(4.0)
+                    .min_size(egui::vec2(0.0, height));
                 ui.add(btn)
             })
             .inner;
@@ -1784,6 +1833,59 @@ mod band_row_wrapped_tests {
         assert!(
             narrow > wide + 10.0,
             "narrow row should wrap taller (narrow={narrow}, wide={wide})"
+        );
+    }
+
+    #[test]
+    fn toolbar_controls_share_compact_and_standard_heights() {
+        fn heights(compact: bool) -> (f32, f32, f32, f32) {
+            let mut shadcn = Shadcn::default();
+            shadcn.set_compact(compact);
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 200.0),
+            ));
+            let result = std::cell::Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32));
+            // Two passes: egui needs a prior frame for widget sizing.
+            for _ in 0..2 {
+                let _ = ctx.run(input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut on = false;
+                        let all = shadcn.btn_small(ui, "All");
+                        let toggle = shadcn.tgl(ui, &mut on, "UT");
+                        let x = shadcn.btn_x(ui);
+                        let filter = shadcn.btn(ui, "Filter");
+                        result.set((
+                            all.rect.height(),
+                            toggle.rect.height(),
+                            x.rect.height(),
+                            filter.rect.height(),
+                        ));
+                    });
+                });
+            }
+            result.get()
+        }
+
+        assert_eq!(
+            heights(true),
+            (
+                COMPACT_CONTROL_HEIGHT,
+                COMPACT_CONTROL_HEIGHT,
+                COMPACT_CONTROL_HEIGHT,
+                COMPACT_CONTROL_HEIGHT
+            )
+        );
+        assert_eq!(
+            heights(false),
+            (
+                STANDARD_CONTROL_HEIGHT,
+                STANDARD_CONTROL_HEIGHT,
+                STANDARD_CONTROL_HEIGHT,
+                STANDARD_CONTROL_HEIGHT
+            )
         );
     }
 }

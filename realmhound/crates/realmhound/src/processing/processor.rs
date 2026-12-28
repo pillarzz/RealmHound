@@ -297,7 +297,6 @@ fn parse_area_unlock_json(message: &str) -> Option<AreaUnlockMsg> {
 /// loot tracker, and account data, and emits [`WorkerAction`]s for the worker.
 /// Worker-side record of a recent boss callout for alert dedup.
 struct RecentBossCallAlert {
-    boss_id: i32,
     boss_name: String,
     realm: Option<String>,
     at: std::time::Instant,
@@ -1750,20 +1749,19 @@ impl PacketProcessor {
     }
 
     /// Apply the Live Feed's 5s per-realm boss-call suppression on the worker.
-    fn should_play_boss_call(&mut self, boss_id: i32, boss_name: &str) -> bool {
+    fn should_play_boss_call(&mut self, boss_name: &str) -> bool {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
         let now = std::time::Instant::now();
         self.recent_boss_calls
             .retain(|call| now.duration_since(call.at) <= WINDOW);
-        if self.recent_boss_calls.iter().any(|call| {
-            call.boss_id == boss_id
-                && call.boss_name == boss_name
-                && call.realm == self.current_realm
-        }) {
+        if self
+            .recent_boss_calls
+            .iter()
+            .any(|call| call.boss_name == boss_name && call.realm == self.current_realm)
+        {
             return false;
         }
         self.recent_boss_calls.push(RecentBossCallAlert {
-            boss_id,
             boss_name: boss_name.to_string(),
             realm: self.current_realm.clone(),
             at: now,
@@ -4091,7 +4089,7 @@ impl PacketProcessor {
                             .map(|t| t.elapsed() < REALM_JOIN_SETTLE)
                             .unwrap_or(false);
                         if !in_join_settle && !is_crystal {
-                            if self.should_play_boss_call(boss_id, &chat_msg.text) {
+                            if self.should_play_boss_call(&chat_msg.text) {
                                 self.play_realm_event_sound(boss_id, &chat_msg.text, None);
                             }
                             self.record_live_event(LiveEventView::BossCall {
@@ -4975,7 +4973,7 @@ impl PacketProcessor {
                     .object_name(KEYPER_BOSS_ID)
                     .unwrap_or_else(|| "The Keyper".to_string());
                 self.keyper_towers_announced = false;
-                if self.should_play_boss_call(KEYPER_BOSS_ID, &name) {
+                if self.should_play_boss_call(&name) {
                     self.play_realm_event_sound(KEYPER_BOSS_ID, &name, None);
                 }
                 self.record_live_event(LiveEventView::BossCall {
@@ -4993,7 +4991,7 @@ impl PacketProcessor {
                     return;
                 }
                 self.keyper_towers_announced = true;
-                if self.should_play_boss_call(KEYPER_TOWER_SPRITE_ID, "Keyper Towers") {
+                if self.should_play_boss_call("Keyper Towers") {
                     self.play_realm_event_sound(KEYPER_TOWER_SPRITE_ID, "Keyper Towers", None);
                 }
                 self.record_live_event(LiveEventView::BossCall {
@@ -5825,11 +5823,11 @@ mod keyper_tests {
     fn boss_call_alert_dedupes_per_realm() {
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
         processor.current_realm = Some("Mesa".to_string());
-        assert!(processor.should_play_boss_call(1234, "Sphinx"));
-        assert!(!processor.should_play_boss_call(1234, "Sphinx"));
+        assert!(processor.should_play_boss_call("Sphinx"));
+        assert!(!processor.should_play_boss_call("Sphinx"));
         processor.current_realm = Some("Ocean".to_string());
         assert!(
-            processor.should_play_boss_call(1234, "Sphinx"),
+            processor.should_play_boss_call("Sphinx"),
             "the same boss in another realm must alert"
         );
     }
@@ -5974,6 +5972,29 @@ mod keyper_tests {
         let (left_from_realm, left_from_hub, _) = p.callout_origin();
         assert!(!left_from_realm);
         assert!(left_from_hub, "dungeon opened in a hub");
+    }
+
+    #[test]
+    fn server_command_updates_feed_header_from_text_packet() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        p.dispatch_event(GameEvent::TextReceived(TextPacket {
+            name: String::new(),
+            object_id: -1,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: r#"EUWest {"k":"NexusPortal.Horizon"}"#.to_string(),
+            clean_text: String::new(),
+            is_supporter: false,
+            star_background: 0,
+        }));
+        assert_eq!(p.feed.current.server_name.as_deref(), Some("EUWest"));
+        assert_eq!(p.feed.current.realm_name.as_deref(), Some("Horizon"));
+        assert!(matches!(
+            p.feed.events.last().map(|entry| &entry.event),
+            Some(FeedContextEvent::ServerCommand { server, realm })
+                if server == "EUWest" && realm.as_deref() == Some("Horizon")
+        ));
     }
 
     #[test]

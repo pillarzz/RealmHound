@@ -7,6 +7,7 @@ mod bag_types;
 mod database;
 mod detection;
 mod entity;
+mod items_found;
 mod player_state;
 mod tracker;
 
@@ -18,6 +19,7 @@ pub use database::{
 };
 pub use detection::{KilledEntity, LootDetector, PendingBag};
 pub use entity::{LootEntity, TrackedPlayer};
+pub use items_found::{ItemFoundGroup, ItemsFoundCounters};
 pub use player_state::{
     class_ids, exalt_tiers, ClassExaltData, PlayerSnapshot, PlayerStateTracker,
 };

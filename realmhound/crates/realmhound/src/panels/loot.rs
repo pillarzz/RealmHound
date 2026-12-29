@@ -25,6 +25,7 @@ use crate::rendering::SpriteRenderer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateFilter {
     Today,
+    Last24Hours,
     ThisWeek,
     ThisMonth,
     AllTime,
@@ -42,6 +43,52 @@ impl Default for DateFilter {
 }
 
 impl DateFilter {
+    /// Dropdown options shared by Loot History and Combat History.
+    pub const DROPDOWN_OPTIONS: &'static [(&'static str, &'static str)] = &[
+        ("today", "Today"),
+        ("24h", "Last 24h"),
+        ("week", "This Week"),
+        ("month", "This Month"),
+        ("all", "All Time"),
+        ("custom", "Custom"),
+    ];
+
+    /// Dropdown key corresponding to this filter variant.
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            DateFilter::Today => "today",
+            DateFilter::Last24Hours => "24h",
+            DateFilter::ThisWeek => "week",
+            DateFilter::ThisMonth => "month",
+            DateFilter::AllTime => "all",
+            DateFilter::Custom { .. } => "custom",
+        }
+    }
+
+    /// Resolve a dropdown key into a [`DateFilter`], preserving an active
+    /// custom range when `"custom"` is re-selected.
+    pub fn from_key(key: &str, current: DateFilter) -> DateFilter {
+        match key {
+            "today" => DateFilter::Today,
+            "24h" => DateFilter::Last24Hours,
+            "week" => DateFilter::ThisWeek,
+            "month" => DateFilter::ThisMonth,
+            "all" => DateFilter::AllTime,
+            "custom" => {
+                if matches!(current, DateFilter::Custom { .. }) {
+                    current
+                } else {
+                    let today = Local::now().date_naive();
+                    DateFilter::Custom {
+                        start: today - Duration::days(30),
+                        end: today,
+                    }
+                }
+            }
+            _ => DateFilter::AllTime,
+        }
+    }
+
     /// Get the inclusive (start, end) timestamps for this filter, in milliseconds.
     pub fn range_millis(&self) -> (i64, i64) {
         self.range_millis_at(Local::now())
@@ -54,6 +101,7 @@ impl DateFilter {
         let end_now = now.timestamp_millis();
         match self {
             DateFilter::Today => (day_start_millis(&tz, now.date_naive()), end_now),
+            DateFilter::Last24Hours => (end_now - Duration::hours(24).num_milliseconds(), end_now),
             DateFilter::ThisWeek => (end_now - Duration::days(7).num_milliseconds(), end_now),
             DateFilter::ThisMonth => (end_now - Duration::days(30).num_milliseconds(), end_now),
             DateFilter::AllTime => (0, end_now),
@@ -1008,49 +1056,17 @@ impl LootPanel {
                 ui.label("Date Range:");
 
                 let old_filter = self.history_date_filter;
-                let mut date_key = Some(
-                    match self.history_date_filter {
-                        DateFilter::Today => "today",
-                        DateFilter::ThisWeek => "week",
-                        DateFilter::ThisMonth => "month",
-                        DateFilter::AllTime => "all",
-                        DateFilter::Custom { .. } => "custom",
-                    }
-                    .to_string(),
-                );
+                let mut date_key = Some(self.history_date_filter.as_key().to_string());
                 shadcn.sel(
                     ui,
                     "history_date_filter",
                     &mut date_key,
                     120.0,
-                    &[
-                        ("today", "Today"),
-                        ("week", "This Week"),
-                        ("month", "This Month"),
-                        ("all", "All Time"),
-                        ("custom", "Custom"),
-                    ],
+                    DateFilter::DROPDOWN_OPTIONS,
                 );
                 if let Some(key) = &date_key {
-                    let new_filter = match key.as_str() {
-                        "today" => DateFilter::Today,
-                        "week" => DateFilter::ThisWeek,
-                        "month" => DateFilter::ThisMonth,
-                        "all" => DateFilter::AllTime,
-                        "custom" => {
-                            if matches!(self.history_date_filter, DateFilter::Custom { .. }) {
-                                self.history_date_filter
-                            } else {
-                                let today = Local::now().date_naive();
-                                DateFilter::Custom {
-                                    start: today - chrono::Duration::days(30),
-                                    end: today,
-                                }
-                            }
-                        }
-                        _ => DateFilter::AllTime,
-                    };
-                    self.history_date_filter = new_filter;
+                    self.history_date_filter =
+                        DateFilter::from_key(key.as_str(), self.history_date_filter);
                 }
 
                 // Inline calendar pickers when a custom range is active
@@ -3132,9 +3148,30 @@ mod date_filter_tests {
         let now = clock("2026-12-15T12:00:00+02:00");
         let end = now.timestamp_millis();
         assert_eq!(
+            DateFilter::Last24Hours.range_millis_at(now),
+            (millis("2026-12-14T12:00:00+02:00"), end)
+        );
+        assert_eq!(
             DateFilter::ThisWeek.range_millis_at(now),
             (millis("2026-12-08T12:00:00+02:00"), end)
         );
         assert_eq!(DateFilter::AllTime.range_millis_at(now), (0, end));
+    }
+
+    #[test]
+    fn dropdown_options_round_trip_and_preserve_custom() {
+        assert_eq!(DateFilter::DROPDOWN_OPTIONS[0], ("today", "Today"));
+        assert_eq!(DateFilter::DROPDOWN_OPTIONS[1], ("24h", "Last 24h"));
+
+        for &(key, _) in DateFilter::DROPDOWN_OPTIONS {
+            let parsed = DateFilter::from_key(key, DateFilter::AllTime);
+            assert_eq!(parsed.as_key(), key);
+        }
+
+        let existing = DateFilter::Custom {
+            start: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            end: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+        };
+        assert_eq!(DateFilter::from_key("custom", existing), existing);
     }
 }

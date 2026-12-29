@@ -635,6 +635,8 @@ const HISTORY_MAX_DAYS: usize = 400;
 pub enum HistoryRange {
     /// Just today's log.
     Today,
+    /// Rolling 24-hour window ending now.
+    Last24Hours,
     /// The last 7 days.
     LastWeek,
     /// The last 30 days.
@@ -651,6 +653,9 @@ pub enum HistoryRange {
 /// only re-read files when the effective range changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadedSel {
+    /// Rolling 24-hour window keyed by the local date so the cache key stays
+    /// stable across frames while rolling over at midnight.
+    Last24Hours(NaiveDate),
     /// Inclusive day range.
     Range(NaiveDate, NaiveDate),
     /// All available log files.
@@ -882,13 +887,42 @@ fn load_history_from_disk(
     filters: &ChatFilters,
     author_filters: &[AuthorFilter],
 ) -> HistoryLoadOutput {
+    load_history_from_disk_at(log_dir, sel, filters, author_filters, Local::now())
+}
+
+fn load_history_from_disk_at<Tz: chrono::TimeZone>(
+    log_dir: &Path,
+    sel: LoadedSel,
+    filters: &ChatFilters,
+    author_filters: &[AuthorFilter],
+    now: DateTime<Tz>,
+) -> HistoryLoadOutput {
     let mut entries = Vec::new();
     let mut author_catalog: std::collections::HashMap<String, (i16, bool)> =
         std::collections::HashMap::new();
     let mut truncated = false;
 
+    let cutoff =
+        matches!(sel, LoadedSel::Last24Hours(_)).then(|| now.clone() - chrono::Duration::hours(24));
+
     let mut files: Vec<(NaiveDate, PathBuf)> = Vec::new();
     match sel {
+        LoadedSel::Last24Hours(_) => {
+            let start = cutoff
+                .as_ref()
+                .map(|c| c.date_naive())
+                .unwrap_or_else(|| now.date_naive());
+            let end = now.date_naive();
+            for day in start.iter_days() {
+                if day > end {
+                    break;
+                }
+                files.push((
+                    day,
+                    log_dir.join(format!("chat_{}.log", day.format("%Y-%m-%d"))),
+                ));
+            }
+        }
         LoadedSel::Range(start, end) => {
             let mut days = 0usize;
             for day in start.iter_days() {
@@ -924,6 +958,7 @@ fn load_history_from_disk(
         }
     }
 
+    let tz = now.timezone();
     'outer: for (date, path) in files {
         let Ok(contents) = fs::read_to_string(&path) else {
             continue;
@@ -934,6 +969,21 @@ fn load_history_from_disk(
                 break 'outer;
             }
             if let Some(parsed) = parse_log_line(line) {
+                if let Some(ref cutoff_dt) = cutoff {
+                    let Ok(parsed_time) = NaiveTime::parse_from_str(&parsed.time, "%H:%M:%S")
+                    else {
+                        continue;
+                    };
+                    let naive = date.and_time(parsed_time);
+                    let in_window = match tz.from_local_datetime(&naive) {
+                        chrono::LocalResult::Single(dt) => dt >= *cutoff_dt,
+                        chrono::LocalResult::Ambiguous(_, late) => late >= *cutoff_dt,
+                        chrono::LocalResult::None => naive >= cutoff_dt.naive_local(),
+                    };
+                    if !in_window {
+                        continue;
+                    }
+                }
                 if !filters.should_show(parsed.chat_type) {
                     continue;
                 }
@@ -1573,6 +1623,7 @@ impl ChatPanel {
         };
         match self.history_range {
             HistoryRange::Today => LoadedSel::Range(today, today),
+            HistoryRange::Last24Hours => LoadedSel::Last24Hours(today),
             HistoryRange::LastWeek => rolling(6),
             HistoryRange::LastMonth => rolling(29),
             HistoryRange::LastYear => rolling(364),
@@ -1777,6 +1828,7 @@ impl ChatPanel {
                 let mut range_key = Some(
                     match self.history_range {
                         HistoryRange::Today => "today",
+                        HistoryRange::Last24Hours => "last_24h",
                         HistoryRange::LastWeek => "last_week",
                         HistoryRange::LastMonth => "last_month",
                         HistoryRange::LastYear => "last_year",
@@ -1792,6 +1844,7 @@ impl ChatPanel {
                     100.0,
                     &[
                         ("today", "Today"),
+                        ("last_24h", "Last 24h"),
                         ("last_week", "Last week"),
                         ("last_month", "Last month"),
                         ("last_year", "Last year"),
@@ -1802,6 +1855,7 @@ impl ChatPanel {
                 if let Some(key) = &range_key {
                     self.history_range = match key.as_str() {
                         "today" => HistoryRange::Today,
+                        "last_24h" => HistoryRange::Last24Hours,
                         "last_week" => HistoryRange::LastWeek,
                         "last_month" => HistoryRange::LastMonth,
                         "last_year" => HistoryRange::LastYear,
@@ -2995,5 +3049,57 @@ mod tests {
                 assert_eq!(name, expected_name, "{raw}");
             }
         }
+    }
+
+    #[test]
+    fn last_24h_filters_across_days_by_exact_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-13.log"),
+            "23:59:59 [PUBLIC] TwoDaysAgo: too old\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-14.log"),
+            concat!(
+                "11:59:59 [PUBLIC] BeforeCutoff: excluded\n",
+                "12:00:00 [PUBLIC] ExactCutoff: included\n",
+                "22:30:00 [PUBLIC] YesterdayNight: included\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-15.log"),
+            "08:15:00 [PUBLIC] TodayMorning: included\n",
+        )
+        .unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-15T12:00:00-03:00").unwrap();
+        let output = load_history_from_disk_at(
+            dir.path(),
+            LoadedSel::Last24Hours(now.date_naive()),
+            &ChatFilters::default(),
+            &[],
+            now,
+        );
+
+        let senders: Vec<&str> = output
+            .entries
+            .iter()
+            .map(|e| e.line.sender.as_str())
+            .collect();
+        assert_eq!(
+            senders,
+            vec!["ExactCutoff", "YesterdayNight", "TodayMorning"]
+        );
+
+        let catalog_names: Vec<&str> = output
+            .author_catalog
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(!catalog_names.contains(&"BeforeCutoff"));
+        assert!(!catalog_names.contains(&"TwoDaysAgo"));
+        assert!(catalog_names.contains(&"ExactCutoff"));
     }
 }

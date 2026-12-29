@@ -1025,8 +1025,8 @@ pub struct CombatHistoryPanel {
 
 /// Stable identity for the active Combat History filters. Unlike [`FightQuery`],
 /// this stores the [`DateFilter`] itself rather than resolved millisecond
-/// bounds so relative ranges (`Today`, `ThisWeek`, `ThisMonth`) compare equal
-/// across frames while async queries are in flight or paginating.
+/// bounds so relative ranges (`Today`, `Last24Hours`, `ThisWeek`, `ThisMonth`)
+/// compare equal across frames while async queries are in flight or paginating.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CombatFilterKey {
     text: Option<String>,
@@ -2299,29 +2299,14 @@ impl CombatHistoryPanel {
                 // Date-range filter (mirrors Loot History).
                 ui.label("Date Range:");
                 let old_date = self.filter_date;
-                let mut date_key = Some(
-                    match self.filter_date {
-                        DateFilter::Today => "today",
-                        DateFilter::ThisWeek => "week",
-                        DateFilter::ThisMonth => "month",
-                        DateFilter::AllTime => "all",
-                        DateFilter::Custom { .. } => "custom",
-                    }
-                    .to_string(),
-                );
+                let mut date_key = Some(self.filter_date.as_key().to_string());
                 let was_menu_open = self.date_menu_open;
                 let date_resp = shadcn.sel(
                     ui,
                     "combat_date_filter",
                     &mut date_key,
                     120.0,
-                    &[
-                        ("today", "Today"),
-                        ("week", "This Week"),
-                        ("month", "This Month"),
-                        ("all", "All Time"),
-                        ("custom", "Custom"),
-                    ],
+                    DateFilter::DROPDOWN_OPTIONS,
                 );
                 // Mirror the dropdown's open state: the trigger toggles it, and it
                 // closes on option select (keyboard), Escape, or any click that is
@@ -2338,24 +2323,7 @@ impl CombatHistoryPanel {
                     }
                 }
                 if let Some(key) = &date_key {
-                    self.filter_date = match key.as_str() {
-                        "today" => DateFilter::Today,
-                        "week" => DateFilter::ThisWeek,
-                        "month" => DateFilter::ThisMonth,
-                        "all" => DateFilter::AllTime,
-                        "custom" => {
-                            if matches!(self.filter_date, DateFilter::Custom { .. }) {
-                                self.filter_date
-                            } else {
-                                let today = Local::now().date_naive();
-                                DateFilter::Custom {
-                                    start: today - chrono::Duration::days(30),
-                                    end: today,
-                                }
-                            }
-                        }
-                        _ => DateFilter::AllTime,
-                    };
+                    self.filter_date = DateFilter::from_key(key.as_str(), self.filter_date);
                 }
                 if let DateFilter::Custom { mut start, mut end } = self.filter_date {
                     shadcn.date_range_picker(ui, "combat_hist_range", &mut start, &mut end);
@@ -7584,5 +7552,38 @@ mod async_date_filter_tests {
             );
         }
         assert_eq!(panel.selected_for_delete.len(), 1);
+    }
+
+    #[test]
+    fn last_24h_filter_includes_recent_and_excludes_older() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("combat.db");
+        let mut writer = CombatDatabase::open_writer(&path).unwrap();
+        let now_ms = Local::now().timestamp_millis();
+        let old_ms = now_ms - chrono::Duration::hours(25).num_milliseconds();
+        let recent_ms = now_ms - chrono::Duration::hours(12).num_milliseconds();
+        writer
+            .insert_fight(&fight_at(old_ms, "25h Ago Boss"))
+            .unwrap();
+        writer
+            .insert_fight(&fight_at(recent_ms, "12h Ago Boss"))
+            .unwrap();
+        let reader = CombatDatabase::open_reader_at(&path).unwrap();
+
+        let mut panel = CombatHistoryPanel::default();
+        panel.combat_db_path = path;
+        let ctx = egui::Context::default();
+        let revs = crate::panels::DataRevisions {
+            combat: 1,
+            ..Default::default()
+        };
+
+        panel.filter_date = DateFilter::Last24Hours;
+        panel.needs_refresh = true;
+        let req_before = panel.list_request_id;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.list_request_id, req_before + 1);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].started_at, recent_ms);
     }
 }

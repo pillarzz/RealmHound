@@ -6,16 +6,23 @@ verification. This file defines the assistant's approval gates.
 
 ## 1. Propose
 
-- Confirm the public repository is on a clean, synchronized `main` branch.
-- Review the current version, latest tag, changes since that tag, and CI state.
-- Propose a semantic version and concise release notes.
+- Fetch tags (`git fetch --tags`) and confirm the public repository is on a
+  clean, synchronized `main` branch.
+- Review the current version, latest release tag, changes strictly in
+  `<latest-tag>..HEAD`, and CI state.
+- Propose a semantic version and concise release notes derived strictly from
+  `<latest-tag>..HEAD`. Do not treat the existing `realmhound/RELEASE_NOTES.txt`
+  as a starting draft, and cross-check the proposal against
+  `git show <latest-tag>:realmhound/RELEASE_NOTES.txt` to ensure nothing from
+  the previous release carried over.
 - Explain that prereleases still create a public release and send the Discord
   announcement, including its `@everyone` notification.
 - Wait for explicit approval of the version and release notes.
 
 ## 2. Prepare
 
-- Complete the preparation and validation steps in `RELEASING.md`.
+- Complete the preparation and validation steps in `RELEASING.md`, replacing
+  `realmhound/RELEASE_NOTES.txt` completely with the approved notes.
 - Review the complete diff.
 - Ask the user to confirm a local release build of the prepared commit. An
   explicit request to skip manual testing is acceptable; never infer it.

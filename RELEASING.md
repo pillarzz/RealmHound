@@ -15,10 +15,11 @@ For an assistant-guided release, see
 2. Update `[workspace.package].version` in `realmhound/Cargo.toml`.
 3. Run `cargo check` from the `realmhound` directory to update the tracked
    `Cargo.lock`, then confirm only the workspace package versions changed.
-4. Update `realmhound/RELEASE_NOTES.txt` with concise user-facing bullet
-   points. Every non-empty line that does not start with `#` becomes an
-   in-app changelog entry, so prefix optional section headings with `#`.
-   Remove or correct any retained line that does not follow this format.
+4. Replace the entire contents of `realmhound/RELEASE_NOTES.txt` with concise
+   user-facing bullet points covering only changes since the latest release tag
+   (`<latest-tag>..HEAD`). Do not retain or merge lines from the previous
+   release. Every non-empty line that does not start with `#` becomes an in-app
+   changelog entry, so prefix optional section headings with `#`.
 5. Run from the `realmhound` directory:
 
 ```powershell

@@ -11,10 +11,9 @@ use super::object_list::ObjectList;
 
 /// Case-insensitive difficulty lookup from the hardcoded table.
 pub fn dungeon_difficulty(name: &str) -> Option<f32> {
-    let lower = name.to_lowercase();
     DUNGEON_DIFFICULTIES
         .iter()
-        .find(|(n, _)| n.to_lowercase() == lower)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, d)| *d)
 }
 

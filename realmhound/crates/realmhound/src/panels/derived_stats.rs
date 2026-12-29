@@ -1951,6 +1951,10 @@ fn render_bonuses(
             );
             match account_boost {
                 Some(boost) => {
+                    if ctx.is_live {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(1));
+                    }
                     let time_str = format!(
                         "{}{} left",
                         if boost.estimated { "~" } else { "" },
@@ -1994,9 +1998,13 @@ fn render_bonuses(
             }
         },
     );
-    if account_boost.is_some() && ctx.is_live {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+    if let Some(boost) = account_boost {
+        if ctx.is_live {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(
+                    boost.remaining_secs as u64 + 1,
+                ));
+        }
     }
 
     // Battle-pass XP: the active Crucible season's battle-pass bonus, with the

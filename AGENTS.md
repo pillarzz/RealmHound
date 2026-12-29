@@ -11,6 +11,18 @@ Before committing or pushing any Rust changes, run `cargo fmt --all` (and verify
 with `cargo fmt --all -- --check`) from the `realmhound` directory. CI enforces
 `rustfmt` and will fail the build on any formatting diff.
 
+## Build & test resource limits
+
+Cap `cargo` parallelism and lower process priority so builds/tests do not lag
+interactive apps:
+
+- Set `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4` (or half of available cores
+  if fewer).
+- Run at low priority: `nice -n 19 ionice -c 3` (Linux), `nice -n 19` (macOS),
+  or `BelowNormal` priority (Windows).
+- Prefer targeted `cargo test -p <crate> <filter>` during iteration and run the
+  full suite once at the end.
+
 ## Pull requests
 
 When a pull request resolves one or more GitHub issues, put each issue on its

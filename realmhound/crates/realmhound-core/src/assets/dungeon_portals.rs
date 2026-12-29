@@ -154,7 +154,11 @@ impl DungeonPortalMap {
     /// Returns None if no portal mapping exists.
     pub fn get_portal_id(&self, dungeon: &str) -> Option<i32> {
         // First normalize (resolve localization keys)
-        let normalized = self.normalize_dungeon_name(dungeon);
+        let normalized = self
+            .localization_map
+            .get(dungeon)
+            .map(String::as_str)
+            .unwrap_or(dungeon);
 
         // Try hardcoded lookup first (for special cases like localization keys)
         if let Some(&id) = self.name_to_portal.get(&normalized.to_lowercase()) {
@@ -163,7 +167,7 @@ impl DungeonPortalMap {
 
         // Fall back to dynamic lookup from loaded game assets
         use super::get_asset_manager;
-        get_asset_manager().find_portal_for_dungeon(&normalized)
+        get_asset_manager().find_portal_for_dungeon(normalized)
     }
 
     /// Check if a dungeon name represents the Nexus.

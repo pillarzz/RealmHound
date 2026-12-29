@@ -2789,6 +2789,7 @@ impl CharactersPanel {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     if let Some(ref stats) = stats {
+                        let mut sorted_dungeons: Option<Vec<(&'static str, i32)>> = None;
                         for c in 0..displayed_cols {
                             // Blocks assigned to this column, in order. Blocks
                             // with nothing to show (e.g. MISC STATS on a
@@ -2858,10 +2859,10 @@ impl CharactersPanel {
                                                     self.render_collections_column(ui, stats, sprite_renderer, char.fame);
                                                 }
                                                 STATS_BLOCK_DUNGEONS_0 => {
-                                                    self.render_dungeons_column(ui, stats, sprite_renderer, 0, dungeon_sort);
+                                                    self.render_dungeons_column(ui, stats, &mut sorted_dungeons, sprite_renderer, 0, dungeon_sort);
                                                 }
                                                 STATS_BLOCK_DUNGEONS_1 => {
-                                                    self.render_dungeons_column(ui, stats, sprite_renderer, 1, dungeon_sort);
+                                                    self.render_dungeons_column(ui, stats, &mut sorted_dungeons, sprite_renderer, 1, dungeon_sort);
                                                 }
                                                 STATS_BLOCK_BIOMES => {
                                                     self.render_biomes_column(ui, stats, sprite_renderer, None);
@@ -3178,102 +3179,194 @@ impl CharactersPanel {
         }
         ui.add_space(4.0);
 
+        let fame_sample_w = Self::fame_sample_width(ui);
         egui::Grid::new("stats_grid")
             .num_columns(4)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
-                Self::stat_row_with_icon(ui, sprite_renderer, "Shots Fired", stats.shots_fired);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Hits", stats.hits);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Ability Uses", stats.ability_used);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Shots Fired",
+                    stats.shots_fired,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(ui, sprite_renderer, "Hits", stats.hits, fame_sample_w);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Ability Uses",
+                    stats.ability_used,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Tiles Discovered",
                     stats.tiles_discovered,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Teleports", stats.teleports);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Potions Drunk", stats.potions_drunk);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Kills", stats.kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Assists", stats.assists);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Teleports",
+                    stats.teleports,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Potions Drunk",
+                    stats.potions_drunk,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(ui, sprite_renderer, "Kills", stats.kills, fame_sample_w);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Assists",
+                    stats.assists,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Party Level-ups",
                     stats.party_level_ups,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Lesser Gods Kills",
                     stats.lesser_gods_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Encounter Kills",
                     stats.encounter_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Hero Kills", stats.hero_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Critter Kills", stats.critter_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Beast Kills", stats.beast_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Hero Kills",
+                    stats.hero_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Critter Kills",
+                    stats.critter_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Beast Kills",
+                    stats.beast_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Humanoid Kills",
                     stats.humanoid_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Undead Kills", stats.undead_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Nature Kills", stats.nature_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Undead Kills",
+                    stats.undead_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Nature Kills",
+                    stats.nature_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Construct Kills",
                     stats.construct_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Grotesque Kills",
                     stats.grotesque_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Structure Kills",
                     stats.structure_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "God Kills", stats.god_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "God Kills",
+                    stats.god_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Assists Against Gods",
                     stats.assists_against_gods,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Cube Kills", stats.cube_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Oryx Kills", stats.oryx_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Cube Kills",
+                    stats.cube_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Oryx Kills",
+                    stats.oryx_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Quests Completed",
                     stats.quests_completed,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Minutes Active",
                     stats.minutes_active,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dungeon Types Completed",
                     stats.dungeon_types_completed,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Stat Potions Consumed",
                     stats.stat_potions_consumed,
+                    fame_sample_w,
                 );
             });
     }
@@ -3291,6 +3384,7 @@ impl CharactersPanel {
         }
         ui.add_space(4.0);
 
+        let fame_sample_w = Self::fame_sample_width(ui);
         egui::Grid::new("biomes_grid")
             .num_columns(4)
             .spacing([8.0, 4.0])
@@ -3300,120 +3394,140 @@ impl CharactersPanel {
                     sprite_renderer,
                     "Ruins",
                     stats.biomes.ruins_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Beach",
                     stats.biomes.beach_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Undead Forest",
                     stats.biomes.undead_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Forest",
                     stats.biomes.forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Plains",
                     stats.biomes.plains_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Wither",
                     stats.biomes.wither_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dark Forest",
                     stats.biomes.dark_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Desert",
                     stats.biomes.desert_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Coral Reefs",
                     stats.biomes.coral_reefs_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Sprite Forest",
                     stats.biomes.sprite_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Haunted Hallows",
                     stats.biomes.haunted_hallows_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Shipwreck Cove",
                     stats.biomes.shipwreck_cove_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dead Church",
                     stats.biomes.dead_church_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Risen Hells",
                     stats.biomes.risen_hells_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Abandoned City",
                     stats.biomes.abandoned_city_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Deep Sea Abyss",
                     stats.biomes.deep_sea_abyss_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Carboniferous",
                     stats.biomes.carboniferous_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Floral Escape",
                     stats.biomes.floral_escape_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Sanguine Forest",
                     stats.biomes.sanguine_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Runic Tundra",
                     stats.biomes.runic_tundra_kills,
+                    fame_sample_w,
                 );
             });
     }
@@ -3808,6 +3922,7 @@ impl CharactersPanel {
         &mut self,
         ui: &mut egui::Ui,
         stats: &CharacterStats,
+        sorted_dungeons: &mut Option<Vec<(&'static str, i32)>>,
         sprite_renderer: &mut SpriteRenderer,
         column_index: usize,
         sort: DungeonSort,
@@ -3823,7 +3938,9 @@ impl CharactersPanel {
         ui.add_space(4.0);
 
         let portal_map = get_dungeon_portal_map();
-        let dungeons = Self::sorted_dungeon_list(&stats.dungeons, sort);
+        let fame_sample_w = Self::fame_sample_width(ui);
+        let dungeons =
+            sorted_dungeons.get_or_insert_with(|| Self::sorted_dungeon_list(&stats.dungeons, sort));
 
         // Split list in half
         let mid = (dungeons.len() + 1) / 2; // Round up so first column gets extra if odd
@@ -3855,8 +3972,10 @@ impl CharactersPanel {
                         egui::vec2(icon_size, icon_size),
                         egui::Sense::hover(),
                     );
-                    if let Some(portal_id) = portal_map.get_portal_id(name) {
-                        sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                    if ui.is_rect_visible(rect) {
+                        if let Some(portal_id) = portal_map.get_portal_id(name) {
+                            sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                        }
                     }
 
                     let r_label = ui.label(RichText::new(*name).size(14.0).color(color));
@@ -3875,9 +3994,19 @@ impl CharactersPanel {
                             .union(r_value)
                             .union(r_fame)
                             .hover_tip(UNTRACKED_DUNGEON_TOOLTIP);
-                    } else if let Some(bd) = dungeon_tier_breakdown(name, *count as i64) {
-                        Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], name)
-                            .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+                    } else if dungeon_awards_fame(name) {
+                        let count = *count as i64;
+                        Self::fame_row_response(
+                            ui,
+                            [&r_icon, &r_label, &r_value, &r_fame],
+                            name,
+                            fame_sample_w,
+                        )
+                        .hover_tip_ui(|ui| {
+                            if let Some(bd) = dungeon_tier_breakdown(name, count) {
+                                Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+                            }
+                        });
                     }
                 }
             });
@@ -4013,9 +4142,15 @@ impl CharactersPanel {
             })
         };
         let check_w = text_w(ui, "✅", 14.0);
+        let completions: Vec<_> = DUNGEON_COLLECTIONS
+            .iter()
+            .map(|collection| {
+                let (completed, total, missing) = collection.calculate_completion(&stats.dungeons);
+                (collection, completed, total, missing)
+            })
+            .collect();
         let mut fame_col_x = 0.0f32;
-        for collection in DUNGEON_COLLECTIONS.iter() {
-            let (completed, total, missing) = collection.calculate_completion(&stats.dungeons);
+        for &(collection, completed, total, ref missing) in &completions {
             let mut w = text_w(ui, collection.name, 14.0)
                 + spacing
                 + text_w(ui, &format!("{}/{}", completed, total), 14.0);
@@ -4026,18 +4161,19 @@ impl CharactersPanel {
         }
         fame_col_x += 12.0;
 
-        for collection in DUNGEON_COLLECTIONS.iter() {
-            let (completed, total, mut missing) = collection.calculate_completion(&stats.dungeons);
+        for (collection, completed, total, mut missing) in completions {
             let is_complete = missing.is_empty();
 
             // Order remaining portals easiest-first (unknown difficulty last).
-            missing.sort_by(|a, b| {
-                let da =
-                    realmhound_core::assets::dungeon_difficulty(a.name).unwrap_or(f32::INFINITY);
-                let db =
-                    realmhound_core::assets::dungeon_difficulty(b.name).unwrap_or(f32::INFINITY);
-                da.total_cmp(&db)
-            });
+            if !is_complete {
+                missing.sort_by(|a, b| {
+                    let da = realmhound_core::assets::dungeon_difficulty(a.name)
+                        .unwrap_or(f32::INFINITY);
+                    let db = realmhound_core::assets::dungeon_difficulty(b.name)
+                        .unwrap_or(f32::INFINITY);
+                    da.total_cmp(&db)
+                });
+            }
 
             // Row 1: Checkmark (if complete), Name and progress
             ui.horizontal(|ui| {
@@ -4139,22 +4275,24 @@ impl CharactersPanel {
                             );
 
                             // Draw portal sprite
-                            if let Some(portal_id) = portal_map.get_portal_id(dungeon.name) {
-                                sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
-                            } else {
-                                // Fallback: draw a placeholder
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    crate::ui_colors::slot_stroke(ui.visuals()),
-                                );
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "?",
-                                    egui::FontId::proportional(10.0),
-                                    Color32::GRAY,
-                                );
+                            if ui.is_rect_visible(rect) {
+                                if let Some(portal_id) = portal_map.get_portal_id(dungeon.name) {
+                                    sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                                } else {
+                                    // Fallback: draw a placeholder
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        crate::ui_colors::slot_stroke(ui.visuals()),
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "?",
+                                        egui::FontId::proportional(10.0),
+                                        Color32::GRAY,
+                                    );
+                                }
                             }
 
                             attach_dungeon_tooltip(
@@ -4286,6 +4424,7 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         label: &str,
         value: i32,
+        fame_sample_w: f32,
     ) {
         let icon_size = 20.0;
 
@@ -4314,23 +4453,32 @@ impl CharactersPanel {
         // Column 4: Earned fame bonus (orange), for verifying against the game.
         // Statistics that can never award fame show a dash instead of a blank;
         // fame-granting rows with nothing earned yet preview their first tier.
-        let breakdown = stat_tier_breakdown(label, value as i64);
-        let r_fame = if breakdown.is_none() {
+        let first_tier = stat_first_tier_bonus(label);
+        let r_fame = if first_tier == 0 {
             Self::fame_dash_cell(ui, Color32::from_gray(140))
         } else {
             let earned = stat_line_bonus(label, value as i64);
             if earned > 0 {
                 Self::fame_cell(ui, sprite_renderer, earned)
             } else {
-                Self::predicted_fame_cell(ui, sprite_renderer, stat_first_tier_bonus(label))
+                Self::predicted_fame_cell(ui, sprite_renderer, first_tier)
             }
         };
         ui.end_row();
 
         // Hovering any cell in a fame-granting row shows the tier breakdown.
-        if let Some(bd) = breakdown {
-            Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], label)
-                .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+        if first_tier > 0 {
+            Self::fame_row_response(
+                ui,
+                [&r_icon, &r_label, &r_value, &r_fame],
+                label,
+                fame_sample_w,
+            )
+            .hover_tip_ui(|ui| {
+                if let Some(bd) = stat_tier_breakdown(label, value as i64) {
+                    Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+                }
+            });
         }
     }
 
@@ -4444,6 +4592,18 @@ impl CharactersPanel {
         })
         .response
     }
+    fn fame_sample_width(ui: &mut egui::Ui) -> f32 {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "99,999".to_string(),
+                egui::FontId::proportional(14.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+        })
+    }
+
     /// frame, so hovering anywhere on the row (including the gaps between cells)
     /// shows the tier tooltip and the row reads as interactive.
     ///
@@ -4454,6 +4614,7 @@ impl CharactersPanel {
         ui: &mut egui::Ui,
         cells: [&egui::Response; 4],
         salt: &str,
+        fame_sample_w: f32,
     ) -> egui::Response {
         let left = cells[0].rect.left();
         let top = cells
@@ -4467,16 +4628,7 @@ impl CharactersPanel {
 
         // Fame column start (grid-aligned, so identical across rows) + fixed room
         // for the fame icon and a 5-digit number.
-        let sample = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                "99,999".to_string(),
-                egui::FontId::proportional(14.0),
-                Color32::WHITE,
-            )
-            .size()
-            .x
-        });
-        let fame_width = 14.0 + 2.0 + sample;
+        let fame_width = 14.0 + 2.0 + fame_sample_w;
         let right = (cells[3].rect.left() + fame_width).max(cells[3].rect.right());
 
         let row_rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
@@ -4713,6 +4865,7 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         biome_name: &str,
         value: i32,
+        fame_sample_w: f32,
     ) {
         let color = if value > 0 {
             Color32::WHITE
@@ -4749,9 +4902,16 @@ impl CharactersPanel {
         };
         ui.end_row();
 
-        let bd = biome_tier_breakdown(biome_name, value as i64);
-        Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], biome_name)
-            .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+        Self::fame_row_response(
+            ui,
+            [&r_icon, &r_label, &r_value, &r_fame],
+            biome_name,
+            fame_sample_w,
+        )
+        .hover_tip_ui(|ui| {
+            let bd = biome_tier_breakdown(biome_name, value as i64);
+            Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+        });
     }
 
     fn format_count(n: i64) -> String {
@@ -5296,5 +5456,109 @@ mod tests {
                 "viewport {viewport_w}px: {cols} cards at {card_w:.1}px ({row_w:.1}px) exceeded avail_w ({avail_w:.1}px)"
             );
         }
+    }
+
+    #[test]
+    fn stats_view_settles_to_idle_sleep_and_dust_potion_sleeps_until_expiry() {
+        let mut cache = CharacterCache::default();
+        let mut c = CachedCharacter::default();
+        c.char_id = 1;
+        c.class_id = 798;
+        c.seasonal = true;
+        c.level = 20;
+        c.fame = 12_345;
+        c.pc_stats_raw = "AQAAAAEAAEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAqA8yrAQ=".to_string();
+        cache.characters.push(c);
+
+        let mut panel = CharactersPanel::with_cache(cache);
+        panel.viewing_stats_for = Some(1);
+        let mut sprite_renderer = SpriteRenderer::new();
+        let shadcn = Shadcn::default();
+        let mut image_clip = crate::image_clip::ImageClipController::default();
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut last_delay = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.render_stats_view(
+                        ui,
+                        &mut sprite_renderer,
+                        &shadcn,
+                        &mut image_clip,
+                        None,
+                    );
+                });
+            });
+            last_delay = out
+                .viewport_output
+                .values()
+                .next()
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert_eq!(
+            last_delay,
+            std::time::Duration::MAX,
+            "stats view should sleep once settled"
+        );
+
+        // With an active unhovered account dust boost, render_readout should
+        // sleep until expiry rather than waking every 1 second.
+        let mut d = realmhound_core::stats::derived::derive(
+            realmhound_core::assets::get_asset_manager(),
+            &realmhound_core::stats::derived::Loadout::default(),
+        );
+        d.provenance = realmhound_core::stats::derived::Provenance::Full;
+        let bonus_ctx = derived_stats::BonusContext {
+            is_live: true,
+            account_dust_boost: Some(derived_stats::AccountDustBoost {
+                bonus_pct: 60.0,
+                remaining_secs: 600,
+                estimated: false,
+            }),
+            ..Default::default()
+        };
+        let dust_ctx = egui::Context::default();
+        let mut target_def = 0;
+        let mut target_def_text = "0".to_string();
+        let mut dust_delay = std::time::Duration::ZERO;
+        for _ in 0..5 {
+            let out = dust_ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    derived_stats::render_readout(
+                        ui,
+                        &mut sprite_renderer,
+                        &d,
+                        &mut target_def,
+                        &mut target_def_text,
+                        &[false; 8],
+                        &bonus_ctx,
+                        true,
+                        true,
+                        false,
+                        None,
+                    );
+                });
+            });
+            dust_delay = out
+                .viewport_output
+                .values()
+                .next()
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert!(
+            dust_delay >= std::time::Duration::from_secs(600)
+                && dust_delay <= std::time::Duration::from_secs(602),
+            "unhovered dust boost should schedule expiry wakeup (~601s), got {dust_delay:?}"
+        );
     }
 }

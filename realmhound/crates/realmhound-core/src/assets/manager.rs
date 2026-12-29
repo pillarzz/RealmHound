@@ -17,7 +17,7 @@
 //! }
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -2675,6 +2675,7 @@ struct LoadedAssets {
     dungeon_data: DungeonData,
     dungeon_categories: std::sync::OnceLock<std::sync::Arc<Vec<DungeonCategory>>>,
     categorizer: std::sync::OnceLock<std::sync::Arc<ItemCategorizer>>,
+    portal_lookup_cache: RwLock<HashMap<String, Option<i32>>>,
 }
 
 /// Asset manager for RotMG game assets.
@@ -3066,6 +3067,7 @@ impl AssetManager {
                     dungeon_data,
                     dungeon_categories: std::sync::OnceLock::new(),
                     categorizer: std::sync::OnceLock::new(),
+                    portal_lookup_cache: RwLock::new(HashMap::new()),
                 };
                 *self.loaded.write().unwrap() = Some(snapshot);
                 *self.last_error.write().unwrap() = None;
@@ -3095,6 +3097,7 @@ impl AssetManager {
                         dungeon_data: DungeonData::build(None),
                         dungeon_categories: std::sync::OnceLock::new(),
                         categorizer: std::sync::OnceLock::new(),
+                        portal_lookup_cache: RwLock::new(HashMap::new()),
                     };
                     *self.loaded.write().unwrap() = Some(snapshot);
                 } else {
@@ -3432,8 +3435,26 @@ impl AssetManager {
     /// Searches loaded Portal objects for one matching the dungeon name.
     /// Returns None if no matching portal found.
     pub fn find_portal_for_dungeon(&self, dungeon_name: &str) -> Option<i32> {
-        self.with_objects(|list| list.find_portal_for_dungeon(dungeon_name))
-            .flatten()
+        self.with_loaded(|assets| {
+            let list = assets.objects.as_ref()?;
+            {
+                let cache = assets
+                    .portal_lookup_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(&cached) = cache.get(dungeon_name) {
+                    return cached;
+                }
+            }
+            let result = list.find_portal_for_dungeon(dungeon_name);
+            assets
+                .portal_lookup_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dungeon_name.to_string(), result);
+            result
+        })
+        .flatten()
     }
 
     /// Check if an object is a realm encounter (boss/event).
@@ -5118,6 +5139,7 @@ mod tests {
             dungeon_data,
             dungeon_categories: std::sync::OnceLock::new(),
             categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
         });
 
         // Unenchanted: slot 0 uses the weapon's own projectile, slot 1 is gone.
@@ -6788,6 +6810,7 @@ mod tests {
             dungeon_data,
             dungeon_categories: std::sync::OnceLock::new(),
             categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
         });
         assert_eq!(
             manager.loot_property_item_ids(true, false, false),
@@ -6846,5 +6869,73 @@ mod tests {
         assert_eq!(stats.objects_loaded, 0);
         assert_eq!(stats.tiles_loaded, 0);
         assert_eq!(stats.sprites_loaded, 0);
+    }
+
+    #[test]
+    fn find_portal_for_dungeon_caches_results_and_skips_partial_loads() {
+        let manager = AssetManager::new();
+
+        // Partial load without objects must return None without caching.
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: false,
+            objects: None,
+            tiles: None,
+            sprites: None,
+            enchantments: None,
+            modifiers: None,
+            dungeon_data: DungeonData::build(None),
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
+        assert_eq!(manager.find_portal_for_dungeon("Abyss of Demons"), None);
+        assert!(manager
+            .loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .portal_lookup_cache
+            .read()
+            .unwrap()
+            .is_empty());
+
+        // Full load caches both hits and misses.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ObjectID.list");
+        std::fs::write(
+            &path,
+            "1808;Abyss of Demons Portal;Portal;;;;;Abyss of Demons Portal\n",
+        )
+        .unwrap();
+        let list = ObjectList::load_from_file(&path).unwrap();
+        let dungeon_data = DungeonData::build(Some(&list));
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: true,
+            objects: Some(list),
+            tiles: None,
+            sprites: None,
+            enchantments: None,
+            modifiers: None,
+            dungeon_data,
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
+
+        assert_eq!(
+            manager.find_portal_for_dungeon("Abyss of Demons"),
+            Some(1808)
+        );
+        assert_eq!(
+            manager.find_portal_for_dungeon("Abyss of Demons"),
+            Some(1808)
+        );
+        assert_eq!(manager.find_portal_for_dungeon("No Such Dungeon"), None);
+
+        let guard = manager.loaded.read().unwrap();
+        let cache = guard.as_ref().unwrap().portal_lookup_cache.read().unwrap();
+        assert_eq!(cache.get("Abyss of Demons"), Some(&Some(1808)));
+        assert_eq!(cache.get("No Such Dungeon"), Some(&None));
     }
 }

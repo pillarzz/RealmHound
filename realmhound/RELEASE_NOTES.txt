@@ -1,39 +1,25 @@
-# Linux
-* Added Linux (Steam/Proton) support.
-
-# Overlays
-* Added floating always-on-top DPS and Loot overlay windows attached to the game client.
+# Snapshots
+* Added Copy snapshot image clipping across panels: Combat History, Trophy Hall, Vault, Character stats, Exaltations and Chat.
 
 # Combat History
-* Improved player death detection.
-* Fixed trap damage, Cloak of the Deep bubble/Lethal Strike, and armor-piercing projectile flags.
-* Ice Sculptures are classified under Seasonal and Special bosses.
-* Midnight Star afterimage projectiles now attribute to the correct ability.
-* Added Druid sigils support.
+* Added an O3 guarded damage percentage column.
+* Added pet sprites and fixed pet inventory tracking.
+* Added a "Last 24h" date filter across Combat, Loot, and Chat History, and fixed date filters to use local calendar days.
+* Grouped Jewel Anglers into Sunken Treasure encounter cards, including historical fights.
 
-# Characters and Fame
-* Added Primordial Cavern to the Character Stats page.
-* Corrected biome kill fame thresholds.
-* Added Exaltation totals.
+# Characters
+* Added a character card context menu button and unified toolbar control heights.
+* Added "Items Found" lifetime counters to Character Stats page that tracks number of white bags, shinies, STs and top tier items.
 
-# Trophy Hall and Collections
-* Added S31 Part 2 and S32 Part 1 shinies to their dungeon collections.
-* Added Primordial Cavern.
+# Live Feed, Sounds, and Callouts
+* Added Dungeon ping and FOV portal notification sounds, and organized Dungeon mods under Sound > Dungeons.
+* Added support for reskinned realm encounters and Oryxmas boss alerts (Snowy the Frost God, Jack Frost, Permafrost Lord, The Skeyper, and Jotunn).
+* Added emote code support in custom dungeon callout names.
+* /server command now properly updates the current Server and Realm name in Live Feed top bar.
 
-# Live Feed and Notifications
-* Fixed event mods not returning to dungeon callouts after a dungeon event ends.
-* Added Exaltation progress and milestone notifications.
-* Added party banlist and watchlist Live Feed and sound notifications.
-* Added customizable key-pop and area-unlock gratitude messages.
+# Overlays
+* Added a Reset Overlay Positions button in Settings.
+* Improved Windows overlay z-order handling and macOS Full Screen / off-screen window detection.
 
-# Quests and Treasury
-* Added a "Show items" button on quests.
-* Added a Seasonal/Regular filter to the Treasury page.
-
-# Capture and Performance
-* Improved connection resilience for anti-DPI VPNs.
-* Added network interface change detection.
-
-# Other Fixes
-* Added an "Open Logs" button in About and Debug settings.
-* Stability, compatibility, and UI improvements.
+# Performance
+* Overall performance increase across whole app, including reduced startup time, idle RAM, snappier UX and gameplay CPU/FPS overhead.

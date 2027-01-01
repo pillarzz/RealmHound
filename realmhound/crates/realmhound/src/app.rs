@@ -1791,9 +1791,12 @@ impl RealmHoundApp {
     }
 
     /// Record UI frame cadence in the always-on health monitor.
-    fn record_ui_frame_health(&mut self, ctx: &egui::Context) {
+    fn record_ui_frame_health(&mut self, ctx: &egui::Context, snapshot_updated: bool) {
         let frame_started = Instant::now();
-        if let Some(summary) = self.health.record_frame(frame_started, 0, false, 0, 0) {
+        if let Some(summary) =
+            self.health
+                .record_frame(frame_started, usize::from(snapshot_updated), false, 0, 0)
+        {
             let (focused, minimized) = ctx.input(|input| {
                 (
                     input.viewport().focused.unwrap_or(false),
@@ -1807,12 +1810,20 @@ impl RealmHoundApp {
     /// Refresh owned model snapshots from the worker's shared snapshot.
     ///
     /// Cheap fields are copied every frame; heavy fields (account/vault) are
-    /// cloned only when their generation changed.
-    fn refresh_snapshot(&mut self) {
+    /// cloned only when their generation changed. Returns whether a new
+    /// worker snapshot state was observed.
+    fn refresh_snapshot(&mut self) -> bool {
         let snap = match self.worker.snapshot.lock() {
             Ok(guard) => Arc::clone(&guard),
-            Err(_) => return,
+            Err(_) => return false,
         };
+        let snapshot_updated = snap.view != self.view_state
+            || snap.live_fights.len() != self.live_fights.len()
+            || snap
+                .live_fights
+                .iter()
+                .zip(&self.live_fights)
+                .any(|(new, old)| !Arc::ptr_eq(new, old));
         self.view_state = snap.view.clone();
         self.live_char_id = snap.live_char_id;
         // Cloned unconditionally: the fight timer is time-derived, so the figures move
@@ -1963,6 +1974,7 @@ impl RealmHoundApp {
             }
         }
         self.maybe_confirm_client_launch(conn_changed);
+        snapshot_updated
     }
 
     /// Attempt to confirm that the main game client was relaunched on the
@@ -12004,9 +12016,9 @@ impl eframe::App for RealmHoundApp {
         // Poll the capture manager for the auto-detected interface name.
         self.capture.poll_detected_interface();
 
-        // Record UI frame health and refresh the App-owned model snapshots.
-        self.record_ui_frame_health(ctx);
-        self.refresh_snapshot();
+        // Refresh the App-owned model snapshots and record UI frame health.
+        let snapshot_updated = self.refresh_snapshot();
+        self.record_ui_frame_health(ctx, snapshot_updated);
 
         // Account data is never auto-refreshed on launch: any unsolicited API
         // call could be the account's first server contact of the day, which
@@ -12183,7 +12195,6 @@ impl eframe::App for RealmHoundApp {
         // schedule their own repaints while active. So an idle app sleeps instead
         // of burning CPU re-rendering unchanged frames.
 
-        // Publish the tab that was actually rendered this frame so the worker
         #[cfg(feature = "profiling")]
         {
             let (glow, dye, char_dye, bytes) = self.sprite_renderer.cache_stats();

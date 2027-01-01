@@ -143,7 +143,7 @@ fn main() -> Result<()> {
          pipeline_work_warn_ms=250 pipeline_extreme_age_ms=2000 \
          pipeline_extreme_work_ms=1000 warning_throttle_ms=2000 \
          health_min_interval_ms=30000 storage_warn_ms=100 \
-         ui_queue_warn_ms=500 audio_queue_warn_ms=250 audio_stale_drop_ms=5000 \
+         audio_queue_warn_ms=250 audio_stale_drop_ms=5000 \
          capture_queue_capacity={} pcap_timeout_ms={}",
         realmhound_core::capture::DEFAULT_QUEUE_CAPACITY,
         realmhound_core::capture::SnifferConfig::default().timeout_ms

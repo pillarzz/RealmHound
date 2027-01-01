@@ -1540,6 +1540,12 @@ impl ObjectList {
         } else {
             score -= 50;
         }
+        // Break ties in favour of the canonical object whose id_name matches
+        // its display_name (e.g. "Jotunn" over "Jotunn Shockwave").
+        if !asset.display_name.is_empty() && asset.id_name.eq_ignore_ascii_case(&asset.display_name)
+        {
+            score += 5;
+        }
         score
     }
 
@@ -4715,6 +4721,26 @@ mod tests {
         let index = ObjectList::build_display_index(&objects);
         assert_eq!(index.get("towering perfection"), Some(&47909));
         assert_eq!(index.get("cube deity"), Some(&47927));
+    }
+
+    #[test]
+    fn build_display_index_prefers_canonical_id_name_over_helper_tie() {
+        // Jotunn Shockwave (39840) and Jotunn (42371) are both unlabelled
+        // renderable Character objects sharing DisplayId "Jotunn". The canonical
+        // boss whose id_name matches its display_name must beat the lower-ID
+        // shockwave helper.
+        let lines = [
+            "39840;Jotunn;Character;;100:100:0;chars8x8rEncounters:10;;Jotunn Shockwave",
+            "42371;Jotunn;Character;;100:100:0;d3Chars16x16rEmbed:83,lofiChar16x16:124;;Jotunn",
+        ];
+        let mut objects = HashMap::new();
+        for line in lines {
+            let asset = ObjectList::parse_object_line(line).unwrap();
+            objects.insert(asset.id, asset);
+        }
+
+        let index = ObjectList::build_display_index(&objects);
+        assert_eq!(index.get("jotunn"), Some(&42371));
     }
 
     #[test]
